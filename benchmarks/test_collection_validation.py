@@ -150,6 +150,11 @@ class TestExtensions(unittest.TestCase):
         old='def test_one():\n    for v in [1, 2]:\n        assert v > 0\n'
         self.assertFalse(python_tests_extend(old,old.replace('[1, 2]','[1]')))
 
+    def test_added_test_cannot_shadow_an_original_import(self):
+        from collection_validation import python_tests_extend
+        old='from helper import test_target\ndef test_original():\n    assert test_target() == 1\n'
+        self.assertFalse(python_tests_extend(old,old+'def test_target():\n    return 1\n'))
+
     def test_new_import_does_not_shadow_original_test_bindings(self):
         from collection_validation import python_tests_extend
         old='def test_one():\n    assert value > 0\n'

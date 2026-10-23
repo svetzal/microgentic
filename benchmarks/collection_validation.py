@@ -128,7 +128,7 @@ def _sequence(old, new, *, module=False):
                     return isinstance(node.value.func, ast.Name) and node.value.func.id in protected_names
             return False
         if _test_function(node):
-            return node.name not in original_names and all(_parameter_decorator(d) and all(_literal(a) for a in d.args) and all(_literal(k.value) for k in d.keywords) for d in node.decorator_list)
+            return node.name not in protected_names and all(_parameter_decorator(d) and all(_literal(a) for a in d.args) and all(_literal(k.value) for k in d.keywords) for d in node.decorator_list)
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             return all(x.name != '*' and (x.asname or x.name.split('.')[0]) not in protected_names for x in node.names)
         return False
