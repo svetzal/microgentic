@@ -62,9 +62,15 @@ function extendsNode(a,b) {
   if(ta && tb) {
     // Registration, names, options, argument/async semantics cannot change.
     if(ta.name!==tb.name || JSON.stringify(ta.fn.parameters.map(shape))!==JSON.stringify(tb.fn.parameters.map(shape)))return false;
-    const meta=f=>[f.modifiers?.map(x=>x.kind)||[],f.asteriskToken?.kind,f.name?.text,f.type?.getText(),f.parameters.map(p=>p.getText())];
+    const meta=f=>[f.kind,f.modifiers?.map(x=>x.kind)||[],f.asteriskToken?.kind,f.name?.text,f.type?.getText(),f.parameters.map(p=>p.getText())];
     if(JSON.stringify(meta(ta.fn))!==JSON.stringify(meta(tb.fn)))return false;
+    const synchronousAssertion = n => {
+      const statement=ts.factory.createExpressionStatement(n);
+      return assertion(statement) && ['ok','equal','strictEqual','deepEqual','deepStrictEqual','throws','doesNotThrow','notEqual','notStrictEqual','match','doesNotMatch'].includes(n.expression.name.text);
+    };
     if(ts.isBlock(ta.fn.body)&&ts.isBlock(tb.fn.body))return sequence(ta.fn.body.statements,tb.fn.body.statements);
+    if(!ts.isBlock(ta.fn.body)&&ts.isBlock(tb.fn.body)&&synchronousAssertion(ta.fn.body))
+      return sequence([ts.factory.createExpressionStatement(ta.fn.body)],tb.fn.body.statements);
     return extendsNode(ta.fn.body,tb.fn.body);
   }
   if(ts.isForOfStatement(a)&&ts.isForOfStatement(b)) {

@@ -182,6 +182,11 @@ class JavaScriptExtensions(unittest.TestCase):
         old="test('one',()=>{assert.ok(valid);});"
         self.assertFalse(self.check(old,old.replace('valid','valid || true')))
 
+    def test_concise_assertion_can_gain_additional_checks_without_losing_async_wait(self):
+        self.assertTrue(self.check("test('a',()=>assert.equal(x,1));", "test('a',()=>{assert.equal(x,1);assert.ok(valid);});"))
+        self.assertFalse(self.check("test('a',()=>assert.rejects(run()));", "test('a',()=>{assert.rejects(run());assert.ok(valid);});"))
+        self.assertFalse(self.check("test('a',function(){assert.equal(x,1);});", "test('a',()=>{assert.equal(x,1);assert.ok(valid);});"))
+
     def test_formatting_only_allowed(self):
         self.assertTrue(self.check("test('a',()=>{assert.equal(x,1);});",'test("a", () => { /* retained */ assert.equal(x, 1); });'))
 
