@@ -114,6 +114,16 @@ class TestExtensions(unittest.TestCase):
         new=old+'    main(["new"])\n    extra = 2\n    assert extra == 2\n'
         self.assertTrue(python_tests_extend(old,new))
 
+    def test_appended_checks_can_rebind_function_locals(self):
+        from collection_validation import python_tests_extend
+        old='def test_one():\n    response, body = request("old")\n    assert body == "old"\n'
+        self.assertTrue(python_tests_extend(old,old+'    response, body = request("new")\n    assert body == "new"\n'))
+
+    def test_appended_checks_cannot_rebind_declared_globals(self):
+        from collection_validation import python_tests_extend
+        old='def test_one():\n    global value\n    value = 1\n    assert value == 1\n'
+        self.assertFalse(python_tests_extend(old,old+'    value = 2\n    assert value == 2\n'))
+
     def test_python_parametrization_extension(self):
         from collection_validation import python_tests_extend
         old='import pytest\n@pytest.mark.parametrize("x", [1, 2])\ndef test_one(x):\n    assert x > 0\n'

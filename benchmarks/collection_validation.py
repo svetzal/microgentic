@@ -103,6 +103,11 @@ def _sequence(old, new, *, module=False):
     # builtin relied upon by an original assertion).
     protected_names = {n.id for node in old for n in ast.walk(node) if isinstance(n, ast.Name)}
     protected_names |= original_names
+    local_names = {n.id for node in old for n in ast.walk(node)
+                   if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    nonlocal_names = {name for node in old for n in ast.walk(node)
+                      if isinstance(n, (ast.Global, ast.Nonlocal)) for name in n.names}
+    local_names -= nonlocal_names
     for node in old:
         for x in ast.walk(node):
             if isinstance(x, ast.alias):protected_names.add(x.asname or x.name.split('.')[0])
@@ -114,7 +119,11 @@ def _sequence(old, new, *, module=False):
             # the original suite from any side effects in these new checks.
             if index == len(old):
                 if isinstance(node, ast.Assign):
-                    return all(isinstance(t, ast.Name) and t.id not in protected_names for t in node.targets)
+                    def local_target(target):
+                        if isinstance(target, ast.Name):
+                            return target.id not in nonlocal_names and (target.id in local_names or target.id not in protected_names)
+                        return isinstance(target,(ast.Tuple,ast.List)) and all(local_target(t) for t in target.elts)
+                    return all(local_target(t) for t in node.targets)
                 if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
                     return isinstance(node.value.func, ast.Name) and node.value.func.id in protected_names
             return False
