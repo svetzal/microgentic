@@ -88,5 +88,102 @@ class CollectionValidationTests(unittest.TestCase):
             self.check()
 
 
+
+class TestExtensions(unittest.TestCase):
+    def test_python_new_test_in_existing_file(self):
+        from collection_validation import python_tests_extend
+        old='def test_one():\n    assert 1 == 1\n'
+        new=old+'\ndef test_two():\n    assert 2 == 2\n'
+        self.assertTrue(python_tests_extend(old,new))
+
+    def test_python_extra_assertion_and_conjunction(self):
+        from collection_validation import python_tests_extend
+        old='def test_one():\n    assert value > 0\n'
+        new='def test_one():\n    assert value > 0 and value < 10\n    assert value != 5\n'
+        self.assertTrue(python_tests_extend(old,new))
+
+    def test_python_loop_cases_can_be_appended(self):
+        from collection_validation import python_tests_extend
+        old='def test_one():\n    for v in [1, 2]:\n        assert v > 0\n'
+        new=old.replace('[1, 2]', '[1, 2, 3]')
+        self.assertTrue(python_tests_extend(old,new))
+
+    def test_python_appended_arrange_act_assert_allowed(self):
+        from collection_validation import python_tests_extend
+        old='def test_one():\n    main(["old"])\n    assert output == "old"\n'
+        new=old+'    main(["new"])\n    extra = 2\n    assert extra == 2\n'
+        self.assertTrue(python_tests_extend(old,new))
+
+    def test_python_parametrization_extension(self):
+        from collection_validation import python_tests_extend
+        old='import pytest\n@pytest.mark.parametrize("x", [1, 2])\ndef test_one(x):\n    assert x > 0\n'
+        self.assertTrue(python_tests_extend(old,old.replace('[1, 2]','[1, 2, 3]')))
+        self.assertFalse(python_tests_extend(old,old.replace('[1, 2]','[1]')))
+        self.assertFalse(python_tests_extend(old,old.replace('@pytest.mark.parametrize', '@pytest.mark.skip\n@pytest.mark.parametrize')))
+
+    def test_python_weakenings_and_bypasses_rejected(self):
+        from collection_validation import python_tests_extend
+        old='def test_one():\n    assert value > 0\n'
+        for new in ['def test_one():\n    assert True\n',
+                    'def test_one():\n    assert value > 0 or True\n',
+                    'def test_one():\n    return\n    assert value > 0\n',
+                    'def test_one():\n    if False:\n        assert value > 0\n',
+                    '@pytest.mark.skip\ndef test_one():\n    assert value > 0\n',
+                    'def test_renamed():\n    assert value > 0\n',
+                    'def test_one():\n    try:\n        assert value > 0\n    except AssertionError:\n        pass\n',
+                    'def test_one():\n    assert value >= 0\n',
+                    'from helper import value\n'+old]:
+            with self.subTest(new=new):self.assertFalse(python_tests_extend(old,new))
+
+    def test_python_removed_loop_case_rejected(self):
+        from collection_validation import python_tests_extend
+        old='def test_one():\n    for v in [1, 2]:\n        assert v > 0\n'
+        self.assertFalse(python_tests_extend(old,old.replace('[1, 2]','[1]')))
+
+    def test_new_import_does_not_shadow_original_test_bindings(self):
+        from collection_validation import python_tests_extend
+        old='def test_one():\n    assert value > 0\n'
+        self.assertFalse(python_tests_extend(old,'from helper import value\n'+old))
+        self.assertTrue(python_tests_extend(old,'import pytest\n'+old))
+
+
+class JavaScriptExtensions(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import json,os
+        value=os.environ.get('MICROGENTIC_TEST_JS_CHECKER')
+        if not value:raise unittest.SkipTest('Explicit pinned JavaScript checker required')
+        cls.command=json.loads(value)
+
+    def check(self,old,new):
+        import json
+        result=subprocess.run(self.command,input=json.dumps({'original':old,'collected':new}),text=True,capture_output=True,check=True,timeout=60)
+        return json.loads(result.stdout)['preserved']
+
+    def test_existing_file_additions_and_stronger_cases(self):
+        old="const {test}=require('node:test');const assert=require('node:assert/strict');test('bad',()=>{for(const s of ['a','b'])assert.throws(()=>parse(s),RangeError);});"
+        new=old.replace("['a','b']","['a','b','c']")+"test('new',()=>{assert.equal(parse('1'),1);});"
+        self.assertTrue(self.check(old,new))
+
+    def test_strict_equality_and_extra_predicate(self):
+        old="test('one',()=>{assert.equal(x,1);assert.ok(valid);});"
+        self.assertTrue(self.check(old,old.replace('assert.equal','assert.strictEqual').replace('assert.ok(valid)','assert.ok(valid && ready)')))
+
+    def test_removed_and_weakened_assertions(self):
+        old="test('one',()=>{assert.equal(x,1);});"
+        for new in ["test('one',()=>{});","test.skip('one',()=>{assert.equal(x,1);});","test.only('one',()=>{assert.equal(x,1);});","test('one',()=>{return;assert.equal(x,1);});","test('one',()=>{assert.equal(x,x);});","test('one',()=>{try{assert.equal(x,1);}catch(e){}});","test('renamed',()=>{assert.equal(x,1);});"]:
+            with self.subTest(new=new):self.assertFalse(self.check(old,new))
+
+    def test_parameter_cases_cannot_be_removed(self):
+        old="test('bad',()=>{for(const s of ['a','b'])assert.throws(()=>parse(s),RangeError);});"
+        self.assertFalse(self.check(old,old.replace("['a','b']","['a']")))
+
+    def test_conjunction_cannot_be_replaced_with_disjunction(self):
+        old="test('one',()=>{assert.ok(valid);});"
+        self.assertFalse(self.check(old,old.replace('valid','valid || true')))
+
+    def test_formatting_only_allowed(self):
+        self.assertTrue(self.check("test('a',()=>{assert.equal(x,1);});",'test("a", () => { /* retained */ assert.equal(x, 1); });'))
+
 if __name__ == "__main__":
     unittest.main()
