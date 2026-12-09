@@ -596,7 +596,18 @@ fn conversation(binary: &str, wire: Wire) {
         "effort",
     ];
     for control in controls {
-        assert_eq!(requests[0][control], requests[5][control], "{control}");
+        let mut expected = requests[0][control].clone();
+        if control == "completion" && binary == legacy_binary() {
+            // The compatibility executable's run keeps the historical model
+            // interaction limit; the conversation uses the everyday one.
+            expected = serde_json::json!(
+                expected
+                    .as_str()
+                    .unwrap()
+                    .replace("max_tool_iterations: 100 }", "max_tool_iterations: 75 }")
+            );
+        }
+        assert_eq!(expected, requests[5][control], "{control}");
     }
     let conversation_tools = requests[0]["tools"].as_array().unwrap().clone();
     let mut run_tools = requests[5]["tools"].as_array().unwrap().clone();
@@ -757,7 +768,11 @@ fn resume_saved_conversation(wire: Wire, interrupted: bool) {
             .cwd(&session.workspace.base)
             .size(40, 180);
         if interrupted {
-            launch = launch.arg("--max-tokens").arg("32768");
+            launch = launch
+                .arg("--max-tokens")
+                .arg("32768")
+                .arg("--max-model-interactions")
+                .arg("120");
         }
         for (key, value) in env_for(session) {
             launch = launch.env(key, value);
@@ -805,6 +820,21 @@ fn resume_saved_conversation(wire: Wire, interrupted: bool) {
     assert_eq!(request["effort"], "Some(Disabled)");
     assert_eq!(request["max_tokens"], 32768);
     assert_eq!(session.session_state()["max_tokens"], 32768);
+    // The everyday interaction limit is recorded with the session and kept
+    // on resume, unless the resume overrides it.
+    let interactions = if interrupted { 120 } else { 100 };
+    assert!(
+        request["completion"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("max_tool_iterations: {interactions} }}")),
+        "{}",
+        request["completion"]
+    );
+    assert_eq!(
+        session.session_state()["max_model_interactions"],
+        interactions
+    );
     assert!(
         request["messages"]
             .to_string()

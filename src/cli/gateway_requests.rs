@@ -58,7 +58,7 @@ fn everyday_request(wire: Wire, prompt: &str) -> Value {
     );
     request["model"] = json!("custom-model");
     request["completion"] = json!(
-        "CompletionConfig { temperature: Some(1.0), num_ctx: Some(32768), max_tokens: Some(16384), top_p: None, top_k: None, response_format: None, reasoning_effort: Some(Low), reasoning_profile: None, preserve_reasoning: false, max_tool_iterations: 75 }"
+        "CompletionConfig { temperature: Some(1.0), num_ctx: Some(32768), max_tokens: Some(16384), top_p: None, top_k: None, response_format: None, reasoning_effort: Some(Low), reasoning_profile: None, preserve_reasoning: false, max_tool_iterations: 100 }"
     );
     request["max_tokens"] = json!(16384);
     request["num_ctx"] = json!(32768);

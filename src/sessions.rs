@@ -105,6 +105,7 @@ pub(crate) fn preferences(state: &SessionState) -> Result<Preferences> {
         standing_context_limit: state.standing_context_limit,
         guidance_fraction: state.guidance_fraction,
         max_tokens: state.max_tokens,
+        max_model_interactions: state.max_model_interactions,
         ..Default::default()
     };
     prefs.validate()?;
@@ -608,6 +609,22 @@ mod tests {
         assert_eq!(list(dir.path(), None).unwrap().0.len(), 2);
         assert!(resolve(dir.path(), "../session-first").is_err());
         assert!(resolve(dir.path(), "session-missing").is_err());
+    }
+
+    #[test]
+    fn sessions_saved_before_the_interaction_limit_still_load_and_resume_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved(dir.path(), "session-first", Path::new("/project"));
+        let mut state = load_saved(&path).unwrap();
+        assert_eq!(state.max_model_interactions, None);
+        assert_eq!(preferences(&state).unwrap().max_model_interactions, None);
+        state.max_model_interactions = Some(120);
+        crate::conversation::save_saved(&path, &state).unwrap();
+        let state = load_saved(&path).unwrap();
+        assert_eq!(
+            preferences(&state).unwrap().max_model_interactions,
+            Some(120)
+        );
     }
 
     #[test]

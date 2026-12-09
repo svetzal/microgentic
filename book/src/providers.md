@@ -105,6 +105,38 @@ allow a longer reasoning pass. Benchmark mode ignores personal defaults.
 For oMLX, vLLM, and LM Studio, set the real context limit on the server. Only
 Ollama receives `num_ctx`.
 
+## Model interaction limit
+
+Each agent turn can call the model a limited number of times. Each call can
+request tools, so the limit bounds how much work one turn can do before it
+stops.
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--max-model-interactions` | 100 | Maximum model interactions per agent turn in everyday runs, the conversation, and the tasks it starts |
+
+The flag is also available for new conversations and resumed sessions:
+
+```sh
+microgentic --max-model-interactions 150
+microgentic session resume SESSION_ID --max-model-interactions 150
+microgentic run --max-model-interactions 150 --prompt 'Continue the implementation'
+```
+
+To change the default for new conversations and everyday runs, use:
+
+```sh
+microgentic setup --max-model-interactions 150 --apply
+```
+
+This saves `max_model_interactions` in the settings file. A flag overrides the
+file, and the file overrides the default of 100. A conversation records the
+limit it used, and a resumed session keeps that limit unless you give the flag.
+Benchmark mode, research runs (`--experiment`, `--goal`, `--contract`), and the
+`adaptive-agent-harness` compatibility executable keep their historical limit
+of 75 and ignore the settings file. `--max-tool-iterations` is an older name for
+the same flag.
+
 Microgentic asks the provider for the model's context window and uses it for
 accounting:
 

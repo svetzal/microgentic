@@ -37,6 +37,109 @@ fn output_limit_uses_saved_default_with_explicit_override_both_providers() {
     }
 }
 
+fn interaction_limit_in(request: &Value) -> usize {
+    let completion = request["completion"].as_str().expect("completion text");
+    completion
+        .split("max_tool_iterations: ")
+        .nth(1)
+        .and_then(|rest| rest.split([' ', '}']).next())
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("no interaction limit in {completion}"))
+}
+
+#[test]
+fn everyday_interaction_limit_is_one_hundred_unless_config_or_flag_says_otherwise() {
+    let workspace = Workspace::new();
+    workspace.configure(Wire::Omlx.name(), "test-model", None);
+    let everyday = |extra: &[&str]| {
+        let provider = ScriptedGateway::replying(Wire::Omlx, vec![content("Ready.")]);
+        let mut args = vec!["run", "--prompt", "Hello.", "--json"];
+        args.extend_from_slice(extra);
+        let summary = run_json(&provider, &workspace, &args);
+        let limit = interaction_limit_in(&provider.requests()[0]);
+        assert_eq!(summary["max_model_interactions"], limit, "{extra:?}");
+        limit
+    };
+    assert_eq!(everyday(&[]), 100, "built-in everyday default");
+    let setup = execute(
+        microgentic(),
+        &["setup", "--max-model-interactions", "40", "--apply"],
+        &ScriptedGateway::replying(Wire::Omlx, vec![]),
+        &workspace,
+    );
+    assert!(setup.status.success(), "{}", stderr(&setup));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&workspace.config).unwrap()).unwrap();
+    assert_eq!(saved["max_model_interactions"], 40);
+    assert_eq!(everyday(&[]), 40, "config.json value");
+    assert_eq!(
+        everyday(&["--max-model-interactions", "30"]),
+        30,
+        "a flag beats config.json"
+    );
+    assert_eq!(
+        everyday(&["--max-tool-iterations", "31"]),
+        31,
+        "the deprecated alias still overrides"
+    );
+
+    // Research runs and benchmark mode keep the historical limit and never
+    // read config.json.
+    std::fs::write(workspace.base.join("task.md"), "Finish.").unwrap();
+    let provider = ScriptedGateway::replying(Wire::Omlx, vec![content("DONE")]);
+    let experiment = workspace.base.display().to_string();
+    let research = run_json(
+        &provider,
+        &workspace,
+        &[
+            "run",
+            "--experiment",
+            &experiment,
+            "--provider",
+            "omlx",
+            "--json",
+        ],
+    );
+    assert_eq!(research["max_model_interactions"], 75);
+    assert_eq!(interaction_limit_in(&provider.requests()[0]), 75);
+    let provider = ScriptedGateway::replying(Wire::Omlx, vec![content("DONE")]);
+    let benchmark = run_json(
+        &provider,
+        &workspace,
+        &[
+            "benchmark",
+            "run",
+            "--experiment",
+            &experiment,
+            "--provider",
+            "omlx",
+            "--max-iterations",
+            "1",
+        ],
+    );
+    assert_eq!(benchmark["max_model_interactions"], 75);
+    assert_eq!(interaction_limit_in(&provider.requests()[0]), 75);
+}
+
+#[test]
+fn interaction_limit_before_a_command_is_refused() {
+    let workspace = Workspace::new();
+    let provider = ScriptedGateway::replying(Wire::Omlx, vec![content("Hi.")]);
+    let error = execute_input_result(
+        microgentic(),
+        &["--max-model-interactions", "120", "run", "--prompt", "Hi."],
+        &provider,
+        &workspace,
+        b"",
+    )
+    .err()
+    .expect("the run is refused");
+    assert_eq!(
+        format!("{error:#}"),
+        "usage error: --max-model-interactions before a command applies to a new conversation; give it after run, setup, or session resume to configure that command"
+    );
+    assert_eq!(provider.request_count(), 0);
+}
+
 fn metadata(tokens: usize, field: &str, num_ctx: Option<usize>) -> ModelContextWindow {
     ModelContextWindow {
         max_context_tokens: tokens.try_into().unwrap(),

@@ -16,6 +16,10 @@ pub struct Preferences {
     /// Maximum generated tokens per request, including reasoning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
+    /// Maximum model interactions per agent turn for everyday runs and the
+    /// conversation. Default 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_model_interactions: Option<usize>,
     /// Advanced: all standing context as a fraction of the window, recorded
     /// against in traces. Default 0.15.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +38,7 @@ impl Default for Preferences {
             model: Provider::default().default_model().into(),
             reasoning_effort: None,
             max_tokens: None,
+            max_model_interactions: None,
             standing_context_limit: None,
             guidance_fraction: None,
         }
@@ -56,6 +61,9 @@ impl Preferences {
         }
         if self.max_tokens == Some(0) {
             bail!("max_tokens must be greater than zero");
+        }
+        if self.max_model_interactions == Some(0) {
+            bail!("max_model_interactions must be greater than zero");
         }
         for (key, value) in [
             ("standing_context_limit", self.standing_context_limit),
@@ -159,6 +167,38 @@ mod tests {
         assert_eq!(
             load(&path).unwrap().unwrap().reasoning_effort.as_deref(),
             Some("low")
+        );
+    }
+
+    #[test]
+    fn model_interaction_limit_round_trips_and_rejects_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        save(&path, &Preferences::default()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("max_model_interactions"), "{text}");
+        assert_eq!(load(&path).unwrap().unwrap().max_model_interactions, None);
+        let prefs = Preferences {
+            max_model_interactions: Some(140),
+            ..Default::default()
+        };
+        save(&path, &prefs).unwrap();
+        assert_eq!(
+            load(&path).unwrap().unwrap().max_model_interactions,
+            Some(140)
+        );
+        let zero = Preferences {
+            max_model_interactions: Some(0),
+            ..Default::default()
+        };
+        let error = save(&path, &zero).unwrap_err().to_string();
+        assert!(
+            error.contains("max_model_interactions must be greater than zero"),
+            "{error}"
+        );
+        assert_eq!(
+            load(&path).unwrap().unwrap().max_model_interactions,
+            Some(140)
         );
     }
 }

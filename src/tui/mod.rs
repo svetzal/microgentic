@@ -356,6 +356,11 @@ fn start_reply(view: &mut View, session: &mut Session, prompt: &str) -> Result<O
     if let Some(limit) = settings.max_tokens {
         command.arg("--max-tokens").arg(limit.to_string());
     }
+    if let Some(limit) = settings.max_model_interactions {
+        command
+            .arg("--max-model-interactions")
+            .arg(limit.to_string());
+    }
     if session.preserve_reasoning {
         command.arg("--preserve-reasoning");
     }
@@ -518,19 +523,27 @@ fn draw(
     Ok(())
 }
 
+/// Request limits given on the command line for this conversation. Each
+/// one replaces the saved setting and is kept with a resumed session.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Overrides {
+    pub max_tokens: Option<usize>,
+    pub max_model_interactions: Option<usize>,
+}
+
 pub async fn run(
     config: Option<PathBuf>,
     agent: Option<crate::agent_file::AgentFile>,
-    max_tokens: Option<usize>,
+    overrides: Overrides,
 ) -> Result<()> {
-    run_session(config, agent, None, max_tokens).await
+    run_session(config, agent, None, overrides).await
 }
 
 pub(crate) async fn resume(
     config: Option<PathBuf>,
     id: &str,
     agent: Option<String>,
-    max_tokens: Option<usize>,
+    overrides: Overrides,
 ) -> Result<()> {
     let path = crate::sessions::resolve(&crate::preferences::state_root()?, id)?;
     let owner = crate::sessions::Lease::owner(&path)?;
@@ -554,7 +567,7 @@ pub(crate) async fn resume(
             .transpose()?
     };
     drop(worker);
-    run_session(config, agent, Some((path, state, prefs, owner)), max_tokens).await
+    run_session(config, agent, Some((path, state, prefs, owner)), overrides).await
 }
 
 async fn run_session(
@@ -566,7 +579,7 @@ async fn run_session(
         crate::preferences::Preferences,
         crate::sessions::Lease,
     )>,
-    max_tokens: Option<usize>,
+    overrides: Overrides,
 ) -> Result<()> {
     let path = std::env::current_dir()?.join(crate::preferences::config_path(config.as_deref())?);
     let mut session = Session::new(
@@ -588,15 +601,25 @@ async fn run_session(
         crate::conversation::save_saved(&path, &state)?;
         restored = Some(state);
     }
-    if let Some(limit) = max_tokens {
+    if let Some(limit) = overrides.max_tokens {
         session.settings.max_tokens = Some(limit);
         if let Some(state) = &mut restored {
             state.max_tokens = Some(limit);
-            crate::conversation::save_saved(
-                session.state.as_ref().context("resumed session path")?,
-                state,
-            )?;
         }
+    }
+    if let Some(limit) = overrides.max_model_interactions {
+        session.settings.max_model_interactions = Some(limit);
+        if let Some(state) = &mut restored {
+            state.max_model_interactions = Some(limit);
+        }
+    }
+    if let Some(state) = &restored
+        && (overrides.max_tokens.is_some() || overrides.max_model_interactions.is_some())
+    {
+        crate::conversation::save_saved(
+            session.state.as_ref().context("resumed session path")?,
+            state,
+        )?;
     }
     session.config_path = Some(path.clone());
     // A file too large for the model's known window is refused before the
