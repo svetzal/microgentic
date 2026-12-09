@@ -10,6 +10,8 @@ The release workflow publishes each version's section as its GitHub release note
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-09
+
 ### Changed
 
 - Everyday runs, the conversation, and the tasks it starts now allow 100 model
@@ -19,6 +21,12 @@ The release workflow publishes each version's section as its GitHub release note
   resumed session takes `--max-model-interactions` as an override, and a
   session keeps the limit it used. Benchmark mode, research runs, and the
   compatibility executable keep 75 and ignore the settings file.
+- Mojentic 3.0.2 and current dependency releases.
+
+### Security
+
+- Updated `quinn-udp` (RUSTSEC-2026-0538) and `anyhow`, `ignore` and `url`
+  (RUSTSEC-2026-0592).
 
 ## [0.10.0] - 2026-11-14
 
@@ -455,7 +463,8 @@ experimental harness into a small terminal interface for everyday use.
 - A successful process exit still needs inspection of the native terminal
   result when classifying benchmark outcomes.
 
-[Unreleased]: https://github.com/svetzal/microgentic/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/svetzal/microgentic/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/svetzal/microgentic/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/svetzal/microgentic/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/svetzal/microgentic/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/svetzal/microgentic/compare/v0.7.0...v0.8.0
