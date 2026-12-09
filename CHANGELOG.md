@@ -10,6 +10,16 @@ The release workflow publishes each version's section as its GitHub release note
 
 ## [Unreleased]
 
+### Changed
+
+- Everyday runs, the conversation, and the tasks it starts now allow 100 model
+  interactions per agent turn instead of 75. Change the default with
+  `setup --max-model-interactions N --apply`, which saves
+  `max_model_interactions` in the settings file. A new conversation or a
+  resumed session takes `--max-model-interactions` as an override, and a
+  session keeps the limit it used. Benchmark mode, research runs, and the
+  compatibility executable keep 75 and ignore the settings file.
+
 ## [0.10.0] - 2026-11-14
 
 ### Added

@@ -26,6 +26,14 @@ use std::process::ExitCode;
 
 const DEFAULT_MODEL: &str = "Qwen3.8-27B-MLX-8bit";
 
+/// Model interactions per agent turn for everyday runs and the conversation,
+/// unless a flag or `max_model_interactions` in config.json says otherwise.
+pub(crate) const DEFAULT_MAX_MODEL_INTERACTIONS: usize = 100;
+
+/// The historical per-turn limit that benchmark, research and compatibility
+/// runs keep; their gateway requests are pinned to it.
+const HISTORICAL_MAX_MODEL_INTERACTIONS: usize = 75;
+
 pub(crate) fn model_context_window_tokens(model: &str) -> Option<usize> {
     match model {
         DEFAULT_MODEL | "qwen3.8:27b-mxfp8" => Some(262_144),
@@ -54,6 +62,14 @@ fn parse_token_limit(value: &str) -> Result<usize, String> {
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(|| "token limit must be a positive integer".into())
+}
+
+fn parse_interaction_limit(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "model interaction limit must be a positive integer".into())
 }
 
 pub(crate) fn parse_reasoning_effort(
@@ -93,6 +109,10 @@ struct Cli {
     /// Maximum generated tokens per conversation request, including reasoning (default: 16384).
     #[arg(long, value_parser = parse_token_limit)]
     max_tokens: Option<usize>,
+    /// Maximum model interactions per conversation turn (default: 100, or
+    /// max_model_interactions in config.json).
+    #[arg(long, value_parser = parse_interaction_limit)]
+    max_model_interactions: Option<usize>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -160,14 +180,15 @@ struct RunArgs {
     #[arg(long, default_value_t = 10, help_heading = "Advanced / research")]
     max_iterations: usize,
 
-    /// Maximum model interaction cycles per agent turn.
+    /// Maximum model interaction cycles per agent turn. Default 100 for everyday
+    /// runs and the conversation, or max_model_interactions in config.json;
+    /// 75 in benchmark and research runs.
     #[arg(
         long,
         alias = "max-tool-iterations",
-        default_value_t = 75,
         help_heading = "Advanced / research"
     )]
-    max_model_interactions: usize,
+    max_model_interactions: Option<usize>,
 
     /// Context window for harness accounting and Ollama num_ctx; configure the actual oMLX, vLLM, or LM Studio limit on the server.
     /// Defaults to 262144 for Qwen3.8-27B-MLX-8bit and Mojentic accounting otherwise.
@@ -319,7 +340,9 @@ impl RunArgs {
             contract_file: self.contract,
             model,
             max_iterations: self.max_iterations,
-            max_model_interactions: self.max_model_interactions,
+            max_model_interactions: self
+                .max_model_interactions
+                .unwrap_or(HISTORICAL_MAX_MODEL_INTERACTIONS),
             context_window_tokens,
             packet_type: self.packet_type,
             expected_output_tokens,
@@ -684,12 +707,58 @@ mod tests {
     }
 
     #[test]
-    fn model_interaction_limit_defaults_to_seventy_five() {
+    fn research_runs_keep_the_historical_model_interaction_limit() {
         let cli = Cli::try_parse_from(["harness", "run", "--experiment", "."]).unwrap();
         let Command::Run(args) = cli.command.unwrap() else {
             panic!("expected run command");
         };
-        assert_eq!(args.max_model_interactions, 75);
+        assert_eq!(args.max_model_interactions, None);
+        assert_eq!(args.into_config().unwrap().max_model_interactions, 75);
+    }
+
+    #[test]
+    fn interaction_limit_flags_accept_only_positive_integers() {
+        for args in [
+            vec!["microgentic", "--max-model-interactions", "0"],
+            vec!["microgentic", "setup", "--max-model-interactions", "0"],
+            vec!["microgentic", "setup", "--max-model-interactions", "many"],
+            vec![
+                "microgentic",
+                "session",
+                "resume",
+                "session-AbCd12",
+                "--max-model-interactions",
+                "0",
+            ],
+        ] {
+            let error = Cli::try_parse_from(&args).unwrap_err().to_string();
+            assert!(
+                error.contains("model interaction limit must be a positive integer"),
+                "{args:?}: {error}"
+            );
+        }
+        let cli = Cli::try_parse_from(["microgentic", "--max-model-interactions", "120"]).unwrap();
+        assert_eq!(cli.max_model_interactions, Some(120));
+        let cli = Cli::try_parse_from([
+            "microgentic",
+            "session",
+            "resume",
+            "session-AbCd12",
+            "--max-model-interactions",
+            "130",
+        ])
+        .unwrap();
+        let Some(Command::Session {
+            command:
+                SessionCommand::Resume {
+                    max_model_interactions,
+                    ..
+                },
+        }) = cli.command
+        else {
+            panic!("expected session resume");
+        };
+        assert_eq!(max_model_interactions, Some(130));
     }
 
     #[test]
@@ -706,7 +775,7 @@ mod tests {
         let Command::Run(args) = cli.command.unwrap() else {
             panic!("expected run command");
         };
-        assert_eq!(args.max_model_interactions, 61);
+        assert_eq!(args.max_model_interactions, Some(61));
     }
 
     #[test]
@@ -938,6 +1007,9 @@ enum SessionCommand {
         /// Override the saved output token limit, keeping conversation history.
         #[arg(long, value_parser = parse_token_limit)]
         max_tokens: Option<usize>,
+        /// Override the saved model interaction limit per turn, keeping conversation history.
+        #[arg(long, value_parser = parse_interaction_limit)]
+        max_model_interactions: Option<usize>,
     },
 }
 
@@ -1016,6 +1088,10 @@ struct SetupArgs {
     /// Default output limit, including reasoning (default: 16384).
     #[arg(long, value_parser = parse_token_limit)]
     max_tokens: Option<usize>,
+    /// Default model interactions per agent turn for everyday runs and the
+    /// conversation (default: 100).
+    #[arg(long, value_parser = parse_interaction_limit)]
+    max_model_interactions: Option<usize>,
     /// Save the reviewed configuration. Without this flag setup only previews.
     #[arg(long)]
     apply: bool,
@@ -1085,7 +1161,15 @@ async fn dispatch_cli(
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             bail!("interactive mode needs a terminal; try: echo 'Hello!' | microgentic run");
         }
-        crate::tui::run(cli.config, agent, cli.max_tokens).await?;
+        crate::tui::run(
+            cli.config,
+            agent,
+            crate::tui::Overrides {
+                max_tokens: cli.max_tokens,
+                max_model_interactions: cli.max_model_interactions,
+            },
+        )
+        .await?;
         return Ok(ExitCode::SUCCESS);
     };
     if cli.agent.is_some() {
@@ -1096,6 +1180,11 @@ async fn dispatch_cli(
     if cli.max_tokens.is_some() {
         return Err(usage_error(
             "--max-tokens before a command applies to a new conversation; give it after run, setup, or session resume to configure that command",
+        ));
+    }
+    if cli.max_model_interactions.is_some() {
+        return Err(usage_error(
+            "--max-model-interactions before a command applies to a new conversation; give it after run, setup, or session resume to configure that command",
         ));
     }
     match command {
@@ -1140,13 +1229,23 @@ async fn dispatch_cli(
                 id,
                 agent,
                 max_tokens,
+                max_model_interactions,
             } => {
                 if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                     bail!(
                         "session resume needs a terminal; use microgentic session list --json to inspect saved sessions"
                     );
                 }
-                crate::tui::resume(cli.config, &id, agent, max_tokens).await?;
+                crate::tui::resume(
+                    cli.config,
+                    &id,
+                    agent,
+                    crate::tui::Overrides {
+                        max_tokens,
+                        max_model_interactions,
+                    },
+                )
+                .await?;
             }
         },
         Command::Setup(args) => setup(args, cli.config.as_deref())?,
@@ -1571,6 +1670,8 @@ fn prepare_run_with_mode(
                 run.standing_context_limit.or(prefs.standing_context_limit);
             run.guidance_fraction = run.guidance_fraction.or(prefs.guidance_fraction);
             run.max_tokens = run.max_tokens.or(prefs.max_tokens);
+            run.max_model_interactions =
+                run.max_model_interactions.or(prefs.max_model_interactions);
             let provider = run.provider.unwrap_or(prefs.provider);
             if run.model.is_none() && provider == prefs.provider {
                 run.model = Some(prefs.model);
@@ -1585,6 +1686,14 @@ fn prepare_run_with_mode(
             }
             run.provider = Some(provider);
         }
+    }
+    // Everyday runs and the conversation allow more interactions per turn
+    // than the historical limit; the TUI passes its resolved setting to the
+    // worker, which otherwise receives this default.
+    if everyday {
+        run.max_model_interactions = run
+            .max_model_interactions
+            .or(Some(DEFAULT_MAX_MODEL_INTERACTIONS));
     }
     let input = if !advanced || run.prompt.is_some() {
         read_stdin()?
@@ -1715,7 +1824,8 @@ fn setup(args: SetupArgs, explicit_path: Option<&Path>) -> Result<()> {
     let wizard = args.provider.is_none()
         && args.model.is_none()
         && args.reasoning_effort.is_none()
-        && args.max_tokens.is_none();
+        && args.max_tokens.is_none()
+        && args.max_model_interactions.is_none();
     if wizard && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()) {
         bail!(
             "setup needs settings or a terminal; try microgentic setup --provider ollama --model qwen3.8:27b-mxfp8 --reasoning-effort default --apply"
@@ -1759,6 +1869,9 @@ fn setup(args: SetupArgs, explicit_path: Option<&Path>) -> Result<()> {
     }
     if let Some(limit) = args.max_tokens {
         prefs.max_tokens = Some(limit);
+    }
+    if let Some(limit) = args.max_model_interactions {
+        prefs.max_model_interactions = Some(limit);
     }
     prefs.validate()?;
     if args.apply {
@@ -1811,18 +1924,33 @@ fn setup(args: SetupArgs, explicit_path: Option<&Path>) -> Result<()> {
                 .unwrap_or(crate::agent::DEFAULT_MAX_TOKENS),
             prefs.max_tokens.unwrap_or(crate::agent::DEFAULT_MAX_TOKENS)
         );
+        println!(
+            "Max model interactions: {} → {} (per turn)",
+            before
+                .as_ref()
+                .and_then(|p| p.max_model_interactions)
+                .unwrap_or(DEFAULT_MAX_MODEL_INTERACTIONS),
+            prefs
+                .max_model_interactions
+                .unwrap_or(DEFAULT_MAX_MODEL_INTERACTIONS)
+        );
         if !args.apply {
             let token_flag = prefs
                 .max_tokens
                 .map(|n| format!(" --max-tokens {n}"))
                 .unwrap_or_default();
+            let interaction_flag = prefs
+                .max_model_interactions
+                .map(|n| format!(" --max-model-interactions {n}"))
+                .unwrap_or_default();
             println!(
-                "Save these settings with:\n  microgentic --config {} setup --provider {} --model {} --reasoning-effort {}{} --apply",
+                "Save these settings with:\n  microgentic --config {} setup --provider {} --model {} --reasoning-effort {}{}{} --apply",
                 shell_quote(&path.to_string_lossy()),
                 prefs.provider.as_str(),
                 shell_quote(&prefs.model),
                 prefs.reasoning_effort.as_deref().unwrap_or("default"),
-                token_flag
+                token_flag,
+                interaction_flag
             );
         }
     }

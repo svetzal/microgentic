@@ -80,6 +80,10 @@ pub(crate) struct SessionState {
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_tokens: Option<usize>,
+    /// The model interaction limit the last exchange used; sessions saved
+    /// before it was recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_model_interactions: Option<usize>,
     pub(crate) preserve_reasoning: bool,
     pub(crate) messages: Vec<LlmMessage>,
     pub(crate) last_error: Option<String>,
@@ -218,6 +222,7 @@ impl ConversationRun {
                 model: config.model.clone(),
                 reasoning_effort: config.reasoning_effort,
                 max_tokens: config.max_tokens,
+                max_model_interactions: Some(config.max_model_interactions),
                 preserve_reasoning: config.preserve_reasoning,
                 messages: Vec::new(),
                 last_error: None,
@@ -250,6 +255,7 @@ impl ConversationRun {
                 .max_tokens
                 .unwrap_or(crate::agent::DEFAULT_MAX_TOKENS),
         );
+        state.max_model_interactions = Some(config.max_model_interactions);
         state.agent_path = config.agent.as_ref().map(|agent| agent.path.clone());
         state.standing_context_limit = config.standing_context_limit;
         state.guidance_fraction = config.guidance_fraction;
@@ -792,6 +798,7 @@ mod tests {
                 model: "test".into(),
                 reasoning_effort: None,
                 max_tokens: None,
+                max_model_interactions: None,
                 preserve_reasoning: true,
                 messages: history,
                 last_error: None,
