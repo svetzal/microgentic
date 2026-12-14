@@ -10,6 +10,11 @@ The release workflow publishes each version's section as its GitHub release note
 
 ## [Unreleased]
 
+### Changed
+
+- Mojentic is 4.0.0. Requests to oMLX, Ollama and OpenAI-compatible servers do not
+  change.
+
 ## [0.11.0] - 2026-12-09
 
 ### Changed

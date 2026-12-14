@@ -486,6 +486,7 @@ mod tests {
                 object: None,
                 tool_calls: Vec::new(),
                 thinking: Some("brief reasoning".into()),
+                native_items: None,
             })
         }
 

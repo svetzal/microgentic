@@ -835,6 +835,7 @@ mod tests {
                 tool_calls: Some(vec![call]),
                 image_paths: None,
                 reasoning_content: None,
+                native_items: None,
             });
         }
         result

@@ -327,6 +327,7 @@ fn completed(tools: Vec<LlmToolCall>) -> RecoveryStreamEvent {
             object: None,
             tool_calls: tools,
             evidence: Default::default(),
+            native_items: None,
         },
         report: RecoveryReport {
             identity: identity(),

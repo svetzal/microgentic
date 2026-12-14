@@ -170,6 +170,8 @@ impl Probe<'_> {
         );
         while let Some(chunk) = stream.next().await {
             match chunk? {
+                // Only Mojentic's OpenAI Responses API sends this, and no provider here uses it.
+                StreamChunk::Completed { .. } => {}
                 StreamChunk::Content(s) => {
                     if !s.is_empty() {
                         first.get_or_insert(start.elapsed().as_secs_f64());
@@ -319,6 +321,7 @@ async fn run(cfg: &Config, trace: &TraceRecorder) -> Result<Value> {
                 tool_calls: Some(reply.calls.clone()),
                 image_paths: None,
                 reasoning_content: reply.reasoning_content,
+                native_items: None,
             });
             messages.push(LlmMessage {
                 role: MessageRole::Tool,
@@ -326,6 +329,7 @@ async fn run(cfg: &Config, trace: &TraceRecorder) -> Result<Value> {
                 tool_calls: Some(reply.calls),
                 image_paths: None,
                 reasoning_content: None,
+                native_items: None,
             });
         }
         Ok(json!({"status":"semantic_failure","passed":false,"reason":"call budget exhausted"}))

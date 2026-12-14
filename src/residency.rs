@@ -802,6 +802,7 @@ mod tests {
             tool_calls: Some(vec![call]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         }
     }
 
@@ -825,6 +826,7 @@ mod tests {
             tool_calls: Some(vec![call(Some("c1"), "read_file", "sub/a.txt")]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         };
         let messages = vec![
             LlmMessage::system(&system),

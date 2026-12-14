@@ -3207,6 +3207,8 @@ async fn stream_response<G: LlmGateway + ?Sized>(
                         break;
                     }
                 }
+                // Only Mojentic's OpenAI Responses API sends this, and microgentic does not use it.
+                Ok(StreamChunk::Completed { .. }) => {}
                 Ok(StreamChunk::Progress(progress)) => {
                     last_observable_progress = Instant::now();
                     stalled_candidate_checks = 0;
@@ -3447,6 +3449,7 @@ async fn stream_response<G: LlmGateway + ?Sized>(
             image_paths: None,
             reasoning_content: (!call_interrupted && !call_reasoning.is_empty())
                 .then_some(call_reasoning),
+            native_items: None,
         };
         let assistant_chars = message_chars(&assistant_message);
         current_messages.push(assistant_message);
@@ -3481,6 +3484,7 @@ async fn stream_response<G: LlmGateway + ?Sized>(
                 tool_calls: Some(vec![call.clone()]),
                 image_paths: None,
                 reasoning_content: None,
+                native_items: None,
             };
             let tool_message_chars = message_chars(&tool_message);
             current_messages.push(tool_message);
@@ -5231,6 +5235,7 @@ fn consolidated_file_observation_messages(
         tool_calls: Some(calls.clone()),
         image_paths: None,
         reasoning_content: None,
+        native_items: None,
     };
     let tools = calls
         .into_iter()
@@ -5241,6 +5246,7 @@ fn consolidated_file_observation_messages(
             tool_calls: Some(vec![call]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         })
         .collect();
     (assistant, tools)
@@ -7165,6 +7171,7 @@ mod tests {
                 }]),
                 image_paths: None,
                 reasoning_content: None,
+                native_items: None,
             },
             LlmMessage {
                 role: MessageRole::Tool,
@@ -7172,6 +7179,7 @@ mod tests {
                 tool_calls: None,
                 image_paths: None,
                 reasoning_content: None,
+                native_items: None,
             },
         ];
         let config = CompletionConfig {
@@ -7236,6 +7244,7 @@ mod tests {
                 tool_calls: Some(vec![call.clone()]),
                 image_paths: None,
                 reasoning_content: None,
+                native_items: None,
             },
             LlmMessage {
                 role: MessageRole::Tool,
@@ -7254,6 +7263,7 @@ mod tests {
                 tool_calls: Some(vec![call]),
                 image_paths: None,
                 reasoning_content: None,
+                native_items: None,
             },
         ]
     }
@@ -7434,6 +7444,7 @@ mod tests {
             tool_calls: Some(vec![read_call.clone(), shell_call.clone()]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         }];
         messages.push(LlmMessage {
             role: MessageRole::Tool,
@@ -7452,6 +7463,7 @@ mod tests {
             tool_calls: Some(vec![read_call]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
         messages.push(LlmMessage {
             role: MessageRole::Tool,
@@ -7466,6 +7478,7 @@ mod tests {
             tool_calls: Some(vec![shell_call]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
 
         coalesce_retained_file_observations(&mut messages, &trace, 1, 1, 131_072).unwrap();
@@ -7518,6 +7531,7 @@ mod tests {
             tool_calls: Some(vec![shell_call.clone()]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
         messages.push(LlmMessage {
             role: MessageRole::Tool,
@@ -7532,6 +7546,7 @@ mod tests {
             tool_calls: Some(vec![shell_call]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
         messages.extend(read_exchange(
             "read-2",
@@ -7646,6 +7661,7 @@ mod tests {
             tool_calls: Some(vec![write_call.clone()]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
         messages.push(LlmMessage {
             role: MessageRole::Tool,
@@ -7653,6 +7669,7 @@ mod tests {
             tool_calls: Some(vec![write_call]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
         messages.extend(read_exchange(
             "read-after",
@@ -7705,6 +7722,7 @@ mod tests {
             tool_calls: Some(vec![write_call.clone()]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
         messages.push(LlmMessage {
             role: MessageRole::Tool,
@@ -7718,6 +7736,7 @@ mod tests {
             tool_calls: Some(vec![write_call]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
         messages.extend(read_exchange(
             "read-after-1",
@@ -8080,6 +8099,7 @@ mod tests {
                 }]),
                 image_paths: None,
                 reasoning_content: None,
+                native_items: None,
             });
         }
 
@@ -8154,6 +8174,7 @@ mod tests {
             }]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
 
         compact_retained_tool_results(
@@ -8193,6 +8214,7 @@ mod tests {
             }]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
         let failed_validation = serde_json::json!({
             "validation_probe": true,
@@ -8211,6 +8233,7 @@ mod tests {
             }]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
         messages.push(LlmMessage {
             role: MessageRole::Tool,
@@ -8222,6 +8245,7 @@ mod tests {
             }]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
 
         compact_retained_tool_results(
@@ -8274,6 +8298,7 @@ mod tests {
                 }]),
                 image_paths: None,
                 reasoning_content: None,
+                native_items: None,
             });
         }
         messages.push(LlmMessage {
@@ -8286,6 +8311,7 @@ mod tests {
             }]),
             image_paths: None,
             reasoning_content: None,
+            native_items: None,
         });
 
         compact_retained_tool_results(
@@ -11959,6 +11985,7 @@ mod tests {
                 object: None,
                 tool_calls: Vec::new(),
                 thinking: Some("scripted advisory reasoning".into()),
+                native_items: None,
             })
         }
 

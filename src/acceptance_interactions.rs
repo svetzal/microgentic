@@ -985,6 +985,7 @@ mod tests {
                 object: None,
                 tool_calls: Vec::new(),
                 thinking: Some("interaction reasoning".into()),
+                native_items: None,
             })
         }
 
