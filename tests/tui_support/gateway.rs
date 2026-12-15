@@ -90,21 +90,9 @@ pub enum Reply {
 }
 
 /// What a script sees about a model request.
-pub struct ModelRequest<'a> {
+pub struct ModelRequest {
     /// 1-based count of model requests so far, including this one.
     pub number: usize,
-    pub body: &'a Value,
-}
-
-impl ModelRequest<'_> {
-    /// The text of the last message, usually the user's prompt.
-    pub fn last_message(&self) -> &str {
-        self.body["messages"]
-            .as_array()
-            .and_then(|messages| messages.last())
-            .and_then(|message| message["content"].as_str())
-            .unwrap_or_default()
-    }
 }
 
 use std::fs::{File, OpenOptions};
@@ -133,19 +121,12 @@ impl ScriptedGateway {
         wire: Wire,
         script: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
     ) -> Self {
-        Self::start_with_models(wire, &["test-model", "other-model"], script)
-    }
-    pub fn start_with_models(
-        wire: Wire,
-        models: &[&str],
-        script: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
-    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let input = control_pipe(&root.path().join("requests"));
 
         std::fs::write(
             root.path().join("metadata.json"),
-            json!({"models":models,"window":null}).to_string(),
+            json!({"window":null}).to_string(),
         )
         .unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -168,10 +149,7 @@ impl ScriptedGateway {
                     requests.push(body.clone());
                     requests.len()
                 };
-                let steps = match script(&ModelRequest {
-                    number,
-                    body: &body,
-                }) {
+                let steps = match script(&ModelRequest { number }) {
                     Reply::Stream(steps) => steps,
                     Reply::Status(status) => {
                         writeln!(
@@ -216,11 +194,6 @@ impl ScriptedGateway {
     pub fn replying(wire: Wire, steps: Vec<Step>) -> Self {
         Self::start(wire, move |_| Reply::Stream(steps.clone()))
     }
-    pub fn turns(wire: Wire, turns: Vec<Vec<Step>>) -> Self {
-        Self::start(wire, move |request| {
-            Reply::Stream(turns[(request.number - 1).min(turns.len() - 1)].clone())
-        })
-    }
     pub fn wire(&self) -> Wire {
         self.wire
     }
@@ -230,16 +203,16 @@ impl ScriptedGateway {
     pub fn request_count(&self) -> usize {
         self.requests().len()
     }
-    pub fn fail_listing(&self, message: &str) {
+    /// The window the provider reports for any model.
+    pub fn advertise_window(&self, tokens: usize) {
         let path = self.root.path().join("metadata.json");
         let mut metadata: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        metadata["models_error"] = json!(message);
-        std::fs::write(path, metadata.to_string()).unwrap();
-    }
-    pub fn advertise_window(&self, tokens: Option<usize>) {
-        let path = self.root.path().join("metadata.json");
-        let mut metadata: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        metadata["window"] = tokens.map(|tokens|json!({"max_context_tokens":tokens,"field":match self.wire {Wire::Omlx=>"max_model_len",Wire::Ollama=>"model_info.test.context_length"},"model_num_ctx":null})).unwrap_or(Value::Null);
+        let field = match self.wire {
+            Wire::Omlx => "max_model_len",
+            Wire::Ollama => "model_info.test.context_length",
+        };
+        metadata["window"] =
+            json!({"max_context_tokens": tokens, "field": field, "model_num_ctx": null});
         std::fs::write(path, metadata.to_string()).unwrap();
     }
     pub fn metadata(&self) -> Vec<Value> {

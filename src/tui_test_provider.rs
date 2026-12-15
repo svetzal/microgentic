@@ -1,4 +1,7 @@
-//! Socket-free gateway for executable TUI tests, excluded from every release profile.
+//! Socket-free gateway for the on-demand TUI integration suite (`tests/tui.rs`),
+//! excluded from every release profile. Workers find it through
+//! `MICROGENTIC_TUI_SCRIPT`; it answers streams, context-window lookups and
+//! session summaries from the suite's scripted gateway.
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use mojentic::llm::gateway::{ModelContextWindow, StreamChunk};
@@ -23,7 +26,7 @@ fn error(error: impl std::fmt::Display) -> mojentic::error::MojenticError {
     mojentic::error::MojenticError::GatewayError(error.to_string())
 }
 impl Gateway {
-    fn metadata(&self, operation: &str, model: Option<&str>) -> mojentic::Result<Value> {
+    fn metadata(&self, operation: &str, model: &str) -> mojentic::Result<Value> {
         let mut log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -84,18 +87,13 @@ impl LlmGateway for Gateway {
         Err(error("unexpected embeddings"))
     }
     async fn get_available_models(&self) -> mojentic::Result<Vec<String>> {
-        let metadata = self.metadata("models", None)?;
-        if let Some(message) = metadata["models_error"].as_str() {
-            return Err(error(message));
-        }
-        serde_json::from_value(metadata["models"].clone()).map_err(error)
+        Err(error("unexpected model listing"))
     }
     async fn get_model_context_window(
         &self,
         model: &str,
     ) -> mojentic::Result<Option<ModelContextWindow>> {
-        serde_json::from_value(self.metadata("window", Some(model))?["window"].clone())
-            .map_err(error)
+        serde_json::from_value(self.metadata("window", model)?["window"].clone()).map_err(error)
     }
     fn complete_stream<'a>(
         &'a self,

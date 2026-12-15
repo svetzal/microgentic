@@ -519,6 +519,7 @@ fn the_conversation_reports_a_bad_agent_before_it_opens() {
         .block_on(super::dispatch_cli(
             cli,
             false,
+            false,
             &mut Vec::new(),
             &mut Vec::new(),
         ))

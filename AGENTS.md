@@ -51,16 +51,32 @@ cargo build --locked --release --bins
 mdbook build book
 ```
 
-No suite in this repository is designated integration or end-to-end. The
-`tests/` Cargo layout is not an exception to the test I/O rules: tests must make
-no real network connections, open no sockets or servers, and use in-process
-gateway/transport doubles at application I/O boundaries. Drive the public run
-API or actual CLI dispatcher, preserving validation, evidence and settlement.
-Use injected clocks for deadline and elapsed-time behavior; never use real
-sleeps or wall-clock thresholds as behavioral evidence. Preserve executable
-signal/process-group checks and FIFO/readiness handshakes without settling delays.
-Use Rust tests and the existing `tests/support/` workspace fixtures; do not add
-Python scripts under `tests/`.
+Tests do no I/O (Stacey, 2026-12-14). The suite that runs on every build and
+in the gates (`cargo test --locked --all-targets --all-features`) starts no
+processes, opens no terminals, pseudo-terminals, sockets or servers, reads and
+writes no files (temporary files included), reads no environment variables, and
+uses no real clock or sleep. Put the decision in code that takes plain data, or
+drive it in process with an injected gateway and an injected clock, and test
+that. The `tests/` Cargo layout is not an exception. Some lib and `tests/`
+cases still do I/O from before the rule; move them when you touch them, and do
+not add more.
+
+A test that needs a real terminal or OS process is an integration test. Mark it
+`#[ignore = "integration: <what it needs>"]`; it runs only when someone asks for
+it, never in the gates. A test that skips itself when a tool is missing is an
+integration test too. Keep these few. The integration suites are
+`tests/tui.rs`, `tests/termination.rs` and `tests/microgentic_cli.rs`:
+
+```sh
+cargo test --all-features --test tui -- --ignored
+cargo test --all-features --test termination -- --ignored
+cargo test --all-features --test microgentic_cli -- --ignored
+```
+
+Even there, make no real network connections: use the socket-free gateway
+doubles, FIFO/readiness handshakes instead of settling delays, and no
+wall-clock thresholds as behavioral evidence. Use Rust tests and the existing
+`tests/support/` workspace fixtures; do not add Python scripts under `tests/`.
 
 Benchmark continuity runs in-process with
 `cargo test --locked --lib cli::benchmark_continuity`. Fixed gateway request,

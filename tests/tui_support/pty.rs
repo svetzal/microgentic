@@ -2,10 +2,8 @@
 //!
 //! `portable-pty` runs the binary on a real pseudo-terminal (ConPTY on
 //! Windows), and `vt100` parses everything it writes into a cell grid, so
-//! tests assert on rows, cells, attributes and colour rather than bytes. A
-//! reader thread drains the terminal continuously, so the binary never
-//! blocks on a full buffer, and keeps the raw bytes and a history of rendered
-//! screens for the few tests that need them.
+//! tests assert on rendered rows rather than bytes. A reader thread drains
+//! the terminal continuously, so the binary never blocks on a full buffer.
 //!
 //! Completed DEC synchronized updates are observable render events. Waiters
 //! block on a condition variable, with a watchdog only for missing events.
@@ -21,17 +19,12 @@ use std::time::Duration;
 /// How long a wait lasts before the test fails with the current screen.
 pub const WAIT: Duration = Duration::from_secs(20);
 
-/// Most rendered screens kept in the history.
-const MAX_FRAMES: usize = 20_000;
 const BEGIN_UPDATE: &[u8] = b"\x1b[?2026h";
 const END_UPDATE: &[u8] = b"\x1b[?2026l";
 
 struct Shared {
     raw: Vec<u8>,
     parser: vt100::Parser,
-    /// The screen's text after each chunk of output that leaves no
-    /// synchronized update open.
-    frames: Vec<String>,
     /// A synchronized update has begun and not yet ended.
     in_update: bool,
     /// Last completed update, retained while the next frame arrives.
@@ -72,9 +65,6 @@ impl Shared {
 
     fn record_frame(&mut self) {
         self.last_frame = Some(Snapshot(self.parser.screen().clone()));
-        if self.frames.len() < MAX_FRAMES {
-            self.frames.push(self.parser.screen().contents());
-        }
     }
 }
 
@@ -102,8 +92,6 @@ pub struct Tui {
     shared: Arc<Mutex<Shared>>,
     changed: Arc<Condvar>,
     reader: Option<JoinHandle<()>>,
-    /// Frames before this index are ignored by `wait_for_frame`.
-    frame_cursor: usize,
     #[cfg(unix)]
     initial_modes: Option<[libc::tcflag_t; 3]>,
 }
@@ -175,7 +163,6 @@ impl Launch {
         let shared = Arc::new(Mutex::new(Shared {
             raw: Vec::new(),
             parser: vt100::Parser::new(screen_dimension(self.rows), screen_dimension(self.cols), 0),
-            frames: Vec::new(),
             in_update: false,
             last_frame: None,
             ended: false,
@@ -204,7 +191,6 @@ impl Launch {
             shared,
             changed,
             reader: Some(reader),
-            frame_cursor: 0,
             #[cfg(unix)]
             initial_modes,
         }
@@ -300,56 +286,8 @@ impl Snapshot {
         (0..rows).map(|row| self.row(row)).collect()
     }
 
-    pub fn text(&self) -> String {
-        self.rows().join("\n")
-    }
-
-    /// Every row from column `col` to the right edge, with trailing blanks
-    /// removed, for a pane that sits beside other text.
-    pub fn columns_from(&self, col: u16) -> Vec<String> {
-        let (_, cols) = self.size();
-        self.0
-            .rows(col, cols.saturating_sub(col))
-            .map(|row| row.trim_end().to_owned())
-            .collect()
-    }
-
     pub fn contains(&self, needle: &str) -> bool {
         self.rows().iter().any(|row| row.contains(needle))
-    }
-
-    /// The first row and column where `needle` starts.
-    pub fn locate(&self, needle: &str) -> Option<(u16, u16)> {
-        let (rows, cols) = self.size();
-        for row in 0..rows {
-            let mut text = String::new();
-            let mut starts = Vec::new();
-            for col in 0..cols {
-                let cell = self.0.cell(row, col)?;
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                starts.push((text.len(), col));
-                text.push_str(if cell.has_contents() {
-                    cell.contents()
-                } else {
-                    " "
-                });
-            }
-            if let Some(byte) = text.find(needle) {
-                let col = starts
-                    .iter()
-                    .rev()
-                    .find(|(offset, _)| *offset <= byte)
-                    .map_or(0, |(_, col)| *col);
-                return Some((row, col));
-            }
-        }
-        None
-    }
-
-    pub fn cell(&self, row: u16, col: u16) -> &vt100::Cell {
-        self.0.cell(row, col).expect("cell inside the screen")
     }
 }
 
@@ -367,39 +305,7 @@ fn screen_dimension(cells: u16) -> NonZeroU16 {
     NonZeroU16::new(cells).expect("a terminal needs at least one row and column")
 }
 
-/// A named 256-colour index, as crossterm writes ANSI colours.
-pub fn ansi(index: u8) -> vt100::Color {
-    vt100::Color::Idx(index)
-}
-
 impl Tui {
-    pub fn snapshot(&self) -> Snapshot {
-        Snapshot(
-            self.shared
-                .lock()
-                .expect("terminal state")
-                .parser
-                .screen()
-                .clone(),
-        )
-    }
-
-    /// Everything the binary has written, escape sequences included.
-    pub fn raw(&self) -> Vec<u8> {
-        self.shared.lock().expect("terminal state").raw.clone()
-    }
-
-    /// Rendered screens recorded since the last `mark_frames`.
-    pub fn frames_since_mark(&self) -> Vec<String> {
-        let shared = self.shared.lock().expect("terminal state");
-        shared.frames[self.frame_cursor.min(shared.frames.len())..].to_vec()
-    }
-
-    /// Start a new window for `wait_for_frame` and `frames_since_mark`.
-    pub fn mark_frames(&mut self) {
-        self.frame_cursor = self.shared.lock().expect("terminal state").frames.len();
-    }
-
     /// Wait until a completed frame satisfies `test`, and return that screen.
     pub fn wait_for(&self, what: &str, test: impl Fn(&Snapshot) -> bool) -> Snapshot {
         let mut shared = self.shared.lock().unwrap();
@@ -426,28 +332,6 @@ impl Tui {
     /// Wait until the screen shows `needle`.
     pub fn wait_text(&self, needle: &str) -> Snapshot {
         self.wait_for(&format!("{needle:?}"), |screen| screen.contains(needle))
-    }
-
-    /// Wait until some screen rendered since the last mark satisfies `test`,
-    /// so a transient state is not missed between polls. Returns that frame.
-    pub fn wait_for_frame(&self, what: &str, test: impl Fn(&str) -> bool) -> String {
-        let mut shared = self.shared.lock().unwrap();
-        loop {
-            if let Some(frame) = shared.frames[self.frame_cursor..]
-                .iter()
-                .find(|frame| test(frame))
-            {
-                return frame.clone();
-            }
-            assert!(!shared.ended, "terminal ended before {what}");
-            let (next, timeout) = self.changed.wait_timeout(shared, WAIT).unwrap();
-            shared = next;
-            assert!(
-                !timeout.timed_out(),
-                "no terminal event for {what}: {}",
-                shared.parser.screen().contents()
-            );
-        }
     }
 
     pub fn send(&mut self, bytes: &[u8]) {

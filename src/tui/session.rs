@@ -398,19 +398,7 @@ pub(super) async fn finish_model_listing(view: &mut View, session: &mut Session)
 /// Ask the provider for its models, bounded so a stalled server cannot
 /// leave the request open.
 async fn available_models(provider: Provider) -> Result<Vec<String>, String> {
-    let request = async {
-        #[cfg(all(
-            feature = "termination-test-provider",
-            microgentic_termination_test_build,
-            unix
-        ))]
-        if let Some(gateway) =
-            crate::tui_test_provider::gateway(tokio_util::sync::CancellationToken::new())
-        {
-            return gateway.get_available_models().await;
-        }
-        provider.gateway()?.get_available_models().await
-    };
+    let request = async { provider.gateway()?.get_available_models().await };
     match tokio::time::timeout(MODEL_LIST_TIMEOUT, request).await {
         Ok(result) => result.map_err(|error| error.to_string()),
         Err(_) => Err(format!(
@@ -451,6 +439,8 @@ mod tests {
             standing: None,
             guidance_shown: Default::default(),
             context_panel: Default::default(),
+            launching: false,
+            home: None,
         };
         view.history.reset();
         view

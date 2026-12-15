@@ -172,7 +172,13 @@ pub(super) fn execute_input_result(
         && matches!(&cli.command, Some(Command::Run(run)) if run.experiment.is_none() && run.contract.is_none());
     let result = runtime.block_on(ACTIVE.scope(
         io.clone(),
-        dispatch_cli(cli, binary == legacy_binary(), &mut stdout, &mut stderr),
+        dispatch_cli(
+            cli,
+            binary == legacy_binary(),
+            false,
+            &mut stdout,
+            &mut stderr,
+        ),
     ));
     if everyday && result.is_ok() {
         assert_eq!(

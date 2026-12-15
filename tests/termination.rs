@@ -1,4 +1,8 @@
-//! Real CLI signal dispatch with a socket-free gateway and pipe handshakes.
+//! Integration suite: real CLI signal dispatch with a socket-free gateway and
+//! pipe handshakes. It starts processes, creates named pipes and sends
+//! signals, so it runs only on request:
+//!
+//! `cargo test --all-features --test termination -- --ignored`
 #![cfg(all(
     unix,
     feature = "termination-test-provider",
@@ -111,6 +115,7 @@ impl Run {
 }
 
 #[test]
+#[ignore = "integration: starts the microgentic executable and signals it"]
 fn run_started_under_nohup_keeps_ignoring_sighup() {
     let mut run = Run::start("omlx", true, "");
     run.event("stream-ready");
@@ -151,9 +156,14 @@ wait"#;
     assert_cancelled(result, libc::SIGTERM, "SIGTERM");
 }
 
+/// The scripted gateway replaces the provider's, so each provider proves
+/// only that its selection reaches the same cancellation path.
 #[test]
-fn run_stops_on_sigterm_while_a_command_runs_omlx() {
-    command_cancellation("omlx");
+#[ignore = "integration: starts the microgentic executable, its project command and signals them"]
+fn run_stops_on_sigterm_while_a_command_runs() {
+    for provider in ["omlx", "ollama"] {
+        command_cancellation(provider);
+    }
 }
 
 fn assert_cancelled((status, stderr): (ExitStatus, String), signal: i32, name: &str) {
@@ -176,21 +186,15 @@ fn model_cancellation(provider: &str, signal: i32, name: &str) {
 }
 
 #[test]
-fn run_stops_on_sigterm_while_the_model_is_answering_omlx() {
-    model_cancellation("omlx", libc::SIGTERM, "SIGTERM");
+#[ignore = "integration: starts the microgentic executable and signals it"]
+fn run_stops_on_sigterm_while_the_model_is_answering() {
+    for provider in ["omlx", "ollama"] {
+        model_cancellation(provider, libc::SIGTERM, "SIGTERM");
+    }
 }
 
 #[test]
-fn run_stops_on_sigterm_while_the_model_is_answering_ollama() {
-    model_cancellation("ollama", libc::SIGTERM, "SIGTERM");
-}
-
-#[test]
+#[ignore = "integration: starts the microgentic executable and signals it"]
 fn run_stops_on_sighup_while_the_model_is_answering() {
     model_cancellation("omlx", libc::SIGHUP, "SIGHUP");
-}
-
-#[test]
-fn run_stops_on_sigterm_while_a_command_runs_ollama() {
-    command_cancellation("ollama");
 }

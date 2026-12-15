@@ -4,6 +4,8 @@ mod commands;
 mod context_panel;
 mod history;
 mod input;
+#[cfg(test)]
+mod journeys;
 mod launch;
 mod picker;
 mod session;
@@ -36,8 +38,9 @@ use launch::Scene;
 use picker::{Outcome, Panel, PickerKey, Purpose};
 use session::{Session, finish_model_listing, run_command};
 use status_bar::{BarState, ContextUsage, join_segments, status_segments};
+use std::ffi::OsString;
 use std::io::{Write, stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::{
     Arc,
@@ -84,7 +87,8 @@ impl Drop for Screen {
 
 struct ActiveRun {
     pid: Option<u32>,
-    started: launch::Clock,
+    /// When the reply started, on the conversation's own clock.
+    started: Duration,
     cancelled: bool,
     result: JoinHandle<std::io::Result<Output>>,
     events: UnboundedReceiver<ConversationEvent>,
@@ -150,6 +154,10 @@ struct View {
     guidance_shown: std::collections::BTreeSet<String>,
     /// What the model received in its latest request, beside the conversation.
     context_panel: ContextPanel,
+    /// The launch animation plays from the start until it ends or input arrives.
+    launching: bool,
+    /// The user's home directory, so evidence paths under it start with `~`.
+    home: Option<std::ffi::OsString>,
 }
 
 impl View {
@@ -284,7 +292,12 @@ fn bar_state<'a>(view: &View, session: &'a Session) -> BarState<'a> {
 
 /// Act on Enter. Messages wait while a reply is active; commands other than
 /// `/help` are refused then, so a run never changes settings underneath it.
-fn submit(view: &mut View, session: &mut Session, active: &mut Option<ActiveRun>) -> Result<()> {
+fn submit(
+    view: &mut View,
+    session: &mut Session,
+    active: &mut Option<ActiveRun>,
+    now: Duration,
+) -> Result<()> {
     let submission = parse_submission(&view.input);
     if active.is_some() && matches!(submission, Submission::Message(_)) {
         // The draft stays in the input until the current reply settles.
@@ -298,7 +311,7 @@ fn submit(view: &mut View, session: &mut Session, active: &mut Option<ActiveRun>
             view.history.push(Role::UserLabel, "You:");
             view.history.push(Role::Plain, &format!(" {prompt}\n"));
             view.context_panel.begin_exchange(session.state.is_none());
-            *active = start_reply(view, session, &prompt)?;
+            *active = start_reply(view, session, &prompt, now)?;
         }
         Submission::Command(command) => {
             view.history.start_block();
@@ -321,53 +334,67 @@ fn submit(view: &mut View, session: &mut Session, active: &mut Option<ActiveRun>
     Ok(())
 }
 
-/// Start a worker for one message with the session's current settings.
-fn start_reply(view: &mut View, session: &mut Session, prompt: &str) -> Result<Option<ActiveRun>> {
-    session.stop_summary();
-    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+/// The worker's arguments for one message: the session's current settings,
+/// its conversation state and the agent file resolved at start.
+fn worker_arguments(session: &Session, prompt: &str, state: &Path) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = Vec::new();
     // The worker finds the same user-level guidance beside this config file.
     if let Some(config) = &session.config_path {
-        command.arg("--config").arg(config);
-    }
-    let state = match &session.state {
-        Some(state) => state,
-        None => session.state.insert(create_session(&session.root)?),
-    };
-    if session.owner.is_none() {
-        session.owner = Some(crate::sessions::Lease::owner(state)?);
+        arguments.extend(["--config".into(), config.into()]);
     }
     let settings = &session.settings;
+    arguments.extend([
+        "conversation-worker".into(),
+        "--prompt".into(),
+        prompt.into(),
+        "--session-state".into(),
+        state.into(),
+        "--provider".into(),
+        settings.provider.as_str().into(),
+        "--model".into(),
+        settings.model.as_str().into(),
+    ]);
+    if let Some(effort) = &settings.reasoning_effort {
+        arguments.extend(["--reasoning-effort".into(), effort.into()]);
+    }
+    if let Some(limit) = settings.max_tokens {
+        arguments.extend(["--max-tokens".into(), limit.to_string().into()]);
+    }
+    if let Some(limit) = settings.max_model_interactions {
+        arguments.extend(["--max-model-interactions".into(), limit.to_string().into()]);
+    }
+    if session.preserve_reasoning {
+        arguments.push("--preserve-reasoning".into());
+    }
+    // The worker reads the same agent file, by the path resolved at start.
+    if let Some(agent) = &session.agent {
+        arguments.extend(["--agent".into(), agent.path.as_os_str().into()]);
+    }
+    arguments
+}
+
+/// Start a worker for one message with the session's current settings.
+fn start_reply(
+    view: &mut View,
+    session: &mut Session,
+    prompt: &str,
+    now: Duration,
+) -> Result<Option<ActiveRun>> {
+    session.stop_summary();
+    let state = match &session.state {
+        Some(state) => state.clone(),
+        None => session.state.insert(create_session(&session.root)?).clone(),
+    };
+    if session.owner.is_none() {
+        session.owner = Some(crate::sessions::Lease::owner(&state)?);
+    }
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command
-        .args(["conversation-worker", "--prompt", prompt, "--session-state"])
-        .arg(state)
-        .args([
-            "--provider",
-            settings.provider.as_str(),
-            "--model",
-            &settings.model,
-        ])
+        .args(worker_arguments(session, prompt, &state))
         .current_dir(&session.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(effort) = &settings.reasoning_effort {
-        command.args(["--reasoning-effort", effort]);
-    }
-    if let Some(limit) = settings.max_tokens {
-        command.arg("--max-tokens").arg(limit.to_string());
-    }
-    if let Some(limit) = settings.max_model_interactions {
-        command
-            .arg("--max-model-interactions")
-            .arg(limit.to_string());
-    }
-    if session.preserve_reasoning {
-        command.arg("--preserve-reasoning");
-    }
-    // The worker reads the same agent file, by the path resolved at start.
-    if let Some(agent) = &session.agent {
-        command.arg("--agent").arg(&agent.path);
-    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -390,7 +417,7 @@ fn start_reply(view: &mut View, session: &mut Session, prompt: &str) -> Result<O
     let pid = child.id();
     Ok(Some(ActiveRun {
         pid,
-        started: launch::Clock::start(),
+        started: now,
         cancelled: false,
         result: tokio::spawn(async move {
             let output = child.wait_with_output().await?;
@@ -497,30 +524,132 @@ fn compose(view: &View, session: &Session, frame: usize, columns: u16, lines: u1
     }
 }
 
-/// Paint the resting screen, or the launch frame while it plays.
-fn draw(
+/// The spinner frame at `now`, only while something on the screen animates,
+/// so an idle screen does not redraw.
+fn spinner_frame(view: &View, now: Duration) -> Option<usize> {
+    let animating = view.history.has_running() || matches!(view.panel, Some(Panel::Loading(_)));
+    animating.then(|| (now.as_millis() / SPINNER_FRAME.as_millis()) as usize)
+}
+
+/// How far the launch animation has played at `now`. It starts with the
+/// conversation, and once it has ended or input skipped it, it stays over.
+fn launch_elapsed(view: &mut View, now: Duration) -> Option<Duration> {
+    let elapsed = view
+        .launching
+        .then_some(now)
+        .filter(|elapsed| *elapsed < launch::duration());
+    view.launching = elapsed.is_some();
+    elapsed
+}
+
+/// The bytes for one frame: the resting screen, or the launch frame while it
+/// plays. Each frame is one synchronized update, so a terminal that supports
+/// it (DEC mode 2026) never shows half a frame. Others ignore the mode.
+fn paint(
     view: &View,
     session: &Session,
     frame: usize,
     launch: Option<Duration>,
+    (columns, lines): (u16, u16),
     palette: Palette,
-) -> Result<()> {
-    let (columns, lines) = terminal::size()?;
+) -> Result<Vec<u8>> {
     let scene = compose(view, session, frame, columns, lines);
     let canvas = match launch {
         Some(elapsed) => launch::frame(&scene, elapsed),
         None => scene.rest,
     };
-    // One synchronized update per frame, so a terminal that supports it
-    // (DEC mode 2026) never shows half a frame. Others ignore the mode.
     let mut bytes = Vec::new();
     queue!(bytes, BeginSynchronizedUpdate)?;
     bytes.extend_from_slice(&canvas.paint(palette)?);
     queue!(bytes, EndSynchronizedUpdate)?;
+    Ok(bytes)
+}
+
+fn draw(bytes: &[u8]) -> Result<()> {
     let mut out = stdout();
-    out.write_all(&bytes)?;
+    out.write_all(bytes)?;
     out.flush()?;
     Ok(())
+}
+
+/// What the loop does after an input event.
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    Stay,
+    Leave,
+}
+
+/// Act on one input event. Any key, paste or resize skips the launch
+/// animation to the resting screen, and the event still has its usual effect.
+fn handle_event(
+    view: &mut View,
+    session: &mut Session,
+    active: &mut Option<ActiveRun>,
+    shell_run: &mut Option<shell::ShellRun>,
+    event: Event,
+    size: (u16, u16),
+    now: Duration,
+) -> Result<Flow> {
+    view.launching = false;
+    match event {
+        Event::Paste(text) => {
+            let text = if view.input.is_empty() && !view.shell_mode && text.starts_with('!') {
+                view.shell_mode = true;
+                &text[1..]
+            } else {
+                &text
+            };
+            view.input
+                .extend(text.chars().filter(|ch| !ch.is_control() || *ch == '\n'));
+        }
+        Event::Key(key)
+            if key.kind == KeyEventKind::Press && handle_context_key(view, key, size) => {}
+        Event::Key(key)
+            if key.kind == KeyEventKind::Press && handle_panel_key(view, session, key) => {}
+        Event::Key(key)
+            if key.kind == KeyEventKind::Press
+                && shell::key(view, &session.root, shell_run, key, active.is_some()) => {}
+        Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+            KeyCode::Esc => {
+                if active.is_none() && shell_run.is_none() {
+                    return Ok(Flow::Leave);
+                }
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(run) = active {
+                    interrupt(run);
+                } else if view.input.is_empty() {
+                    return Ok(Flow::Leave);
+                } else {
+                    view.input.clear();
+                }
+            }
+            KeyCode::PageUp => view.scroll = view.scroll.saturating_add(8),
+            KeyCode::PageDown => view.scroll = view.scroll.saturating_sub(8),
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => view.input.push('\n'),
+            KeyCode::Enter if !view.input.trim().is_empty() => {
+                submit(view, session, active, now)?;
+            }
+            KeyCode::Tab => {
+                if let Some(completed) = complete(&view.input) {
+                    view.input = completed;
+                }
+            }
+            KeyCode::Backspace => {
+                view.input.pop();
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                view.input.push(ch)
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(Flow::Stay)
 }
 
 /// Request limits given on the command line for this conversation. Each
@@ -668,6 +797,8 @@ async fn run_session(
         standing: None,
         guidance_shown: Default::default(),
         context_panel: Default::default(),
+        launching: false,
+        home: std::env::var_os("HOME"),
     };
     view.history.reset();
     let resuming = restored.is_some();
@@ -696,18 +827,19 @@ async fn run_session(
     let mut active: Option<ActiveRun> = None;
     let mut shell_run = None;
     let mut last_draw = None;
-    let spinner_epoch = launch::Clock::start();
+    // The one real clock: every turn reads it once and passes the time on.
+    let epoch = std::time::Instant::now();
     let (columns, lines) = terminal::size()?;
-    let mut launch_started = (!resuming
+    view.launching = !resuming
         && launch::should_play(
             std::env::var_os("MICROGENTIC_NO_ANIMATION").as_deref(),
             std::env::var_os("TERM").as_deref(),
             columns,
             lines,
-        ))
-    .then(launch::Clock::start);
+        );
     let outcome: Result<()> = async {
         loop {
+            let now = epoch.elapsed();
             if leaving.load(Ordering::Relaxed) {
                 if let Some(run) = &shell_run {
                     shell::ShellRun::cancel(run);
@@ -766,7 +898,7 @@ async fn run_session(
                         } else {
                             &run.activity
                         },
-                        run.started.elapsed()?.as_secs()
+                        now.saturating_sub(run.started).as_secs()
                     ),
                 );
             }
@@ -776,23 +908,10 @@ async fn run_session(
             finish_model_listing(&mut view, &mut session).await;
             session.finish_git_refresh().await;
             session.finish_guidance_refresh().await;
-            // The spinner frame joins the signature only while a call runs, so
-            // an idle screen does not redraw.
-            let animating =
-                view.history.has_running() || matches!(view.panel, Some(Panel::Loading(_)));
-            let frame = if animating {
-                Some((spinner_epoch.elapsed()?.as_millis() / SPINNER_FRAME.as_millis()) as usize)
-            } else { None };
-            // The launch animation redraws at about 30 fps while it plays, then
-            // the idle signature takes over again.
-            let launch = launch_started
-                .as_ref()
-                .map(launch::Clock::elapsed)
-                .transpose()?
-                .filter(|elapsed| *elapsed < launch::duration());
-            if launch.is_none() {
-                launch_started = None;
-            }
+            // The spinner frame joins the signature only while a call runs, and
+            // the launch frame only while the animation plays, about 30 fps.
+            let frame = spinner_frame(&view, now);
+            let launch = launch_elapsed(&mut view, now);
             let signature = (
                 launch.map(|elapsed| elapsed.as_millis() / LAUNCH_FRAME.as_millis()),
                 frame,
@@ -817,14 +936,15 @@ async fn run_session(
                 terminal::size()?,
             );
             if last_draw.as_ref() != Some(&signature) {
-                draw(&view, &session, frame.unwrap_or(0), launch, palette)?;
+                let size = terminal::size()?;
+                draw(&paint(&view, &session, frame.unwrap_or(0), launch, size, palette)?)?;
                 last_draw = Some(signature);
             }
             // The loop sleeps here. A run or an animation needs frequent
             // turns; an idle screen needs only its signal flag checked.
             let wait = if launch.is_some() {
                 LAUNCH_FRAME
-            } else if active.is_some() || shell_run.is_some() || animating {
+            } else if active.is_some() || shell_run.is_some() || frame.is_some() {
                 BUSY_WAIT
             } else {
                 IDLE_WAIT
@@ -845,70 +965,18 @@ async fn run_session(
                 continue;
             }
             let event = event::read()?;
-            // Any key, paste or resize skips to the resting screen, and the
-            // event still has its usual effect below.
-            launch_started = None;
             let size = terminal::size()?;
-            match event {
-                Event::Paste(text) => {
-                    let text = if view.input.is_empty() && !view.shell_mode && text.starts_with('!') {
-                        view.shell_mode = true;
-                        &text[1..]
-                    } else { &text };
-                    view.input.extend(text.chars().filter(|ch| !ch.is_control() || *ch == '\n'));
-                }
-                Event::Key(key)
-                    if key.kind == KeyEventKind::Press
-                        && handle_context_key(&mut view, key, size) => {}
-                Event::Key(key)
-                    if key.kind == KeyEventKind::Press
-                        && handle_panel_key(&mut view, &mut session, key) => {}
-                Event::Key(key)
-                    if key.kind == KeyEventKind::Press
-                        && shell::key(&mut view, &session.root, &mut shell_run, key, active.is_some()) => {}
-                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                    KeyCode::Esc => {
-                        if active.is_none() && shell_run.is_none() {
-                            break;
-                        }
-                    }
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        if let Some(run) = &mut active {
-                            interrupt(run);
-                        } else if view.input.is_empty() {
-                            break;
-                        } else {
-                            view.input.clear();
-                        }
-                    }
-                    KeyCode::PageUp => view.scroll = view.scroll.saturating_add(8),
-                    KeyCode::PageDown => view.scroll = view.scroll.saturating_sub(8),
-                    KeyCode::Enter
-                        if key.modifiers.contains(KeyModifiers::ALT) =>
-                    {
-                        view.input.push('\n')
-                    }
-                    KeyCode::Enter if !view.input.trim().is_empty() => {
-                        submit(&mut view, &mut session, &mut active)?;
-                    }
-                    KeyCode::Tab => {
-                        if let Some(completed) = complete(&view.input) {
-                            view.input = completed;
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        view.input.pop();
-                    }
-                    KeyCode::Char(ch)
-                        if !key
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
-                        view.input.push(ch)
-                    }
-                    _ => {}
-                },
-                _ => {}
+            let flow = handle_event(
+                &mut view,
+                &mut session,
+                &mut active,
+                &mut shell_run,
+                event,
+                size,
+                epoch.elapsed(),
+            )?;
+            if flow == Flow::Leave {
+                break;
             }
         }
         Ok(())
@@ -1063,11 +1131,9 @@ fn apply_event(view: &mut View, run: &mut ActiveRun, event: ConversationEvent) {
                 }
                 view.history.start_line();
                 let trace = summary["trace_file"].as_str().unwrap_or("unknown");
-                let home = std::env::var_os("HOME");
-                view.history.push(
-                    Role::Evidence,
-                    &format!("Evidence: {}\n", home_relative(trace, home.as_deref())),
-                );
+                let evidence =
+                    format!("Evidence: {}\n", home_relative(trace, view.home.as_deref()));
+                view.history.push(Role::Evidence, &evidence);
             }
             view.status = if unfinished.is_some() {
                 stopped()
@@ -1162,6 +1228,8 @@ mod tests {
             standing: None,
             guidance_shown: Default::default(),
             context_panel: Default::default(),
+            launching: false,
+            home: None,
         };
         view.history.reset();
         view
@@ -1421,7 +1489,7 @@ mod tests {
         let (_sender, events) = unbounded_channel();
         ActiveRun {
             pid: None,
-            started: launch::Clock::start(),
+            started: Duration::ZERO,
             cancelled: false,
             result: tokio::spawn(async { Err(std::io::Error::other("unused")) }),
             events,
@@ -2047,11 +2115,11 @@ mod tests {
         let mut session = session();
         let mut active = Some(placeholder_run());
         view.input = "/context".into();
-        submit(&mut view, &mut session, &mut active).unwrap();
+        submit(&mut view, &mut session, &mut active, Duration::ZERO).unwrap();
         assert!(view.context_panel.visible);
         assert!(history_text(&view).contains("Context panel shown."));
         view.input = "/context".into();
-        submit(&mut view, &mut session, &mut active).unwrap();
+        submit(&mut view, &mut session, &mut active, Duration::ZERO).unwrap();
         assert!(!view.context_panel.visible);
         assert!(history_text(&view).ends_with("Context panel hidden.\n"));
     }
@@ -2062,16 +2130,16 @@ mod tests {
         let mut session = session();
         let mut active = Some(placeholder_run());
         view.input = "/model other".into();
-        submit(&mut view, &mut session, &mut active).unwrap();
+        submit(&mut view, &mut session, &mut active, Duration::ZERO).unwrap();
         assert_eq!(session.settings.model, "first");
         assert!(
             history_text(&view).contains("/model is unavailable while Microgentic is replying.")
         );
         view.input = "/help".into();
-        submit(&mut view, &mut session, &mut active).unwrap();
+        submit(&mut view, &mut session, &mut active, Duration::ZERO).unwrap();
         assert!(history_text(&view).contains("Commands:"));
         view.input = "A drafted message".into();
-        submit(&mut view, &mut session, &mut active).unwrap();
+        submit(&mut view, &mut session, &mut active, Duration::ZERO).unwrap();
         assert_eq!(
             view.input, "A drafted message",
             "a draft was consumed during a reply"

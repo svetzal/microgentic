@@ -1,5 +1,23 @@
 # CLI and terminal coverage
 
+## The test I/O rule
+
+Tests do no I/O (Stacey, 2026-12-14). The gate
+`cargo test --locked --all-targets --all-features` starts no processes, opens
+no terminals or sockets, reads and writes no files, reads no environment
+variables and uses no real clock or sleep. A test that needs a real terminal
+or OS process is an integration test: it carries
+`#[ignore = "integration: <what it needs>"]` and runs only on request.
+
+| Integration suite | Command | What it needs |
+| --- | --- | --- |
+| `tests/tui.rs` | `cargo test --all-features --test tui -- --ignored` | A pseudo-terminal, the executable, its worker processes, session files and signals |
+| `tests/termination.rs` | `cargo test --all-features --test termination -- --ignored` | The executable, its project commands, named pipes and signals |
+| `tests/microgentic_cli.rs` | `cargo test --all-features --test microgentic_cli -- --ignored` | The executable's exit status and its configuration file |
+
+Lib and `tests/` cases written before the rule may still do I/O. They move to
+in-process evidence when they are next changed.
+
 ## Recovery caller boundary and worker characterization
 
 Stacey's revised 2026-10-19 boundary supersedes the earlier retirement of
@@ -148,15 +166,15 @@ production keeps its existing Tokio timeout and durations.
 
 ## Remaining timing and I/O audit
 
-No suite here is designated integration or end-to-end. Cargo's `tests/` layout
-is not permission to use real network infrastructure. The required Rust and
+Cargo's `tests/` layout is not permission to use real network
+infrastructure, in the gates or in the integration suites. The required Rust and
 benchmark Python test sources were searched for sockets/servers, real sleeps
 and elapsed-time assertions. Registered experiment fixtures are preserved and
 excluded from repository test invocation.
 
 | Existing test | Retained deterministic evidence |
 | --- | --- |
-| `tests/microgentic_cli.rs` nonterminal launch | Actual executable completes with status 1, empty stdout and run diagnostic; no host-speed threshold. |
+| `cli::command_line::the_conversation_without_a_terminal_points_at_run_and_exits_one` | The dispatcher receives "no terminal" as a value and fails with the run diagnostic, empty stdout and status 1. The executable's own status is in the integration suite. |
 | `tools::tests::timed_out_{declared_probe,shell_command}_kills_descendant_process_group` | Descendant FIFO readiness precedes manual 999 ms + 1 ms advancement. Exact one-second diagnostic, released-survivor marker absence and writer EOF prove group cleanup; no sleep. |
 | `tui::input::tests::an_empty_pipe_is_idle_until_the_timeout` | Injected monotonic instants and poll gateway require 30 ms, then 18 ms after interruption; real empty pipe remains idle under a zero-duration readiness check. |
 | `trace::tests::runs_at_the_same_instant_get_distinct_files_in_order` | Fixed timestamp, twelve unique files and exact creation/name order; no throughput threshold. |
@@ -527,10 +545,12 @@ producer/consumer verification remain unchanged and run in the required gates.
 
 ## Real-process termination
 
-`tests/termination.rs` retains all six CLI process cases. Run them with
-`cargo test --locked --test termination --features termination-test-provider`.
-The required `cargo test --locked --all-targets --all-features` gate includes
-all six. Without the nondefault feature this test target has no cases.
+`tests/termination.rs` is an integration suite. Its four tests cover the six
+original cases: the oMLX and Ollama variants of the same case now run in one
+test, because the scripted gateway replaces either provider's gateway. Run them
+with `cargo test --all-features --test termination -- --ignored`. They are not
+part of the gates. Without the nondefault feature this test target has no
+cases.
 
 | Original case | Replacement evidence |
 | --- | --- |
@@ -584,7 +604,7 @@ after partial progress on each event. The backpressure case fails against the
 single-attempt emitter and passes with readiness waits and suffix retries.
 Run `cargo test --locked --lib --features termination-test-provider
 termination_test_provider::tests`; the required all-feature test gate includes
-these regressions as well as the six unchanged process cases above.
+these regressions, which do no I/O.
 
 The feature defaults off. `build.rs` permits its hook only in the development
 profile, and the module and injection site additionally require that feature
@@ -597,68 +617,51 @@ are absent from both executables. The TUI test gateway uses the same release
 exclusion, and its activation names are checked too. Registered Python harnesses
 are untouched.
 
-## Executable TUI journeys
+## Terminal journeys
 
-`tests/tui.rs` retains all 28 original cases and their names. Characterization
-was made from every original assertion before changing the suite. These tests
-still launch the actual `microgentic` or `adaptive-agent-harness` executable on
-a PTY, send terminal input, render its output through vt100, execute the real
-conversation worker and tools, and inspect native state and traces. They do
-not substitute direct calls to a renderer for a CLI journey.
+The conversation's screens are proved in process. `src/tui/journeys.rs` sends
+keys and pastes through the event loop's own handler (`handle_event`), applies
+worker events through its presenter (`apply_event`), and parses each frame's
+bytes (`paint`) with `vt100`. The time is a value the test passes in. The loop
+reads the real clock once per turn and passes it on; the former
+`MICROGENTIC_TUI_CLOCK` file clock is removed. Nothing in these tests opens a
+terminal, starts a process, reads the environment or touches a file.
 
-The double lives at the public Mojentic `LlmGateway` boundary inside the
-executable. `tests/tui_support/gateway.rs` supplies normalized stream chunks over
-named pipes; there is no HTTP server, socket, external provider or local model.
-Both the child conversation worker and the independent TUI model-listing path
-use it, as does model-context discovery. Captured requests contain actual
-serialized native messages, descriptors and every completion control, rather
-than reconstructed provider wire bodies. A reply pipe belongs to one request:
-unread frames from cancellation cannot enter the next exchange. Pending reads
-select against runtime cancellation. Blocking pipe setup runs on Tokio's
-blocking pool. Metadata lookups record their operation and complete model input.
+`tests/tui.rs` keeps the journeys that need the real terminal or a real
+worker process, as integration tests. It still uses `src/tui_test_provider.rs`
+inside the worker process (activated by `MICROGENTIC_TUI_SCRIPT`), for streams,
+context-window lookups and session summaries. The TUI's model listing no
+longer consults it: in-process tests give the session a finished listing.
 
-The following mapping covers every original case. `{omlx,ollama}` denotes the
-two retained provider cases; both executable names means all four retained
-`[legacy_]tui_streams_and_keeps_native_history_{omlx,ollama}` cases.
-
-| Original case or family | Assertion-to-evidence mapping |
+| Original PTY case (34) | Evidence now |
 | --- | --- |
-| `tui_opens_without_a_provider_and_restores_the_terminal` | Actual welcome and ready label, green/bold marker, colour sequences, complete DEC synchronized frames, active raw mode, clean Esc exit and restored termios remain asserted. Resize to 5×20 now waits for and asserts rendered `世界`, replacing the former 100 ms pause with stronger evidence. Both gateway requests and metadata operations must be empty. |
-| `an_empty_no_color_keeps_colour` | Empty `NO_COLOR` still produces colour on the actual terminal, then restores its modes on clean exit. |
-| `no_color_removes_colour_but_keeps_labels_and_attributes` | Nonempty `NO_COLOR` removes foreground codes; the ready label retains default foreground and bold attributes; clean exit/restoration remain. |
-| `tui_chats_naturally_and_can_perform_work_when_requested_{omlx,ollama}` | Idle startup makes no conversation call. Greetings have no assumed engineering task or evidence footer. An empty reply continues; discussing a quoted command executes nothing. Explicit work writes the exact Rust source, real offline `cargo check` succeeds, its trace records the write/check, project work has an evidence footer, later thanks has none. Native prompts and conversational system policy remain asserted. |
-| Both executable names: streamed native history | A long untruncated live reply is visible while a stream gate is closed. Real `read_file` output and Unicode survive into the complete next request. Read-only project work retains its evidence footer. After Ctrl-C, changing effort keeps the same session file; the next request uses the new effort, retains the codename and stopped-request notice, and excludes partial content. Saved metadata records the new effort. Wrong model/project state is rejected by the actual worker before gateway invocation. An ordinary `run` starts with fresh history and identical completion controls; compatibility `run` retains its historical descriptor set. A second TUI starts a separate conversation. |
-| `tui_slash_commands_stay_local_{omlx,ollama}` | Actual `/help`, `/guidance`, invalid command/effort, model and effort pickers, keyboard selection/cancel, unchanged-settings notices, clear, default effort, `//` escaping and commands during a held reply retain their rendered assertions. Requests prove model changes reset history, effort changes and default effort retain history, saved config is preserved, and effort changes create no additional session files. Full listing operation is recorded; picker asserts both actual model names. Native completion config replaces HTTP-specific effort fields. |
-| `session_resume_restores_{completed_conversation_omlx,interrupted_conversation_ollama}` | Quit and reopen the actual TUI from a different directory. Saved project, model, effort, agent file, completed messages and tool observations survive changed defaults and workspace contents. List is provider-free; concurrent owners are refused. Resume waits for input, preserves the stopped-request notice, excludes partial replies, and requests fresh validation without replaying tools. An effort change is saved even when quitting before another request. |
-| `sessions::tests` | In-process advisory gateway doubles prove bounded, tool-free intent requests, cache reuse and refresh, fallback on failure/truncation, stale-result rejection, unchanged conversation bytes, legacy/corrupt/project-filtered discovery, and exclusive owner/worker leases. Summary request traces are separate from coding requests. |
-| `tui_shows_each_tool_call_as_one_live_line_{omlx,ollama}` | A real shell waits on a FIFO until both batch tool lines are rendered running; a manually advanced spinner tick produces a different glyph before release. Success, missing-file failure, arithmetic result, green/red cells, one line per call, no residual spinner/Using/finished lines and the evidence footer remain asserted. The command label is `read -r release < tool-control`, matching the FIFO gate. |
-| `tui_status_bar_shows_git_state_and_a_known_context_window` | Complete identity/branch/modified/untracked/empty-gauge row and its semantic colours remain exact. Actual ledger token usage determines the displayed percentage, and new untracked work appears after the next exchange. Real Git operations remain. |
-| `tui_status_bar_shows_only_what_it_knows_outside_git` | Complete identity-only initial row, colours and unknown-window compact token count remain asserted against the actual trace ledger; no invented branch or capacity. |
-| `tui_launch_animation_settles_on_the_resting_screen` | Manual time advances through seed, burst/assembled letters and final welcome. At least six painted frames, seed/wordmark, final resting frame, current resting screen and no provider operations remain asserted. The wall-clock `<2.4s` threshold and 300 ms quiet period are deleted: the injected timeline reaches the final screen at 2000 ms without measuring host performance. |
-| `tui_launch_animation_is_skipped_by_a_key_that_still_lands` | At the first observed seed, `x` is delivered to the real terminal. The first frame containing it and every subsequent observed frame remain resting; the exact input row is `> x`. Advancing to 2000 ms and sending `y` preserves the resting screen and `> xy`. No real delay or provider operation. |
-| `tui_streams_thinking_live_and_collapses_it_{omlx,ollama}` | Stream gates preserve live multi-chunk thinking before tool execution, dim/italic cells, accumulated text, tool-result evidence and collapse to the final reply; full thinking no longer occupies the screen. |
-| `tui_wraps_replies_at_words_and_keeps_indentation_{omlx,ollama}` | Real terminal rows preserve complete word sequences, blank lines, bullets and indentation without wrapping into the input/chrome. Long no-space tokens and explicit breaks retain their original assertions. |
-| `tui_context_panel_shows_the_latest_request_{omlx,ollama}` | Ctrl-O and `/context` open/close the real side panel. Empty state, current exchange/request/model, system/tools/prompt components, prior native turns in order, retained/new labels, scrolling, held-request contents and tool-loop updates remain asserted. |
-| `tui_shows_the_discovered_window_and_residency_{omlx,ollama}` | Discovered 100k capacity, Ollama's 32768 request cap, pinned root guidance/system/tools/prompt, standing-item count and percentage remain asserted. Exact metadata operation/model plus native state prove the second exchange reuses discovery. Optional absent capacity remains covered by status/history cases. |
-| `tui_ends_when_its_terminal_hangs_up` | Close every controlling PTY handle after observing the CLI's input hint. Real SIGHUP/terminal EOF behavior must return exit 1, rather than the forced signal exit 129. No sleep, polling loop or elapsed-time threshold. |
-| `tui_ends_on_a_termination_signal_and_restores_the_terminal` | Dispatch real SIGTERM and SIGHUP to the idle CLI, wait for the actual child status, assert success and restored termios. |
-| `tui_ends_on_sigterm_while_a_reply_streams` | Observe partial content while held, dispatch real SIGTERM, wait for successful child exit and assert restored termios. Also now runs both providers and checks native state records interruption without retaining partial content. |
+| `tui_opens_without_a_provider_and_restores_the_terminal` | Integration test of the same name: raw mode, resize, pasted Unicode, Esc exit and restored termios. In process: `journeys::the_resting_screen_greets_and_marks_ready_in_one_synchronized_frame` (welcome, green bold marker, colour, one synchronized frame) and `journeys::a_tiny_terminal_still_shows_pasted_unicode_in_the_input`. |
+| `an_empty_no_color_keeps_colour`, `no_color_removes_colour_but_keeps_labels_and_attributes` | `journeys::no_color_removes_colour_but_keeps_labels_and_attributes`; `styled::tests::no_color_disables_colour_only_when_present_and_nonempty`. The read of `NO_COLOR` itself is startup wiring. |
+| `tui_chats_naturally_and_can_perform_work_when_requested_{omlx,ollama}` | Integration test `tui_chats_naturally_and_can_perform_work_when_requested` (both providers). In process: `journeys::ordinary_chat_shows_no_evidence_line`. |
+| `[legacy_]tui_streams_and_keeps_native_history_{omlx,ollama}` | Integration test `tui_streams_and_keeps_native_history` (both executables, both providers), including the `microgentic_tui_gateway.v1` request specification below. |
+| `session_resume_restores_{completed_conversation_omlx,interrupted_conversation_ollama}` | Integration test `session_resume_restores_completed_and_interrupted_conversations`. |
+| `tui_slash_commands_stay_local_{omlx,ollama}` | `journeys::slash_commands_stay_local_and_change_the_settings_the_bar_shows` (help, unknown command and effort, both pickers with keys, status bar), `journeys::each_message_starts_a_worker_with_the_sessions_current_settings`, `tui::tests::active_runs_refuse_commands_except_help`, `tui::session::tests` (guidance report, model change and `/clear` start a new conversation, effort keeps it), `tui::commands::tests::messages_stay_literal_and_double_slash_escapes_one_slash`. That session commands never write the configuration file is not proved in process. |
+| `tui_model_listing_errors_leave_the_conversation_usable_both_providers` | `journeys::a_failed_model_listing_is_reported_and_the_input_stays_usable`; `tui::tests::a_cancelled_or_failed_listing_never_opens_a_picker`. |
+| `tui_shows_each_tool_call_as_one_live_line_{omlx,ollama}` | `journeys::tool_calls_spin_while_they_run_and_resolve_in_place_with_coloured_marks` (spinner moves with the given time, both calls run at once, green and red marks, calculator result, evidence line); `tui::history::tests`, `tui::tool_lines::tests`. |
+| `tui_status_bar_shows_{git_state_and_a_known_context_window,only_what_it_knows_outside_git}` | `journeys::the_status_bar_shows_identity_git_state_and_a_known_window_in_colour`; `tui::status_bar::tests`; `tui::tests::the_gauge_follows_ledger_events_and_resets_with_the_conversation`. The refresh of git state after each exchange starts `git` and is not proved in process. |
+| `tui_works_as_an_agent_file_{omlx,ollama}` | `journeys::each_message_starts_a_worker_with_the_sessions_current_settings` (`--agent`); `tui::status_bar::tests::the_agent_shows_by_name_beside_the_guidance_hint_and_outlasts_the_folder`; `tui::session::tests::the_agent_command_rereads_the_file_and_reports_it`; `cli::agent_runs::the_conversation_worker_gets_the_whole_body`. |
+| `tui_launch_animation_settles_on_the_resting_screen` | `journeys::the_launch_animation_plays_then_settles_on_the_resting_screen`; `tui::launch::tests`. |
+| `tui_launch_animation_is_skipped_by_a_key_that_still_lands` | `journeys::a_key_skips_the_launch_animation_and_still_lands_in_the_input`. |
+| `tui_streams_thinking_live_and_collapses_it_{omlx,ollama}` | `journeys::thinking_streams_dim_and_collapses_to_one_line_above_its_tools`; `tui::history::tests`, `tui::thinking::tests`. |
+| `tui_wraps_replies_at_words_and_keeps_indentation_{omlx,ollama}` | `journeys::replies_wrap_at_words_and_keep_their_indentation`; `tui::wrap::tests`. |
+| `tui_context_panel_shows_the_latest_request_{omlx,ollama}` | `journeys::ctrl_o_opens_the_context_panel_beside_the_conversation_and_says_when_it_cannot`; `tui::tests` panel layout, Ctrl-O and `/context` cases; `tui::context_panel::tests`; `conversation::tests::each_assembled_request_reaches_the_view_as_a_bounded_snapshot`. |
+| `tui_shows_the_discovered_window_and_residency_{omlx,ollama}` | Integration test `tui_keeps_the_discovered_window_with_the_conversation` (one discovery per conversation, kept in the session file, shown as a percentage). Presentation: `conversation::tests::a_known_window_and_standing_items_reach_the_view`, `tui::context_panel::tests`, `context_window::tests`. |
+| `tui_ends_when_its_terminal_hangs_up` | Integration test of the same name. |
+| `tui_ends_on_a_termination_signal_and_restores_the_terminal` | Integration test of the same name. |
+| `tui_ends_on_sigterm_while_a_reply_streams` | Integration test of the same name. |
+| `tui_shell_mode_runs_commands_and_returns_to_agent_entry` | `journeys::shell_mode_opens_from_a_key_or_a_paste_and_ctrl_c_returns_to_the_agent`. Running the command is in `tui::tests::shell_enter_executes_in_project_and_shows_output_without_starting_conversation`, which still starts a shell. |
 
-The additional `tui_model_listing_errors_leave_the_conversation_usable_both_providers`
-case drives `/model` through a gateway error, asserts the exact rendered provider
-error and complete listing input, then sends a normal message and verifies the
-unchanged model, actual prompt, successful answer and context-discovery input.
-This covers the listing boundary independently of the conversation worker.
-
-`tui_works_as_an_agent_file_{omlx,ollama}` launches `microgentic --agent <path>`
-on the PTY. It asserts the rendered `🎭` status-bar segment beside the `📜`
-count, the `/agent` report (name, path, size, estimated tokens, ignored
-frontmatter), and that the worker's captured request carries the whole agent
-section before the project guidance heading. The exchange trace's
-`context.agent.loaded` records the path, `full_section` delivery and ignored
-keys. In-process cases in `cli::agent_runs` check that `--agent` is top-level
-only (absent from `setup` and `benchmark` help, refused before a subcommand)
-and that a bad agent file is reported before the terminal check.
+The CLI cases in `tests/microgentic_cli.rs` moved the same way.
+`cli::command_line` proves the grammar, help text, prompt intake, contract
+match, terminal requirement, setup settings and error-to-status mapping with
+plain values. The integration suite keeps two tests: the real executable's
+exit statuses with their diagnostics, and setup's preview and `--apply`
+against its configuration file.
 
 `tests/fixtures/tui_gateway.json` is the internal regression specification
 `microgentic_tui_gateway.v1` (SHA-256
@@ -675,36 +678,12 @@ are gateway inputs, not a claim of verification of Mojentic's HTTP implementatio
 `tests/tui_support/pty.rs` records completed DEC synchronized updates and wakes
 waiters with a condition variable. Its timeout is a missing-event watchdog,
 never a settling delay or a behavioral wall-clock assertion. Child completion
-uses blocking process wait, hangup uses descriptor readiness, and stream/tool
-progress uses explicit gates/FIFOs. Launch and spinner time are injected through
-a manually advanced clock; ordinary sessions retain their real monotonic clock.
-The old `tests/support/{mod,provider,terminal}.rs` files and unused terminal
-methods are deleted. `tests/support/fixtures.rs` and its helpers are retained for
-`tests/termination.rs` and existing in-process suites. Registered recovery and
-progress fixtures and the landed termination tests are unchanged.
+uses blocking process wait, hangup uses descriptor readiness, and stream
+progress uses explicit gates.
 
-Transport-only HTTP routing, SSE/NDJSON encoding, provider JSON effort-field
-placement and provider metadata parsing are retired from this suite. Native
-provider selection, IDs, completion controls, history and Ollama accounting cap
-remain checked. No public application/repository contract changed and no
-external provider verification is claimed. The existing versioned benchmark
-continuity and Rust/Python terminal-outcome contracts are unchanged and remain
-in the required gates. This suite proves executable wiring and the terminal
-journey in addition to the existing gateway conformance coverage.
-
-Run the focused journeys with:
-
-```sh
-cargo test --locked --features termination-test-provider --test tui
-cargo test --locked --lib cli::benchmark_continuity
-cargo test --locked --test termination --features termination-test-provider
-```
-
-The test feature defaults off. The TUI gateway, clock activation and injection
-sites require Unix, the feature and the development-profile cfg from `build.rs`.
-They are absent from release builds, including release builds with all features.
-The ordinary idle smoke case can still use `MICROGENTIC_TEST_BINARY` to launch a
-copied release executable; no gateway activation is needed for that journey.
+The test feature defaults off. The TUI gateway and its injection sites require
+Unix, the feature and the development-profile cfg from `build.rs`. They are
+absent from release builds, including release builds with all features.
 
 Required final verification (also defined in `.hone-gates.json`):
 
@@ -719,5 +698,5 @@ mdbook build book
 ```
 
 Also build `cargo build --locked --release --all-features --bins` and inspect
-both binaries for absence of `MICROGENTIC_TUI_SCRIPT`, `MICROGENTIC_TUI_CLOCK`
-and `MICROGENTIC_TERMINATION_SCRIPT` to check release exclusion.
+both binaries for absence of `MICROGENTIC_TUI_SCRIPT` and
+`MICROGENTIC_TERMINATION_SCRIPT` to check release exclusion.

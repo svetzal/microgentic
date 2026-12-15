@@ -1121,18 +1121,22 @@ pub async fn main_entry(legacy: bool) -> ExitCode {
             // Standard error may be gone; a failed write must not panic here.
             let message = crate::completion_failure::message(&error, false);
             let _ = writeln!(std::io::stderr().lock(), "Error: {message}");
-            if legacy {
-                ExitCode::from(1)
-            } else {
-                ExitCode::from(
-                    error
-                        .downcast_ref::<RunOutcome>()
-                        .map(RunOutcome::exit_code)
-                        .unwrap_or(1),
-                )
-            }
+            ExitCode::from(error_status(&error, legacy))
         }
     }
+}
+
+/// The process status for a failed command: the run outcome the error
+/// carries (usage errors are 2), or 1 when it carries none. The compatibility
+/// executable always ends with 1.
+fn error_status(error: &anyhow::Error, legacy: bool) -> u8 {
+    if legacy {
+        return 1;
+    }
+    error
+        .downcast_ref::<RunOutcome>()
+        .map(RunOutcome::exit_code)
+        .unwrap_or(1)
 }
 
 pub async fn run() -> Result<ExitCode> {
@@ -1141,12 +1145,23 @@ pub async fn run() -> Result<ExitCode> {
 
 async fn dispatch(legacy: bool) -> Result<ExitCode> {
     let cli = Cli::from_arg_matches(&command_definition().get_matches())?;
-    dispatch_cli(cli, legacy, &mut std::io::stdout(), &mut std::io::stderr()).await
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    dispatch_cli(
+        cli,
+        legacy,
+        terminal,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+    .await
 }
 
+/// Run one parsed command. `terminal` says whether standard input and output
+/// are both a terminal, which the conversation and setup's questions need.
 async fn dispatch_cli(
     cli: Cli,
     legacy: bool,
+    terminal: bool,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
 ) -> Result<ExitCode> {
@@ -1158,7 +1173,7 @@ async fn dispatch_cli(
             .as_deref()
             .map(|value| load_agent(value, cli.config.as_deref()))
             .transpose()?;
-        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        if !terminal {
             bail!("interactive mode needs a terminal; try: echo 'Hello!' | microgentic run");
         }
         crate::tui::run(
@@ -1231,7 +1246,7 @@ async fn dispatch_cli(
                 max_tokens,
                 max_model_interactions,
             } => {
-                if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                if !terminal {
                     bail!(
                         "session resume needs a terminal; use microgentic session list --json to inspect saved sessions"
                     );
@@ -1248,7 +1263,7 @@ async fn dispatch_cli(
                 .await?;
             }
         },
-        Command::Setup(args) => setup(args, cli.config.as_deref())?,
+        Command::Setup(args) => setup(args, cli.config.as_deref(), terminal)?,
         Command::Run(run) => {
             let json = run.json || legacy;
             let mut config = prepare_run(run, cli.config.as_deref(), legacy)?;
@@ -1593,6 +1608,15 @@ fn enter_tool_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A prompt given with a contract must be the contract's guidance, word for
+/// word: the contract is authoritative.
+fn require_contract_prompt(prompt: &str, contract: &serde_json::Value) -> Result<()> {
+    if prompt.trim().is_empty() || contract["guidance"].as_str() != Some(prompt) {
+        bail!("--prompt must exactly match --contract guidance; the contract is authoritative");
+    }
+    Ok(())
+}
+
 fn prepare_benchmark_run(mut run: RunArgs) -> Result<AgentRunConfig> {
     if run.no_project_guidance {
         bail!("benchmark mode never reads project guidance; remove --no-project-guidance");
@@ -1717,11 +1741,7 @@ fn prepare_run_with_mode(
                 base.join(contract)
             };
             let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-            if prompt.trim().is_empty() || value["guidance"].as_str() != Some(prompt.as_str()) {
-                bail!(
-                    "--prompt must exactly match --contract guidance; the contract is authoritative"
-                );
-            }
+            require_contract_prompt(prompt, &value)?;
         }
     } else if !advanced || run.prompt.is_some() {
         // Everyday prompts are delivered literally, like a conversation
@@ -1817,56 +1837,72 @@ pub(crate) fn load_agent(
         .map_err(|error| usage_error(&format!("{error:#}")))
 }
 
-fn setup(args: SetupArgs, explicit_path: Option<&Path>) -> Result<()> {
-    let path = crate::preferences::config_path(explicit_path)?;
-    let before = crate::preferences::load(&path)?;
-    let mut prefs = before.clone().unwrap_or_default();
-    let wizard = args.provider.is_none()
-        && args.model.is_none()
-        && args.reasoning_effort.is_none()
-        && args.max_tokens.is_none()
-        && args.max_model_interactions.is_none();
-    if wizard && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()) {
-        bail!(
-            "setup needs settings or a terminal; try microgentic setup --provider ollama --model qwen3.8:27b-mxfp8 --reasoning-effort default --apply"
-        );
-    }
-    let provider = if wizard {
-        let value = ask(
-            "Provider (omlx/ollama/vllm/lmstudio)",
-            prefs.provider.as_str(),
-        )?;
-        match value.as_str() {
-            "omlx" => Provider::Omlx,
-            "ollama" => Provider::Ollama,
-            "vllm" => Provider::Vllm,
-            "lmstudio" => Provider::Lmstudio,
-            _ => bail!("provider must be omlx, ollama, vllm, or lmstudio"),
-        }
-    } else {
-        args.provider.unwrap_or(prefs.provider)
-    };
+/// Saved settings with a provider, model and effort applied. A provider
+/// change starts from that provider's default model and effort; the effort
+/// `default` leaves the model's own default in place.
+fn configured(
+    mut prefs: crate::preferences::Preferences,
+    provider: Provider,
+    model: Option<String>,
+    effort: Option<String>,
+) -> crate::preferences::Preferences {
     if provider != prefs.provider {
         prefs.model = provider.default_model().into();
         prefs.reasoning_effort = None;
     }
     prefs.provider = provider;
-    prefs.model = if wizard {
-        ask("Default model ID", &prefs.model)?
-    } else {
-        args.model.unwrap_or(prefs.model)
-    };
-    let effort = if wizard {
-        Some(ask(
-            "Default effort (default/disabled/enabled/low/medium/high/xhigh)",
-            prefs.reasoning_effort.as_deref().unwrap_or("default"),
-        )?)
-    } else {
-        args.reasoning_effort
-    };
+    if let Some(model) = model {
+        prefs.model = model;
+    }
     if let Some(effort) = effort {
         prefs.reasoning_effort = (effort != "default").then_some(effort);
     }
+    prefs
+}
+
+fn setup(args: SetupArgs, explicit_path: Option<&Path>, terminal: bool) -> Result<()> {
+    let path = crate::preferences::config_path(explicit_path)?;
+    let before = crate::preferences::load(&path)?;
+    let prefs = before.clone().unwrap_or_default();
+    let wizard = args.provider.is_none()
+        && args.model.is_none()
+        && args.reasoning_effort.is_none()
+        && args.max_tokens.is_none()
+        && args.max_model_interactions.is_none();
+    if wizard && !terminal {
+        bail!(
+            "setup needs settings or a terminal; try microgentic setup --provider ollama --model qwen3.8:27b-mxfp8 --reasoning-effort default --apply"
+        );
+    }
+    let mut prefs = if wizard {
+        let provider = match ask(
+            "Provider (omlx/ollama/vllm/lmstudio)",
+            prefs.provider.as_str(),
+        )?
+        .as_str()
+        {
+            "omlx" => Provider::Omlx,
+            "ollama" => Provider::Ollama,
+            "vllm" => Provider::Vllm,
+            "lmstudio" => Provider::Lmstudio,
+            _ => bail!("provider must be omlx, ollama, vllm, or lmstudio"),
+        };
+        let prefs = configured(prefs, provider, None, None);
+        let model = ask("Default model ID", &prefs.model)?;
+        let effort = ask(
+            "Default effort (default/disabled/enabled/low/medium/high/xhigh)",
+            prefs.reasoning_effort.as_deref().unwrap_or("default"),
+        )?;
+        configured(prefs, provider, Some(model), Some(effort))
+    } else {
+        let provider = args.provider.unwrap_or(prefs.provider);
+        configured(
+            prefs,
+            provider,
+            args.model.clone(),
+            args.reasoning_effort.clone(),
+        )
+    };
     if let Some(limit) = args.max_tokens {
         prefs.max_tokens = Some(limit);
     }
@@ -2012,6 +2048,9 @@ mod test_support;
 #[cfg(test)]
 #[path = "cli/run_report.rs"]
 mod run_report;
+
+#[cfg(test)]
+mod command_line;
 
 #[cfg(test)]
 mod everyday_runs;
