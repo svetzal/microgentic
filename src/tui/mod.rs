@@ -36,7 +36,9 @@ use crossterm::{
 use history::History;
 use launch::Scene;
 use picker::{Outcome, Panel, PickerKey, Purpose};
-use session::{Session, finish_model_listing, run_command};
+use session::{
+    CommandIo, Session, SystemCommandIo, finish_model_listing, run_command, run_command_with_io,
+};
 use status_bar::{BarState, ContextUsage, join_segments, status_segments};
 use std::ffi::OsString;
 use std::io::{Write, stdout};
@@ -298,6 +300,16 @@ fn submit(
     active: &mut Option<ActiveRun>,
     now: Duration,
 ) -> Result<()> {
+    submit_with_io(view, session, active, now, &mut SystemCommandIo)
+}
+
+fn submit_with_io(
+    view: &mut View,
+    session: &mut Session,
+    active: &mut Option<ActiveRun>,
+    now: Duration,
+    io: &mut impl CommandIo,
+) -> Result<()> {
     let submission = parse_submission(&view.input);
     if active.is_some() && matches!(submission, Submission::Message(_)) {
         // The draft stays in the input until the current reply settles.
@@ -321,7 +333,7 @@ fn submit(
                 let name = typed.split_whitespace().next().unwrap_or_default();
                 view.history.push(Role::Error, &format!("{name} is unavailable while Microgentic is replying. Wait for the reply or press Ctrl-C to cancel it, then try again.\n"));
             } else {
-                run_command(view, session, command);
+                run_command_with_io(view, session, command, io);
             }
         }
         Submission::Invalid(message) => {
@@ -1962,8 +1974,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_gauge_follows_ledger_events_and_resets_with_the_conversation() {
+        use session::tests::{MemoryIo, submit};
+
         let mut view = view();
         let mut session = session();
+        let mut io = MemoryIo::default();
         session.settings.model = "qwen3.8:27b-mxfp8".into();
         // A known window shows an empty gauge before the first request.
         assert!(bar_text(&view, &session).ends_with("📁 p  ctx:[··········]0%"));
@@ -1978,15 +1993,11 @@ mod tests {
             },
         );
         assert!(bar_text(&view, &session).ends_with("ctx:[███·······]31%"));
-        run_command(&mut view, &mut session, Command::Clear);
+        submit(&mut view, &mut session, &mut io, "/clear");
         assert!(bar_text(&view, &session).ends_with("ctx:[··········]0%"));
 
         // An unknown window shows the estimate alone, and nothing before it.
-        run_command(
-            &mut view,
-            &mut session,
-            Command::SetModel("test-model".into()),
-        );
+        submit(&mut view, &mut session, &mut io, "/model test-model");
         assert!(bar_text(&view, &session).ends_with("📁 p"));
         apply_event(
             &mut view,

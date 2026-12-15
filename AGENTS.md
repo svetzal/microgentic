@@ -73,6 +73,12 @@ cargo test --all-features --test termination -- --ignored
 cargo test --all-features --test microgentic_cli -- --ignored
 ```
 
+To run just the real agent reload and conversation-file persistence check:
+
+```sh
+cargo test --locked --all-features --test tui tui_session_commands_use_the_real_files -- --ignored --exact
+```
+
 Even there, make no real network connections: use the socket-free gateway
 doubles, FIFO/readiness handshakes instead of settling delays, and no
 wall-clock thresholds as behavioral evidence. Use Rust tests and the existing

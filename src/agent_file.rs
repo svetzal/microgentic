@@ -149,6 +149,10 @@ pub fn load(path: &Path) -> Result<AgentFile> {
     }
     let content =
         std::fs::read(&path).with_context(|| format!("reading agent file {}", path.display()))?;
+    decode(path, bytes, content)
+}
+
+pub(crate) fn decode(path: PathBuf, bytes: u64, content: Vec<u8>) -> Result<AgentFile> {
     let sha256 = sha256_hex(&content);
     let text = String::from_utf8(content)
         .map_err(|_| anyhow::anyhow!("agent file {} is not UTF-8 text", path.display()))?;

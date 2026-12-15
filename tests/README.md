@@ -640,11 +640,11 @@ longer consults it: in-process tests give the session a finished listing.
 | `tui_chats_naturally_and_can_perform_work_when_requested_{omlx,ollama}` | Integration test `tui_chats_naturally_and_can_perform_work_when_requested` (both providers). In process: `journeys::ordinary_chat_shows_no_evidence_line`. |
 | `[legacy_]tui_streams_and_keeps_native_history_{omlx,ollama}` | Integration test `tui_streams_and_keeps_native_history` (both executables, both providers), including the `microgentic_tui_gateway.v1` request specification below. |
 | `session_resume_restores_{completed_conversation_omlx,interrupted_conversation_ollama}` | Integration test `session_resume_restores_completed_and_interrupted_conversations`. |
-| `tui_slash_commands_stay_local_{omlx,ollama}` | `journeys::slash_commands_stay_local_and_change_the_settings_the_bar_shows` (help, unknown command and effort, both pickers with keys, status bar), `journeys::each_message_starts_a_worker_with_the_sessions_current_settings`, `tui::tests::active_runs_refuse_commands_except_help`, `tui::session::tests` (guidance report, model change and `/clear` start a new conversation, effort keeps it), `tui::commands::tests::messages_stay_literal_and_double_slash_escapes_one_slash`. That session commands never write the configuration file is not proved in process. |
+| `tui_slash_commands_stay_local_{omlx,ollama}` | `journeys::slash_commands_stay_local_and_change_the_settings_the_bar_shows` (help, unknown command and effort, both pickers with keys, status bar), `journeys::each_message_starts_a_worker_with_the_sessions_current_settings`, `tui::tests::active_runs_refuse_commands_except_help`, `tui::session::tests` (guidance report, model change and `/clear` start a new conversation, effort keeps it), `tui::commands::tests::messages_stay_literal_and_double_slash_escapes_one_slash`. The session-command persistence assertions are listed below. |
 | `tui_model_listing_errors_leave_the_conversation_usable_both_providers` | `journeys::a_failed_model_listing_is_reported_and_the_input_stays_usable`; `tui::tests::a_cancelled_or_failed_listing_never_opens_a_picker`. |
 | `tui_shows_each_tool_call_as_one_live_line_{omlx,ollama}` | `journeys::tool_calls_spin_while_they_run_and_resolve_in_place_with_coloured_marks` (spinner moves with the given time, both calls run at once, green and red marks, calculator result, evidence line); `tui::history::tests`, `tui::tool_lines::tests`. |
 | `tui_status_bar_shows_{git_state_and_a_known_context_window,only_what_it_knows_outside_git}` | `journeys::the_status_bar_shows_identity_git_state_and_a_known_window_in_colour`; `tui::status_bar::tests`; `tui::tests::the_gauge_follows_ledger_events_and_resets_with_the_conversation`. The refresh of git state after each exchange starts `git` and is not proved in process. |
-| `tui_works_as_an_agent_file_{omlx,ollama}` | `journeys::each_message_starts_a_worker_with_the_sessions_current_settings` (`--agent`); `tui::status_bar::tests::the_agent_shows_by_name_beside_the_guidance_hint_and_outlasts_the_folder`; `tui::session::tests::the_agent_command_rereads_the_file_and_reports_it`; `cli::agent_runs::the_conversation_worker_gets_the_whole_body`. |
+| `tui_works_as_an_agent_file_{omlx,ollama}` | `journeys::each_message_starts_a_worker_with_the_sessions_current_settings` (`--agent`); `tui::status_bar::tests::the_agent_shows_by_name_beside_the_guidance_hint_and_outlasts_the_folder`; `tui::session::tests::agent_reports_no_selection_then_reloads_the_selected_file_and_reports_its_loss`; `cli::agent_runs::the_conversation_worker_gets_the_whole_body`. |
 | `tui_launch_animation_settles_on_the_resting_screen` | `journeys::the_launch_animation_plays_then_settles_on_the_resting_screen`; `tui::launch::tests`. |
 | `tui_launch_animation_is_skipped_by_a_key_that_still_lands` | `journeys::a_key_skips_the_launch_animation_and_still_lands_in_the_input`. |
 | `tui_streams_thinking_live_and_collapses_it_{omlx,ollama}` | `journeys::thinking_streams_dim_and_collapses_to_one_line_above_its_tools`; `tui::history::tests`, `tui::thinking::tests`. |
@@ -655,6 +655,29 @@ longer consults it: in-process tests give the session a finished listing.
 | `tui_ends_on_a_termination_signal_and_restores_the_terminal` | Integration test of the same name. |
 | `tui_ends_on_sigterm_while_a_reply_streams` | Integration test of the same name. |
 | `tui_shell_mode_runs_commands_and_returns_to_agent_entry` | `journeys::shell_mode_opens_from_a_key_or_a_paste_and_ctrl_c_returns_to_the_agent`. Running the command is in `tui::tests::shell_enter_executes_in_project_and_shows_output_without_starting_conversation`, which still starts a shell. |
+
+The session cases below submit slash-command text through the TUI's Enter path
+in process. They start with an explicit config path and a conversation path.
+The effects double captures the paths and full conversation payloads sent to
+persistence and the inputs to the Git and guidance refreshes.
+
+| Assertion | Test |
+| --- | --- |
+| `/agent` with no selection displays the usage hint and requests no read. With a selection, it reloads the exact path and displays the exact updated report. An unavailable file displays the path and error and keeps the selection. | `tui::session::tests::agent_reports_no_selection_then_reloads_the_selected_file_and_reports_its_loss` |
+| Selecting the current model keeps the conversation. Changing it drops the conversation and displays the reset notice. Neither selection writes a file. | `tui::session::tests::selecting_the_current_model_keeps_the_conversation_and_changing_it_resets` |
+| The `/agent`, `/model`, `/effort`, `/clear` journey writes exactly the updated conversation payload to its existing path and keeps its messages. `/clear` restores the welcome, keeps the current preferences, and requests Git and guidance refreshes for the project and guidance beside the explicit config. | `tui::session::tests::effort_saves_only_the_conversation_and_keeps_its_history` |
+| A failed save attempts the intended payload at the conversation path and keeps the stored conversation, current effort and visible history. The error appears in the transcript. | `tui::session::tests::a_failed_effort_save_reports_the_error_and_keeps_the_current_effort` |
+| Returning to default before the conversation file exists keeps the conversation path and changes the effort without a write. | `tui::session::tests::effort_can_return_to_default_before_the_conversation_file_exists` |
+| The context gauge clears when the conversation resets and reflects the next model's known or unknown window. | `tui::tests::the_gauge_follows_ledger_events_and_resets_with_the_conversation` |
+
+The executable check exercises rereading an edited agent file and saving effort
+through the real filesystem adapter. It compares the saved conversation payload
+and confirms that clearing leaves the conversation and config files' bytes
+intact. It uses a socket-free worker gateway and runs on demand:
+
+```sh
+cargo test --locked --all-features --test tui tui_session_commands_use_the_real_files -- --ignored --exact
+```
 
 The CLI cases in `tests/microgentic_cli.rs` moved the same way.
 `cli::command_line` proves the grammar, help text, prompt intake, contract

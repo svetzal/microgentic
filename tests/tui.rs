@@ -813,6 +813,63 @@ fn session_resume_restores_completed_and_interrupted_conversations() {
     resume_saved_conversation(Wire::Ollama, true);
 }
 
+#[test]
+#[ignore = "integration: needs a pseudo-terminal, worker process and real agent and conversation files"]
+fn tui_session_commands_use_the_real_files() {
+    let workspace = Workspace::new();
+    workspace.configure("omlx", "test-model", Some("low"));
+    let config = std::fs::read(&workspace.config).unwrap();
+    let agent = workspace.write(
+        "reviewer.md",
+        "---\nname: original-reviewer\n---\nReview the work.\n",
+    );
+    let provider = ScriptedGateway::start(Wire::Omlx, |_| {
+        Reply::Stream(vec![content("FILE-ADAPTER-READY")])
+    });
+    let tui = launch_tui_with(
+        microgentic(),
+        &workspace,
+        &provider,
+        40,
+        180,
+        &["--agent", agent.to_str().unwrap()],
+    );
+    let mut session = Session {
+        workspace,
+        provider,
+        tui,
+    };
+    session.exchange("Keep this conversation.", "FILE-ADAPTER-READY");
+    let path = session.workspace.session_file();
+    let mut expected = session.session_state();
+    assert_eq!(expected["reasoning_effort"], "low");
+
+    std::fs::write(
+        &agent,
+        "---\nname: updated-reviewer\n---\nReview with care.\n",
+    )
+    .unwrap();
+    session.tui.submit("/agent");
+    session.tui.wait_text("Working as updated-reviewer");
+
+    session.tui.submit("/effort high");
+    session
+        .tui
+        .wait_text("Effort set to high for the next request.");
+    expected["reasoning_effort"] = serde_json::json!("high");
+    let saved = std::fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&saved).unwrap(),
+        expected
+    );
+
+    session.tui.submit("/clear");
+    session.tui.wait_text("Started a new conversation.");
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(std::fs::read(&session.workspace.config).unwrap(), config);
+    session.tui.quit();
+}
+
 // ---------------------------------------------------------------- residency
 
 /// The worker discovers the window once, keeps it with the session and the

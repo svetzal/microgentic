@@ -5,9 +5,11 @@ use super::picker::{Panel, Picker, Purpose};
 use super::status_bar::{GitStatus, git_status};
 use super::styled::Role;
 use crate::agent::Provider;
+use crate::agent_file::{self, AgentFile};
+use crate::conversation::SessionState;
 use crate::guidance::{Discovery, Scope, Status};
 use crate::preferences::Preferences;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
@@ -43,7 +45,7 @@ pub(super) struct Session {
     guidance_refresh: Option<JoinHandle<Discovery>>,
     /// The agent file given with `--agent`, read at start and again by
     /// `/agent`. Each worker reads it from its path.
-    pub(super) agent: Option<crate::agent_file::AgentFile>,
+    pub(super) agent: Option<AgentFile>,
 }
 
 impl Session {
@@ -97,11 +99,13 @@ impl Session {
 
     /// Discover project guidance off the render loop, as the worker will.
     pub(super) fn refresh_guidance(&mut self) {
+        self.request_guidance_refresh(&mut SystemCommandIo);
+    }
+
+    fn request_guidance_refresh(&mut self, io: &mut impl CommandIo) {
         if self.guidance_refresh.is_none() {
             let (root, user_file, budget) = self.guidance_inputs();
-            self.guidance_refresh = Some(tokio::task::spawn_blocking(move || {
-                discover_guidance(&root, user_file.as_deref(), budget)
-            }));
+            self.guidance_refresh = io.start_guidance_refresh(root, user_file, budget);
         }
     }
 
@@ -127,9 +131,12 @@ impl Session {
     /// Ask git for the project state without blocking the view. Called at
     /// start, after each exchange, and after `/clear`; never on a timer.
     pub(super) fn refresh_git(&mut self) {
+        self.request_git_refresh(&mut SystemCommandIo);
+    }
+
+    fn request_git_refresh(&mut self, io: &mut impl CommandIo) {
         if self.git_refresh.is_none() {
-            let root = self.root.clone();
-            self.git_refresh = Some(tokio::spawn(async move { git_status(&root).await }));
+            self.git_refresh = io.start_git_refresh(self.root.clone());
         }
     }
 
@@ -154,7 +161,62 @@ impl Session {
     }
 }
 
+pub(super) trait CommandIo {
+    fn load_agent(&mut self, path: &Path) -> anyhow::Result<AgentFile>;
+    fn start_git_refresh(&mut self, root: PathBuf) -> Option<JoinHandle<Option<GitStatus>>>;
+    fn start_guidance_refresh(
+        &mut self,
+        root: PathBuf,
+        user_file: Option<PathBuf>,
+        budget: usize,
+    ) -> Option<JoinHandle<Discovery>>;
+    fn load_conversation(&mut self, path: &Path) -> anyhow::Result<Option<SessionState>>;
+    fn save_conversation(&mut self, path: &Path, state: &SessionState) -> anyhow::Result<()>;
+}
+
+pub(super) struct SystemCommandIo;
+
+impl CommandIo for SystemCommandIo {
+    fn load_agent(&mut self, path: &Path) -> anyhow::Result<AgentFile> {
+        agent_file::load(path)
+    }
+
+    fn start_git_refresh(&mut self, root: PathBuf) -> Option<JoinHandle<Option<GitStatus>>> {
+        Some(tokio::spawn(async move { git_status(&root).await }))
+    }
+
+    fn start_guidance_refresh(
+        &mut self,
+        root: PathBuf,
+        user_file: Option<PathBuf>,
+        budget: usize,
+    ) -> Option<JoinHandle<Discovery>> {
+        Some(tokio::task::spawn_blocking(move || {
+            discover_guidance(&root, user_file.as_deref(), budget)
+        }))
+    }
+
+    fn load_conversation(&mut self, path: &Path) -> anyhow::Result<Option<SessionState>> {
+        path.exists()
+            .then(|| crate::conversation::load_saved(path))
+            .transpose()
+    }
+
+    fn save_conversation(&mut self, path: &Path, state: &SessionState) -> anyhow::Result<()> {
+        crate::conversation::save_saved(path, state)
+    }
+}
+
 pub(super) fn run_command(view: &mut View, session: &mut Session, command: Command) {
+    run_command_with_io(view, session, command, &mut SystemCommandIo);
+}
+
+pub(super) fn run_command_with_io(
+    view: &mut View,
+    session: &mut Session,
+    command: Command,
+    io: &mut impl CommandIo,
+) {
     let output = match command {
         Command::Help => help_text(),
         Command::Guidance => {
@@ -167,7 +229,7 @@ pub(super) fn run_command(view: &mut View, session: &mut Session, command: Comma
         Command::Agent => match &session.agent {
             None => NO_AGENT.into(),
             // Asked for directly, so read the file now, as the next worker will.
-            Some(agent) => match crate::agent_file::load(&agent.path) {
+            Some(agent) => match io.load_agent(&agent.path) {
                 Ok(current) => {
                     let report = agent_report(&current);
                     session.agent = Some(current);
@@ -190,8 +252,8 @@ pub(super) fn run_command(view: &mut View, session: &mut Session, command: Comma
             session.state = None;
             view.forget_context();
             view.guidance_shown.clear();
-            session.refresh_git();
-            session.refresh_guidance();
+            session.request_git_refresh(io);
+            session.request_guidance_refresh(io);
             view.history.reset();
             view.history.start_block();
             view.history
@@ -242,15 +304,17 @@ pub(super) fn run_command(view: &mut View, session: &mut Session, command: Comma
             format!("Effort is already {}.\n", effort_label(&session.settings))
         }
         Command::SetEffort(effort) => {
-            if let Some(path) = session.state.as_ref().filter(|path| path.exists()) {
+            if let Some(path) = session.state.as_deref() {
                 let saved = (|| -> anyhow::Result<()> {
-                    let mut state = crate::conversation::load_saved(path)?;
+                    let Some(mut state) = io.load_conversation(path)? else {
+                        return Ok(());
+                    };
                     state.reasoning_effort = effort
                         .as_deref()
                         .map(crate::cli::parse_reasoning_effort)
                         .transpose()
                         .map_err(anyhow::Error::msg)?;
-                    crate::conversation::save_saved(path, &state)
+                    io.save_conversation(path, &state)
                 })();
                 if let Err(error) = saved {
                     view.history.push(
@@ -329,7 +393,7 @@ const NO_AGENT: &str =
 
 /// The agent file the conversation works as: name, path, size and what is
 /// ignored.
-fn agent_report(agent: &crate::agent_file::AgentFile) -> String {
+fn agent_report(agent: &AgentFile) -> String {
     let mut text = format!(
         "Working as {}\n  {}  {}  about {} tokens\n",
         agent.name,
@@ -409,10 +473,12 @@ async fn available_models(provider: Provider) -> Result<Vec<String>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::history::{History, WELCOME};
     use super::super::{Phase, Status};
     use super::*;
+    use anyhow::Context;
+    use serde_json::{Value, json};
 
     fn session() -> Session {
         let mut session = Session::new(
@@ -423,6 +489,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        session.config_path = Some(PathBuf::from("/custom/settings/preferences.json"));
         session.state = Some(PathBuf::from("/state/session-1/conversation.json"));
         session
     }
@@ -453,6 +520,198 @@ mod tests {
             .iter()
             .map(|(_, text)| text.as_str())
             .collect()
+    }
+
+    #[derive(Default)]
+    pub(in crate::tui) struct MemoryIo {
+        agent_file: Option<(PathBuf, &'static str)>,
+        agent_reads: Vec<PathBuf>,
+        conversation: Option<(PathBuf, Value)>,
+        writes: Vec<(PathBuf, Value)>,
+        save_error: Option<&'static str>,
+        git_requests: Vec<PathBuf>,
+        guidance_requests: Vec<(PathBuf, Option<PathBuf>, usize)>,
+    }
+
+    impl CommandIo for MemoryIo {
+        fn load_agent(&mut self, path: &Path) -> anyhow::Result<AgentFile> {
+            self.agent_reads.push(path.to_owned());
+            let Some((_, text)) = self.agent_file.as_ref().filter(|(file, _)| file == path) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "file unavailable",
+                ))
+                .with_context(|| format!("reading agent file {}", path.display()));
+            };
+            agent_file::decode(path.to_owned(), text.len() as u64, text.as_bytes().to_vec())
+        }
+
+        fn start_git_refresh(&mut self, root: PathBuf) -> Option<JoinHandle<Option<GitStatus>>> {
+            self.git_requests.push(root);
+            None
+        }
+
+        fn start_guidance_refresh(
+            &mut self,
+            root: PathBuf,
+            user_file: Option<PathBuf>,
+            budget: usize,
+        ) -> Option<JoinHandle<Discovery>> {
+            self.guidance_requests.push((root, user_file, budget));
+            None
+        }
+
+        fn load_conversation(&mut self, path: &Path) -> anyhow::Result<Option<SessionState>> {
+            self.conversation
+                .as_ref()
+                .filter(|(saved_path, _)| saved_path == path)
+                .map(|(_, state)| serde_json::from_value(state.clone()))
+                .transpose()
+                .map_err(Into::into)
+        }
+
+        fn save_conversation(&mut self, path: &Path, state: &SessionState) -> anyhow::Result<()> {
+            let write = (path.to_owned(), serde_json::to_value(state)?);
+            self.writes.push(write.clone());
+            if let Some(error) = self.save_error {
+                anyhow::bail!("{error}");
+            }
+            self.conversation = Some(write);
+            Ok(())
+        }
+    }
+
+    pub(in crate::tui) fn submit(
+        view: &mut View,
+        session: &mut Session,
+        io: &mut MemoryIo,
+        input: &str,
+    ) {
+        view.input = input.into();
+        let mut active = None;
+        super::super::submit_with_io(view, session, &mut active, Duration::ZERO, io).unwrap();
+        assert!(view.input.is_empty());
+        assert!(active.is_none());
+    }
+
+    fn saved_conversation() -> Value {
+        json!({
+            "schema_version": "microgentic_conversation.v1",
+            "root": "/p",
+            "provider": "omlx",
+            "model": "first",
+            "reasoning_effort": "low",
+            "preserve_reasoning": true,
+            "messages": [{"role": "user", "content": "Keep this history."}],
+            "last_error": null,
+            "config_path": "/custom/settings/preferences.json",
+            "max_tokens": 4096
+        })
+    }
+
+    #[test]
+    fn effort_saves_only_the_conversation_and_keeps_its_history() {
+        let mut view = view();
+        let mut session = session();
+        let config = session.config_path.clone().unwrap();
+        let path = session.state.clone().unwrap();
+        let saved = saved_conversation();
+        let mut io = MemoryIo {
+            conversation: Some((path.clone(), saved.clone())),
+            ..MemoryIo::default()
+        };
+        view.history.push(Role::Plain, "You: Keep this history.\n");
+
+        submit(&mut view, &mut session, &mut io, "/agent");
+        submit(&mut view, &mut session, &mut io, "/model first");
+        submit(&mut view, &mut session, &mut io, "/effort high");
+
+        let mut expected = saved;
+        expected["reasoning_effort"] = json!("high");
+        let expected_writes = [(path.clone(), expected)];
+        assert_eq!(io.writes, expected_writes);
+        assert_eq!(session.config_path, Some(config.clone()));
+        assert_eq!(session.state, Some(path));
+        assert_eq!(session.settings.reasoning_effort.as_deref(), Some("high"));
+        let history = history_text(&view);
+        assert!(history.contains("You: Keep this history.\n"));
+        assert!(history.ends_with(
+            "Effort set to high for the next request. Conversation history kept. Use microgentic setup to make it the default.\n"
+        ));
+
+        view.guidance_shown.insert("project guidance".into());
+        let preferences = serde_json::to_value(&session.settings).unwrap();
+        submit(&mut view, &mut session, &mut io, "/clear");
+
+        assert_eq!(io.writes, expected_writes);
+        assert_eq!(session.config_path, Some(config));
+        assert!(session.state.is_none());
+        assert!(view.guidance_shown.is_empty());
+        assert_eq!(
+            serde_json::to_value(&session.settings).unwrap(),
+            preferences
+        );
+        assert_eq!(
+            history_text(&view),
+            format!("{WELCOME}\nStarted a new conversation.\n")
+        );
+        assert_eq!(io.git_requests, [PathBuf::from("/p")]);
+        assert_eq!(
+            io.guidance_requests,
+            [(
+                PathBuf::from("/p"),
+                Some(PathBuf::from("/custom/settings/AGENTS.md")),
+                8_000
+            )]
+        );
+    }
+
+    #[test]
+    fn a_failed_effort_save_reports_the_error_and_keeps_the_current_effort() {
+        let mut view = view();
+        let mut session = session();
+        let path = session.state.clone().unwrap();
+        let saved = saved_conversation();
+        let mut io = MemoryIo {
+            conversation: Some((path.clone(), saved.clone())),
+            save_error: Some("disk is full"),
+            ..MemoryIo::default()
+        };
+        view.history.push(Role::Plain, "You: Keep this history.\n");
+
+        submit(&mut view, &mut session, &mut io, "/effort default");
+
+        let mut attempted = saved.clone();
+        attempted["reasoning_effort"] = Value::Null;
+        assert_eq!(io.writes, [(path.clone(), attempted)]);
+        assert_eq!(io.conversation, Some((path.clone(), saved)));
+        assert_eq!(session.state, Some(path));
+        assert_eq!(session.settings.reasoning_effort.as_deref(), Some("low"));
+        assert!(history_text(&view).contains("You: Keep this history.\n"));
+        assert_eq!(
+            view.history.render(0, 200).runs.last().unwrap(),
+            &(
+                Role::Error,
+                "Could not save effort; setting unchanged: disk is full\n".into()
+            )
+        );
+    }
+
+    #[test]
+    fn effort_can_return_to_default_before_the_conversation_file_exists() {
+        let mut view = view();
+        let mut session = session();
+        let path = session.state.clone();
+        let mut io = MemoryIo::default();
+
+        submit(&mut view, &mut session, &mut io, "/effort default");
+
+        assert!(io.writes.is_empty());
+        assert_eq!(session.state, path);
+        assert_eq!(session.settings.reasoning_effort, None);
+        assert!(history_text(&view).ends_with(
+            "Effort set to model default for the next request. Conversation history kept. Use microgentic setup to make it the default.\n"
+        ));
     }
 
     #[test]
@@ -520,90 +779,71 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_command_rereads_the_file_and_reports_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("careful-reviewer.md");
-        std::fs::write(
-            &path,
-            "---\nname: careful\ntools: Read\n---\nRead closely.\n",
-        )
-        .unwrap();
+    fn agent_reports_no_selection_then_reloads_the_selected_file_and_reports_its_loss() {
+        let path = PathBuf::from("/p/careful-reviewer.md");
         let mut view = view();
         let mut session = session();
-        run_command(&mut view, &mut session, Command::Agent);
-        assert!(history_text(&view).ends_with(NO_AGENT));
+        let mut io = MemoryIo::default();
 
-        session.agent = Some(crate::agent_file::load(&path).unwrap());
-        // The file changed after the conversation opened; /agent shows it now.
-        let text =
+        submit(&mut view, &mut session, &mut io, "/agent");
+
+        assert!(history_text(&view).ends_with(
+            "No agent file. Start the conversation with microgentic --agent <name|path> to work as one.\n"
+        ));
+        assert!(io.agent_reads.is_empty());
+
+        let original = b"---\nname: careful\ntools: Read\n---\nRead closely.\n";
+        session.agent = Some(
+            agent_file::decode(path.clone(), original.len() as u64, original.to_vec()).unwrap(),
+        );
+        let updated =
             "---\nname: very-careful\ntools: Read\nmodel: opus\n---\nRead every line closely.\n";
-        std::fs::write(&path, text).unwrap();
-        run_command(&mut view, &mut session, Command::Agent);
-        assert!(
-            history_text(&view).ends_with(&format!(
-                "Working as very-careful\n  {}  {} B  about 6 tokens\n  Ignored frontmatter: tools, model\nEach message carries it before project guidance. It is information: it does not change tools, validation, the model or stop rules.\n",
-                path.display(),
-                text.len()
-            )),
-            "{}",
-            history_text(&view)
-        );
-        assert_eq!(session.agent.as_ref().unwrap().name, "very-careful");
+        io.agent_file = Some((path.clone(), updated));
 
-        std::fs::remove_file(&path).unwrap();
-        run_command(&mut view, &mut session, Command::Agent);
-        assert!(
-            history_text(&view).contains(&format!("reading agent file {}", path.display())),
-            "{}",
-            history_text(&view)
+        submit(&mut view, &mut session, &mut io, "/agent");
+
+        assert_eq!(io.agent_reads, std::slice::from_ref(&path));
+        let report = format!(
+            "Working as very-careful\n  /p/careful-reviewer.md  {} B  about 6 tokens\n  Ignored frontmatter: tools, model\nEach message carries it before project guidance. It is information: it does not change tools, validation, the model or stop rules.\n",
+            updated.len()
         );
-        assert!(history_text(&view).ends_with("The next message will fail until it is fixed.\n"));
+        assert!(history_text(&view).ends_with(&report));
+        let selected = session.agent.clone().unwrap();
+        assert_eq!(selected.path, path);
+        assert_eq!(selected.name, "very-careful");
+        assert_eq!(selected.body, "Read every line closely.");
+
+        io.agent_file = None;
+        submit(&mut view, &mut session, &mut io, "/agent");
+
+        assert_eq!(io.agent_reads, [path.clone(), path]);
+        assert!(history_text(&view).ends_with(
+            "reading agent file /p/careful-reviewer.md: file unavailable. The next message will fail until it is fixed.\n"
+        ));
+        assert_eq!(session.agent, Some(selected));
+        assert!(io.writes.is_empty());
     }
 
     #[test]
-    fn changing_model_starts_a_new_conversation_but_effort_keeps_history() {
+    fn selecting_the_current_model_keeps_the_conversation_and_changing_it_resets() {
         let mut view = view();
         let mut session = session();
-        run_command(&mut view, &mut session, Command::SetModel("second".into()));
+        let path = session.state.clone();
+        let mut io = MemoryIo::default();
+
+        submit(&mut view, &mut session, &mut io, "/model first");
+
+        assert_eq!(session.state, path);
+        assert!(history_text(&view).ends_with("Already using first.\n"));
+
+        submit(&mut view, &mut session, &mut io, "/model second");
+
         assert_eq!(session.settings.model, "second");
         assert!(session.state.is_none());
-        assert!(history_text(&view).contains("next message starts a new conversation"));
-        assert!(history_text(&view).contains("microgentic setup"));
         assert_eq!(
-            view.history.render(0, 200).runs.last().unwrap().0,
-            Role::System
+            view.history.render(0, 200).runs.last().unwrap(),
+            &(Role::System, "Model set to second for this session. Your next message starts a new conversation, because a conversation keeps the model it began with. Use microgentic setup to make it the default.\n".into())
         );
-
-        session.state = Some(PathBuf::from("/state/session-2/conversation.json"));
-        run_command(&mut view, &mut session, Command::SetModel("second".into()));
-        assert!(
-            session.state.is_some(),
-            "an unchanged model kept the conversation"
-        );
-        assert!(history_text(&view).ends_with("Already using second.\n"));
-
-        run_command(&mut view, &mut session, Command::SetEffort(None));
-        assert_eq!(session.settings.reasoning_effort, None);
-        assert_eq!(
-            session.state,
-            Some(PathBuf::from("/state/session-2/conversation.json"))
-        );
-        assert!(history_text(&view).contains(
-            "Effort set to model default for the next request. Conversation history kept."
-        ));
-    }
-
-    #[tokio::test]
-    async fn clear_drops_the_conversation_and_restores_the_welcome() {
-        let mut view = view();
-        view.history.push(Role::Plain, "\nYou: earlier\n");
-        let mut session = session();
-        run_command(&mut view, &mut session, Command::Clear);
-        assert!(session.state.is_none());
-        assert_eq!(
-            history_text(&view),
-            format!("{WELCOME}\nStarted a new conversation.\n")
-        );
-        assert_eq!(session.settings.model, "first", "clearing changed settings");
+        assert!(io.writes.is_empty());
     }
 }
