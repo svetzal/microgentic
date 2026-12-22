@@ -167,7 +167,11 @@ mod tests {
         assert_eq!(state, Wait::Ready);
     }
 
+    // A process forked by a concurrent test can hold the write end until it
+    // execs, so poll(2) sees no hang-up; `a_hang_up_closes_even_with_bytes_waiting`
+    // covers the decision without I/O.
     #[test]
+    #[ignore = "integration: real pipe and poll(2), racy with concurrent forks"]
     fn a_pipe_whose_writer_is_gone_is_closed_even_with_bytes_waiting() {
         let (reader, mut writer) = io::pipe().expect("a pipe");
         writer.write_all(b"x").expect("writing");
