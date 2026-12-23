@@ -12,7 +12,7 @@ The release workflow publishes each version's section as its GitHub release note
 
 ### Changed
 
-- Mojentic is 4.0.0. Requests to oMLX, Ollama and OpenAI-compatible servers do not
+- Mojentic is 4.0.1. Requests to oMLX, Ollama and OpenAI-compatible servers do not
   change.
 - The test suite that runs on every build and in the gates does no I/O. The
   conversation's screens, keys and commands are tested in process. Tests that
