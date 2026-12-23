@@ -1,14 +1,27 @@
-use crate::acceptance_interactions::{
-    DEFAULT_MAX_INTERACTION_SCENARIOS, plan_acceptance_interactions_with_gateway,
+mod progress;
+mod run_setup;
+mod stream_policy;
+mod turn_policy;
+
+use self::progress::{ProgressSource, SystemProgress};
+use self::run_setup::{PreparedRun, finish_run, is_action_only_tool, is_repair_tool, prepare_run};
+use self::stream_policy::{
+    ACTION_BOUNDARY_INTENT_HIT_LIMIT, CallProgress, ModelProgressState,
+    NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER, REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT, StreamDecision,
+    StreamLimits, ToolResultFacts, ToolRoundState, TurnTotals,
+};
+use self::turn_policy::{
+    CompletionDecision, CompletionFacts, NextTurn, NoAction, ToolSet, TurnDecision, TurnFacts,
+    TurnPlan, TurnPlanFacts, action_boundary_no_action, decide_completion, decide_turn,
+    needs_stash_check, plan_turn, repair_no_action,
 };
 use crate::acceptance_ledger::{AcceptanceLedgerSnapshot, AcceptanceLedgerSpec};
-use crate::acceptance_plan::{DEFAULT_MAX_PLAN_ITEMS, plan_acceptance_with_gateway};
 use crate::openai_compatible::{Dialect, OpenAiCompatibleGateway};
 use crate::outcome::{HardStopCause, RunOutcome, WithheldGate};
 use crate::sha256::sha256_hex;
 use crate::tools::{
-    FileFingerprint, SuccessfulValidationSnapshot, ToolPolicySnapshot, ToolScope, ToolSurface,
-    ValidationRepairSnapshot, tools_for_profile,
+    FileFingerprint, SuccessfulValidationSnapshot, ToolPolicySnapshot, ToolScope,
+    ValidationRepairSnapshot,
 };
 use crate::trace::TraceRecorder;
 use anyhow::{Context, Result};
@@ -25,9 +38,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::process::Command;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 const APPROX_CHARS_PER_TOKEN: usize = 4;
@@ -45,7 +58,6 @@ const MODEL_PROGRESS_VARIANCE_MULTIPLIER: f64 = 2.0;
 const DEFAULT_PROGRESS_STATUS_INTERVAL_SECONDS: u64 = 30;
 const RUNNER_SAMPLE_TIMEOUT_SECONDS: u64 = 3;
 const MACMON_SAMPLE_TIMEOUT_SECONDS: u64 = 5;
-const STALLED_CONFIRMATION_CHECKS: usize = 2;
 const RETAIN_RAW_TOOL_RESULT_RECENT_COUNT: usize = 4;
 const RETAIN_RAW_TOOL_RESULT_MAX_CHARS: usize = 6_000;
 const REPAIR_HANDOFF_RAW_TOOL_RESULT_RECENT_COUNT: usize = 2;
@@ -61,13 +73,8 @@ const FILE_OBSERVATION_CONTENT_END: &str = "--- END LINE-NUMBERED CONTENT ---";
 const FILE_OBSERVATION_CONTENT_MIN_CHARS: usize = 20_000;
 const FILE_OBSERVATION_CONTENT_MAX_CHARS: usize = 120_000;
 const EMPTY_RESPONSE_ESCALATION_TURNS: usize = 3;
-const HIDDEN_ONLY_NO_ACTION_ESCALATION_TURNS: usize = 2;
-const NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER: usize = 20;
-const REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT: usize = 1_024;
 const MAX_VALIDATION_REPAIR_LLM_CALL_DEPTH: usize = 12;
-const ACTION_BOUNDARY_INTENT_HIT_LIMIT: usize = 2;
 const ACTION_BOUNDARY_INTENT_BUFFER_CHARS: usize = 4_096;
-const ACTION_BOUNDARY_INTENT_HIT_GAP_TOKENS: usize = 512;
 const RESPONSE_TOOL_CALL_ARGUMENT_MAX_CHARS: usize = 4_096;
 const ACCEPTANCE_LEDGER_ADVISORY_OUTPUT_TOKENS: usize = 4_096;
 pub(crate) const REASONING_CHECKPOINT_PREFIX: &str = "[harness-reasoning-checkpoint]";
@@ -595,618 +602,257 @@ async fn run_agent_with_gateway_inner<G: LlmGateway + ?Sized>(
     cancellation: CancellationToken,
     shared_gateway: Option<Arc<dyn LlmGateway>>,
 ) -> Result<AgentRunSummary> {
-    let mut completion_config = agent_completion_config(
-        config.max_model_interactions,
-        config.max_tokens,
-        config.context_window_tokens,
-        config.reasoning_effort,
-    )?;
-    completion_config.reasoning_profile = config.reasoning_profile.clone();
-    completion_config.preserve_reasoning = config.preserve_reasoning;
-    completion_config.validate_reasoning()?;
-    let experiment_dir = config
-        .experiment_dir
-        .canonicalize()
-        .with_context(|| format!("canonicalizing {}", config.experiment_dir.display()))?;
-    let goal_file = canonicalize_goal(
-        &experiment_dir,
-        config.contract_file.as_ref().unwrap_or(&config.goal_file),
-    )?;
-    let goal = tokio::fs::read_to_string(&goal_file)
-        .await
-        .with_context(|| format!("reading goal file {}", goal_file.display()))?;
+    let (run, messages) = prepare_run(
+        config,
+        gateway,
+        tool_root,
+        recovery_evidence,
+        conversation,
+        cancellation,
+        shared_gateway,
+    )
+    .await?;
+    let end = TurnLoop::new(&run, gateway, messages).run().await?;
+    finish_run(run, end).await
+}
 
-    // Resolve the typed run contract before any tool scope, prompt, or LLM
-    // effect (GENERALIZATION_PLAN.md Slice 2). The legacy coding adapter
-    // wraps today's shell-fence scraping, so `requested_validation_commands`
-    // below carries exactly the same ordered, deduped command strings as
-    // before this slice.
-    let contract_source = if config.contract_file.is_some() {
-        crate::contract::ContractSource::Explicit {
-            source_path: Some(goal_file.display().to_string()),
-            json_text: goal.clone(),
-        }
-    } else {
-        crate::contract::ContractSource::Legacy {
-            goal_path: goal_file.display().to_string(),
-            goal_text: goal.clone(),
-        }
-    };
-    let contract_budgets = crate::contract::Budgets {
-        max_iterations: config.max_iterations,
-        max_model_interactions: config.max_model_interactions,
-        context_window_tokens: config.context_window_tokens,
-        max_thinking_only_tokens: config.max_thinking_only_tokens,
-        repair_exit_thinking_tokens: config.repair_exit_thinking_tokens,
-    };
-    let supplied_contract = crate::contract::supplied_contract_for(&contract_source);
-    let resolved_contract = crate::contract::resolve_contract(contract_source, contract_budgets)?;
-    let requested_validation_commands: Vec<String> = resolved_contract
-        .probes
-        .iter()
-        .filter(|probe| !probe.command.is_empty())
-        .map(|probe| probe.command.clone())
-        .collect();
+/// How a run's turns ended.
+struct LoopEnd {
+    /// `None` when the iteration budget ran out first.
+    outcome: Option<RunOutcome>,
+    /// The gate that refused the last turn's reply.
+    withheld: Option<(WithheldGate, String)>,
+    final_summary: String,
+    messages: Vec<LlmMessage>,
+    requested_validation_ledger: RequestedValidationLedger,
+}
 
-    let tool_root = tool_root
-        .canonicalize()
-        .with_context(|| format!("canonicalizing tool root {}", tool_root.display()))?;
+/// Runs turns until one ends the run or the budget is spent. The policies in
+/// `turn_policy` decide; this gathers their facts and carries out what they
+/// say.
+struct TurnLoop<'a, G: LlmGateway + ?Sized> {
+    run: &'a PreparedRun,
+    gateway: &'a G,
+    progress: SystemProgress,
+    limits: StreamLimits,
+    repair_tools: Vec<Box<dyn LlmTool>>,
+    action_only_tools: Vec<Box<dyn LlmTool>>,
+    messages: Vec<LlmMessage>,
+    requested_validation_ledger: RequestedValidationLedger,
+    next_turn: NextTurn,
+    /// A failed declared probe started the active repair.
+    authoritative_repair: bool,
+    /// Trace details of a checkpoint the next turn will deliver.
+    pending_checkpoint_delivery: Option<serde_json::Value>,
+    withheld: Option<(WithheldGate, String)>,
+    final_summary: String,
+}
 
-    let trace_dir = config
-        .trace_dir
-        .clone()
-        .unwrap_or_else(|| experiment_dir.join("traces"));
-    // Everyday runs reply like the conversation without keeping its session.
-    let conversational = config.conversational || conversation.is_some();
-    let residency_settings =
-        crate::residency::Settings::with(config.standing_context_limit, config.guidance_fraction);
-    // Ollama runs each request with the num_ctx it is sent, so that bounds
-    // the window Microgentic accounts against.
-    let context_window = config
-        .context_window
-        .clone()
-        .map(|window| match config.provider {
-            Provider::Ollama => window.within_num_ctx(requested_num_ctx(&completion_config)),
-            Provider::Omlx | Provider::Vllm | Provider::Lmstudio => window,
-        });
-    // Accounting uses the known window; `num_ctx` and run policies keep
-    // `context_window_tokens`.
-    let accounting_window_tokens = context_window
-        .as_ref()
-        .map_or(config.context_window_tokens, |window| window.tokens);
-    // An agent file too large for this window stops the run before it starts.
-    if let Some(agent) = &config.agent {
-        agent.check_budget(accounting_window_tokens)?;
-    }
-    let trace =
-        TraceRecorder::create_for_conversation(&trace_dir, conversation.clone(), conversational)?;
-    let trace = Arc::new(match &context_window {
-        Some(window) => trace.with_residency(crate::residency::Residency::new(
-            window.clone(),
-            residency_settings,
-        )),
-        None => trace,
-    });
-    if let Some(session) = &conversation {
-        trace.event(
-            "session.context.retained",
-            serde_json::json!({
-                "protected_user_messages": session.protected_users(),
-                "omitted_oldest_exchanges": session.omitted_exchanges,
-                "scope": "tui-conversation",
-                "task_policy": "fresh-per-request",
-            }),
-        )?;
-        if session.omitted_exchanges > 0 {
-            session.emit(crate::conversation::ConversationEvent::Activity {
-                message: format!(
-                    "Context shortened: {} oldest exchanges omitted",
-                    session.omitted_exchanges
-                ),
-            });
+/// One turn's result, with the runtime's judgement of it.
+struct FinishedTurn {
+    turn: usize,
+    response: String,
+    thinking_chars: usize,
+    reasoning_checkpoint: Option<ReasoningCheckpoint>,
+    consumed_reasoning_checkpoints: usize,
+    policy: ToolPolicySnapshot,
+    tool_calls: usize,
+    wrote: bool,
+    probed: bool,
+    decision: crate::runtime::RuntimeDecision,
+    consecutive_empty_responses: usize,
+    consecutive_hidden_only_turns: usize,
+    repair_no_content_interrupted: bool,
+    repair_no_action: Option<RepairNoActionDecision>,
+    repair_depth: Option<RepairDepthDecision>,
+    action_boundary_interrupt: Option<ActionBoundaryInterrupt>,
+    action_boundary_no_action: Option<ActionBoundaryNoActionDecision>,
+    constrained_handoff_required: bool,
+    constrained_repair_turn: bool,
+    /// The validation that satisfied everything the run asked for.
+    passed_validation: Option<SuccessfulValidationSnapshot>,
+}
+
+impl FinishedTurn {
+    fn facts(&self, handoff_policy: RepairHandoffPolicy) -> TurnFacts<'_> {
+        TurnFacts {
+            response: &self.response,
+            runtime: &self.decision,
+            repair_depth_exceeded: self.repair_depth.is_some(),
+            action_boundary_interrupted: self.action_boundary_interrupt.is_some(),
+            constrained_handoff_required: self.constrained_handoff_required,
+            constrained_repair_turn: self.constrained_repair_turn,
+            action_only_retry: handoff_policy.uses_action_only_retry(),
+            repair_active: self.policy.validation_repair.is_some(),
+            repair_no_content_interrupted: self.repair_no_content_interrupted,
+            validation_required_after_write: self.policy.validation_required_after_write,
+            thought: self.thinking_chars > 0,
+            used_tools: self.tool_calls > 0,
+            wrote: self.wrote,
+            probed: self.probed,
+            consecutive_hidden_only_turns: self.consecutive_hidden_only_turns,
+            validation_passed: self.passed_validation.is_some(),
         }
     }
-    if let Some(evidence) = &recovery_evidence {
-        evidence.bind(trace.clone());
-    }
-    let stash_baseline = crate::stash::capture(&tool_root).await;
-    // The workspace as the run found it, to report what the run changed.
-    // Files the harness itself writes during the run are left out. A trace
-    // directory that holds the whole project (`--trace-dir .`) cannot be
-    // skipped as a whole, so its trace file and planning output are.
-    let mut harness_files = if tool_root.starts_with(harness_path(&trace_dir)) {
-        vec![
-            harness_path(trace.path()),
-            harness_path(&trace_dir.join("acceptance-plan")),
-            harness_path(&trace_dir.join("acceptance-interactions")),
-        ]
-    } else {
-        vec![harness_path(&trace_dir)]
-    };
-    harness_files.push(harness_path(&experiment_dir.join("model-throughput.jsonl")));
-    let scope_rules = |scope: &crate::contract::Scope| match scope {
-        crate::contract::Scope::Unrestricted => Vec::new(),
-        crate::contract::Scope::Rules(rules) => rules.clone(),
-    };
-    let edited_before_run = crate::run_report::edited_before_run(&tool_root).await;
-    let workspace_baseline = match ToolScope::new_profiled(
-        tool_root.clone(),
-        Arc::clone(&trace),
-        resolved_contract.profile.clone(),
-        scope_rules(&resolved_contract.read_scope),
-        scope_rules(&resolved_contract.write_scope),
-    ) {
-        Ok(snapshot_scope) => workspace_snapshot(snapshot_scope, harness_files.clone()).await,
-        Err(error) => Err(format!("{error:#}")),
-    };
-    let harness_source_state = crate::provenance::capture();
-    let tool_surface = ToolSurface::from_environment()?;
-    trace.event(
-        "run.started",
-        serde_json::json!({
-            "experiment_dir": experiment_dir,
-            "tool_root": tool_root,
-            "process_cwd": std::env::current_dir().ok(),
-            "goal_file": goal_file,
-            "model": config.model,
-            "max_iterations": config.max_iterations,
-            "max_model_interactions": config.max_model_interactions,
-            "context_window_tokens": config.context_window_tokens,
-            "packet_type": config.packet_type,
-            "expected_output_tokens": config.expected_output_tokens,
-            "provider": config.provider,
-            "recovery": &config.recovery,
-            "max_tokens": config.max_tokens,
-            "reasoning_effort": config.reasoning_effort,
-            "reasoning_profile": config.reasoning_profile,
-            "preserve_reasoning": config.preserve_reasoning,
-            "max_thinking_only_tokens": config.max_thinking_only_tokens,
-            "repair_exit_thinking_tokens": config.repair_exit_thinking_tokens,
-            "repair_handoff_policy": config.repair_handoff_policy,
-            "action_boundary_interrupt_tokens": config.action_boundary_interrupt_tokens,
-            "reasoning_checkpoint_tokens": config.reasoning_checkpoint_tokens,
-            "assembly_policy": config.transcript_policy.as_str(),
-            "transcript_policy": config.transcript_policy,
-            "initial_context_catalog_file": config.initial_context_catalog_file,
-            "semantic_advisor_model": config.semantic_advisor_model,
-            "acceptance_ledger": config.acceptance_ledger,
-            "tool_surface": tool_surface,
-            "requested_validation_commands": &requested_validation_commands,
-            "context_instrumentation_version": CONTEXT_INSTRUMENTATION_VERSION,
-            "harness_package_version": env!("CARGO_PKG_VERSION"),
-            "harness_source_state": &harness_source_state,
-        }),
-    )?;
 
-    if let Some(window) = &context_window {
-        trace.event("context.window.resolved", window)?;
+    fn active_repair(&self) -> &ValidationRepairSnapshot {
+        self.policy
+            .validation_repair
+            .as_ref()
+            .expect("repair decisions are made only while a repair is active")
     }
-    // Explicit settings are recorded in every mode; benchmark runs have no
-    // ledger residency to carry them.
-    if config.standing_context_limit.is_some() || config.guidance_fraction.is_some() {
-        trace.event("context.residency.settings", residency_settings)?;
-    }
-    trace.event("agent.git_stash.entry", &stash_baseline)?;
-    trace.event(
-        "run.workspace.baseline",
-        serde_json::json!({
-            "file_count": workspace_baseline.as_ref().map_or(0, BTreeMap::len),
-            "complete": workspace_baseline.is_ok(),
-            "note": workspace_baseline.as_ref().err(),
-            "edited_before_run": &edited_before_run,
-        }),
-    )?;
-    trace.event(
-        "packet.scope",
-        serde_json::json!({
-            "tool_root": tool_root,
-            "read_allow": ["."],
-            "write_allow": ["."],
-            "note": "Tools are rooted at the generated project workspace."
-        }),
-    )?;
+}
 
-    trace.event(
-        crate::runtime_events::AGENT_CONTRACT_SUPPLIED,
-        serde_json::json!({
-            "adapter_kind": resolved_contract.adapter_kind,
-            "supplied": &supplied_contract,
-        }),
-    )?;
-    trace.event(
-        crate::runtime_events::AGENT_CONTRACT_RESOLVED,
-        serde_json::json!({
-            "schema_version": &resolved_contract.schema_version,
-            "adapter_kind": resolved_contract.adapter_kind,
-            "resolved": &resolved_contract,
-        }),
-    )?;
+/// The scope's state as a turn starts, to tell what the turn changed.
+struct TurnStart {
+    policy: ToolPolicySnapshot,
+    terminal_readiness: bool,
+    requested_validation_satisfied: bool,
+}
 
-    let profile = crate::profile::profile_by_ref(&resolved_contract.profile)?;
-    let initial_context_result: Result<_> = async {
-        let catalog = if let Some(catalog_file) = &config.initial_context_catalog_file {
-            let catalog_file = canonicalize_goal(&experiment_dir, catalog_file)?;
-            Some(crate::initial_context::InitialContextCatalog::from_path(
-                &catalog_file,
-            )?)
-        } else {
-            None
+impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
+    fn new(run: &'a PreparedRun, gateway: &'a G, messages: Vec<LlmMessage>) -> Self {
+        let tools_where = |wanted: fn(&str) -> bool| {
+            run.tools
+                .iter()
+                .filter(|tool| wanted(&tool.descriptor().function.name))
+                .map(|tool| tool.clone_box())
+                .collect::<Vec<_>>()
         };
-        let advisor_model = config
-            .semantic_advisor_model
-            .as_deref()
-            .unwrap_or(&config.model);
-        crate::initial_context::assemble_initial_context(
+        let config = &run.config;
+        Self {
+            run,
             gateway,
-            advisor_model,
-            &resolved_contract.guidance,
-            if conversational {
-                resolved_contract.guidance.clone()
-            } else {
-                profile.run_guidance(&resolved_contract.guidance)
+            progress: SystemProgress {
+                provider: config.provider,
+                throughput_registry_path: run.input.experiment_dir.join("model-throughput.jsonl"),
             },
-            catalog.as_ref(),
-            &trace,
-        )
-        .await
-    }
-    .await;
-    let initial_context = match initial_context_result {
-        Ok(context) => context,
-        Err(error) => {
-            trace.event(
-                crate::runtime_events::RUN_FAILED,
-                serde_json::json!({
-                    "stage": "initial_context",
-                    "error": error.to_string(),
-                }),
-            )?;
-            return Err(error);
-        }
-    };
-
-    let acceptance_ledger_result: Result<_> = async {
-        if !config.acceptance_ledger {
-            return Ok(None);
-        }
-        let advisor_model = config
-            .semantic_advisor_model
-            .as_deref()
-            .unwrap_or(&config.model);
-        let plan_summary = plan_acceptance_with_gateway(
-            gateway,
-            advisor_model,
-            &resolved_contract.guidance,
-            &trace_dir.join("acceptance-plan"),
-            DEFAULT_MAX_PLAN_ITEMS,
-            ACCEPTANCE_LEDGER_ADVISORY_OUTPUT_TOKENS,
-        )
-        .await?;
-        let interaction_summary = plan_acceptance_interactions_with_gateway(
-            gateway,
-            advisor_model,
-            &resolved_contract.guidance,
-            &plan_summary.plan,
-            &trace_dir.join("acceptance-interactions"),
-            DEFAULT_MAX_INTERACTION_SCENARIOS,
-            ACCEPTANCE_LEDGER_ADVISORY_OUTPUT_TOKENS,
-        )
-        .await?;
-        let spec = AcceptanceLedgerSpec::from_plans(
-            &plan_summary.plan,
-            &interaction_summary.interactions,
-        )?;
-        trace.event(
-            crate::runtime_events::ACCEPTANCE_LEDGER_PLANNED,
-            serde_json::json!({
-                "authority": "coverage_only",
-                "advisor_model": advisor_model,
-                "atomic_item_count": plan_summary.plan.items.len(),
-                "interaction_scenario_count": interaction_summary.interactions.scenarios.len(),
-                "entry_count": spec.entries.len(),
-                "plan_attempts": plan_summary.attempts,
-                "interaction_attempts": interaction_summary.attempts,
-                "plan_trace_file": plan_summary.trace_file,
-                "interaction_trace_file": interaction_summary.trace_file,
-            }),
-        )?;
-        Ok(Some((
-            spec,
-            plan_summary.trace_file,
-            interaction_summary.trace_file,
-        )))
-    }
-    .await;
-    let acceptance_ledger = match acceptance_ledger_result {
-        Ok(ledger) => ledger,
-        Err(error) => {
-            trace.event(
-                crate::runtime_events::RUN_FAILED,
-                serde_json::json!({
-                    "stage": "acceptance_ledger",
-                    "error": error.to_string(),
-                }),
-            )?;
-            return Err(error);
-        }
-    };
-
-    let scope = ToolScope::new_profiled(
-        tool_root.clone(),
-        Arc::clone(&trace),
-        resolved_contract.profile.clone(),
-        scope_rules(&resolved_contract.read_scope),
-        scope_rules(&resolved_contract.write_scope),
-    )?
-    .with_cancellation(cancellation.clone());
-    scope.configure_tool_surface(tool_surface);
-    let requested_probe_ids_by_command = resolved_contract
-        .probes
-        .iter()
-        .filter(|probe| !probe.command.is_empty())
-        .map(|probe| (probe.command.clone(), probe.id.clone()))
-        .collect::<BTreeMap<_, _>>();
-    scope.configure_probes(resolved_contract.probes.clone())?;
-    if let Some((spec, _, _)) = &acceptance_ledger {
-        scope.configure_acceptance_ledger(spec.clone())?;
-    }
-    let mut system_prompt = tool_surface.adapt_system_guidance(if conversational {
-        crate::conversation::system_guidance()
-    } else {
-        profile.system_guidance()
-    });
-    let mut tools = tools_for_profile(&scope, profile);
-    if config.calculator {
-        // The guidance travels with the tool, so runs without it are unchanged.
-        system_prompt.push('\n');
-        system_prompt.push_str(crate::calculator::GUIDANCE);
-        tools.push(Box::new(crate::calculator::CalculateTool));
-    }
-    if config.start_task == crate::start_task::StartTaskMode::Immediate {
-        let gateway = shared_gateway
-            .clone()
-            .context("start_task needs a gateway the subagent can share")?;
-        // Like the calculator, the guidance travels with the tool.
-        system_prompt.push('\n');
-        system_prompt.push_str(crate::start_task::GUIDANCE);
-        tools.push(Box::new(crate::start_task::StartTaskTool::new(
-            crate::start_task::Subagent {
-                coordinator: config.clone(),
-                context_window: context_window.clone(),
-                gateway,
-                tool_root: tool_root.clone(),
-                evidence: recovery_evidence.clone(),
-                cancellation: cancellation.clone(),
-                trace: Arc::clone(&trace),
-                state_dir: experiment_dir.clone(),
-                started: Default::default(),
+            limits: StreamLimits {
+                expected_output_tokens: config.expected_output_tokens,
+                max_thinking_only_tokens: config.max_thinking_only_tokens,
+                repair_exit_thinking_tokens: config.repair_exit_thinking_tokens,
+                action_boundary_interrupt_tokens: config.action_boundary_interrupt_tokens,
+                reasoning_checkpoint_tokens: config.reasoning_checkpoint_tokens,
             },
-        )));
-    }
-    // An agent file, like project guidance, is text in the system context
-    // and changes nothing else. It comes before project guidance, which is
-    // more specific and wins where the two conflict.
-    if let Some(agent) = &config.agent {
-        let delivery = if config.start_task == crate::start_task::StartTaskMode::Immediate {
-            crate::agent_file::Delivery::SubagentNote
-        } else {
-            crate::agent_file::Delivery::FullSection
-        };
-        system_prompt.push_str(&agent.system_text(delivery));
-        trace.event(
-            crate::agent_file::LOADED_EVENT,
-            agent.trace_payload(delivery, accounting_window_tokens),
-        )?;
-    }
-    // Project guidance is text in the system context. It is read after the
-    // tool set is fixed and never changes tools, permissions or stop policy.
-    let mut guidance_notice = None;
-    let nested_guidance = if config.project_guidance {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let discovery = crate::guidance::discover(&crate::guidance::Sources {
-            project: &tool_root,
-            home: home.as_deref(),
-            user_file: config.user_guidance_file.as_deref(),
-            budget_tokens: crate::guidance::budget_for(
-                accounting_window_tokens,
-                residency_settings.guidance_fraction,
+            repair_tools: tools_where(is_repair_tool),
+            action_only_tools: tools_where(is_action_only_tool),
+            messages,
+            requested_validation_ledger: RequestedValidationLedger::new_for_probes(
+                &run.input.contract.probes,
+                run.input.contract.profile.clone(),
             ),
-        });
-        trace.event(
-            "context.guidance.discovered",
-            crate::guidance::trace_payload(&discovery),
-        )?;
-        if let Some(section) = crate::guidance::system_section(&discovery) {
-            system_prompt.push_str(&section);
+            next_turn: NextTurn::Normal,
+            authoritative_repair: false,
+            pending_checkpoint_delivery: None,
+            withheld: None,
+            final_summary: String::new(),
         }
-        if let Some(residency) = trace.residency() {
-            residency.activate_guidance(&trace, &discovery)?;
-        }
-        if let Some(session) = &conversation {
-            guidance_notice = session.note_guidance(crate::guidance::fingerprints(&discovery));
-            if let Some(notice) = &guidance_notice {
-                trace.event(
-                    "context.guidance.changed",
-                    serde_json::json!({ "notice": notice }),
-                )?;
+    }
+
+    async fn run(mut self) -> Result<LoopEnd> {
+        self.run
+            .scope
+            .observe_runtime(crate::runtime::RuntimeEvent::RunStarted);
+        let mut outcome = None;
+        for turn in 1..=self.run.config.max_iterations {
+            self.withheld = None;
+            outcome = self.run_turn(turn).await?;
+            if outcome.is_some() {
+                break;
             }
         }
-        Some(crate::guidance::NestedGuidance::new(&discovery))
-    } else {
-        None
-    };
-    let repair_tools = tools
-        .iter()
-        .filter(|tool| {
-            matches!(
-                tool.descriptor().function.name.as_str(),
-                "edit_file"
-                    | "replace_file_lines"
-                    | "insert_file_lines"
-                    | "apply_patch"
-                    | "apply_change_set"
-                    | "write_file"
-                    | "shell_command"
-                    | "execute_probe"
-            )
+        Ok(LoopEnd {
+            outcome,
+            withheld: self.withheld,
+            final_summary: self.final_summary,
+            messages: self.messages,
+            requested_validation_ledger: self.requested_validation_ledger,
         })
-        .map(|tool| tool.clone_box())
-        .collect::<Vec<_>>();
-    let action_only_tools = tools
-        .iter()
-        .filter(|tool| {
-            matches!(
-                tool.descriptor().function.name.as_str(),
-                "edit_file"
-                    | "replace_file_lines"
-                    | "insert_file_lines"
-                    | "apply_patch"
-                    | "apply_change_set"
-                    | "write_file"
-                    | "execute_probe"
-            )
-        })
-        .map(|tool| tool.clone_box())
-        .collect::<Vec<_>>();
-    let worker_message = worker_message_with_acceptance_ledger(
-        &initial_context.worker_message,
-        acceptance_ledger.as_ref().map(|(spec, _, _)| spec),
-    );
-    let worker_message =
-        worker_message_with_declared_probes(&worker_message, &resolved_contract.probes);
-    let worker_message = match (!conversational)
-        .then(|| crate::stash::entry_prompt(&stash_baseline))
-        .flatten()
-    {
-        Some(guidance) => format!("{worker_message}\n\n{guidance}"),
-        None => worker_message,
-    };
-    if let Some((spec, plan_trace_file, interaction_trace_file)) = &acceptance_ledger {
-        trace.event(
-            crate::runtime_events::ACCEPTANCE_LEDGER_DELIVERED,
-            serde_json::json!({
-                "authority": "coverage_only",
-                "entry_ids": spec.entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(),
-                "entry_count": spec.entries.len(),
-                "worker_message_chars": worker_message.chars().count(),
-                "plan_trace_file": plan_trace_file,
-                "interaction_trace_file": interaction_trace_file,
-            }),
-        )?;
     }
-    if !resolved_contract.probes.is_empty() {
-        trace.event(
-            crate::runtime_events::AGENT_CONTRACT_PROBES_DELIVERED,
-            serde_json::json!({
-                "probe_ids": resolved_contract
-                    .probes
-                    .iter()
-                    .map(|probe| probe.id.as_str())
-                    .collect::<Vec<_>>(),
-                "command_probe_ids": resolved_contract
-                    .probes
-                    .iter()
-                    .filter(|probe| !probe.command.is_empty())
-                    .map(|probe| probe.id.as_str())
-                    .collect::<Vec<_>>(),
-                "assertion_probe_ids": resolved_contract
-                    .probes
-                    .iter()
-                    .filter(|probe| probe.assertion.is_some())
-                    .map(|probe| probe.id.as_str())
-                    .collect::<Vec<_>>(),
-                "worker_message_chars": worker_message.chars().count(),
-            }),
-        )?;
-    }
-    let protected_users = conversation
-        .as_ref()
-        .map_or(1, |session| session.protected_users());
-    if let Some(residency) = trace.residency() {
-        residency.set_protected_users(protected_users);
-    }
-    let worker_message = match guidance_notice {
-        Some(notice) => format!("{worker_message}\n\n{notice}"),
-        None => worker_message,
-    };
-    let mut messages = if let Some(session) = &conversation {
-        session.initial_messages(system_prompt, worker_message)
-    } else {
-        vec![
-            LlmMessage::system(system_prompt),
-            LlmMessage::user(worker_message),
-        ]
-    };
-    trace.conversation_checkpoint(&messages);
 
-    let mut final_summary = String::new();
-    let mut final_response_only_next_turn = false;
-    let mut authoritative_constrained_repair_active = false;
-    let mut repair_action_only_next_turn = false;
-    let mut pending_reasoning_checkpoint_delivery: Option<serde_json::Value> = None;
-    let mut requested_validation_ledger = RequestedValidationLedger::new_for_probes(
-        &resolved_contract.probes,
-        resolved_contract.profile.clone(),
-    );
-    scope.observe_runtime(crate::runtime::RuntimeEvent::RunStarted);
-    let requested_validation_completed_write_operations = 0usize;
-    let mut exhausted_iterations = true;
-    // How the run ended, set wherever the loop stops. A gate that withholds a
-    // claimed completion records itself for the turn; it becomes the outcome
-    // only when the iteration budget then runs out.
-    let mut outcome: Option<RunOutcome> = None;
-    let mut withheld: Option<(WithheldGate, String)> = None;
-    let no_tools: Vec<Box<dyn LlmTool>> = Vec::new();
-    for turn in 1..=config.max_iterations {
-        withheld = None;
-        scope.observe_runtime(crate::runtime::RuntimeEvent::TurnStarted { turn });
-        if let Some(mut metadata) = pending_reasoning_checkpoint_delivery.take() {
+    /// Run one turn. An outcome ends the run.
+    async fn run_turn(&mut self, turn: usize) -> Result<Option<RunOutcome>> {
+        let run = self.run;
+        run.scope
+            .observe_runtime(crate::runtime::RuntimeEvent::TurnStarted { turn });
+        if let Some(mut metadata) = self.pending_checkpoint_delivery.take() {
             metadata["delivery_turn"] = serde_json::json!(turn);
-            trace.event(
+            run.trace.event(
                 crate::runtime_events::AGENT_REASONING_CHECKPOINT_DELIVERED,
                 metadata,
             )?;
         }
-        let runtime_before_turn = scope.runtime_state_snapshot();
-        let policy_before_turn = scope.policy_snapshot();
-        let requested_validation_ledger_before_turn = requested_validation_ledger.clone();
-        let constrained_repair_turn = config.repair_handoff_policy.is_constrained()
-            && authoritative_constrained_repair_active
-            && policy_before_turn.validation_repair.is_some();
-        let repair_action_only_turn = constrained_repair_turn && repair_action_only_next_turn;
-        let mut turn_completion_config = completion_config.clone();
-        if repair_action_only_turn {
-            turn_completion_config.reasoning_effort = Some(ReasoningEffort::Disabled);
+        let start = TurnStart {
+            policy: run.scope.policy_snapshot(),
+            terminal_readiness: run.scope.runtime_state_snapshot().terminal_readiness,
+            requested_validation_satisfied: self.requested_validation_ledger.is_satisfied(),
+        };
+        let plan = plan_turn(TurnPlanFacts {
+            next: self.next_turn,
+            constrained_policy: run.config.repair_handoff_policy.is_constrained(),
+            authoritative_repair: self.authoritative_repair,
+            repair_active: start.policy.validation_repair.is_some(),
+        });
+        let result = self.stream_turn(turn, &plan, &start.policy).await?;
+        if start.policy.validation_repair.is_none() {
+            self.authoritative_repair = false;
         }
-        if repair_action_only_turn {
+        let finished = self.judge_turn(turn, &plan, &start, result)?;
+        let decision = decide_turn(&finished.facts(run.config.repair_handoff_policy));
+        self.next_turn = decision.next_turn();
+        match decision {
+            TurnDecision::CheckCompletion => self.check_completion(finished).await,
+            TurnDecision::Stop(cause) => self.stop_run(&finished, cause).map(Some),
+            decision => {
+                let prompt = self.follow_up(&finished, decision)?;
+                self.messages.push(LlmMessage::user(prompt));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Record the turn's plan and stream it.
+    async fn stream_turn(
+        &self,
+        turn: usize,
+        plan: &TurnPlan,
+        policy: &ToolPolicySnapshot,
+    ) -> Result<StreamResponseResult> {
+        let PreparedRun {
+            config,
+            input,
+            baseline,
+            trace,
+            ..
+        } = self.run;
+        let mut completion_config = self.run.completion_config.clone();
+        if plan.repair_action_only {
+            completion_config.reasoning_effort = Some(ReasoningEffort::Disabled);
             trace.event(
                 "agent.validation.repair_action_only_started",
                 serde_json::json!({
                     "turn": turn,
                     "reasoning_effort": ReasoningEffort::Disabled,
                     "prior_hidden_reasoning_retained": false,
-                    "active_tool_names": action_only_tools
+                    "active_tool_names": self.action_only_tools
                         .iter()
                         .map(|tool| tool.descriptor().function.name)
                         .collect::<Vec<_>>(),
                 }),
             )?;
         }
-        let active_tools = if final_response_only_next_turn {
-            &no_tools
-        } else if repair_action_only_turn {
-            &action_only_tools
-        } else if constrained_repair_turn {
-            &repair_tools
-        } else {
-            &tools
+        let tools: &[Box<dyn LlmTool>] = match plan.tools {
+            ToolSet::All => &self.run.tools,
+            ToolSet::None => &[],
+            ToolSet::Repair => &self.repair_tools,
+            ToolSet::ActionOnly => &self.action_only_tools,
         };
         trace.event(
             "agent.context.estimated",
             context_snapshot(
-                &messages,
-                active_tools,
-                &policy_before_turn,
+                &self.messages,
+                tools,
+                policy,
                 config.context_window_tokens,
                 config.transcript_policy,
             ),
@@ -1216,154 +862,143 @@ async fn run_agent_with_gateway_inner<G: LlmGateway + ?Sized>(
             serde_json::json!({
                 "turn": turn,
                 "max_iterations": config.max_iterations,
-                "final_response_only": final_response_only_next_turn,
+                "final_response_only": plan.tools == ToolSet::None,
                 "repair_handoff_policy": config.repair_handoff_policy,
-                "constrained_repair_turn": constrained_repair_turn,
-                "repair_action_only_turn": repair_action_only_turn,
-                "active_tool_names": active_tools
+                "constrained_repair_turn": plan.constrained_repair,
+                "repair_action_only_turn": plan.repair_action_only,
+                "active_tool_names": tools
                     .iter()
                     .map(|tool| tool.descriptor().function.name)
                     .collect::<Vec<_>>(),
             }),
         )?;
-        let turn_result = match stream_response(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             provider: config.provider,
-            gateway,
+            gateway: self.gateway,
             model: &config.model,
-            messages: &messages,
-            tools: active_tools,
-            completion_config: turn_completion_config,
+            messages: &self.messages,
+            tools,
+            completion_config,
             context_window_tokens: config.context_window_tokens,
             packet_type: &config.packet_type,
-            expected_output_tokens: config.expected_output_tokens,
-            max_thinking_only_tokens: config.max_thinking_only_tokens,
-            repair_exit_thinking_tokens: config.repair_exit_thinking_tokens,
+            limits: self.limits,
             repair_handoff_policy: config.repair_handoff_policy,
-            action_boundary_interrupt_tokens: config.action_boundary_interrupt_tokens,
-            reasoning_checkpoint_tokens: config.reasoning_checkpoint_tokens,
-            validation_repair_active: policy_before_turn.validation_repair.is_some(),
+            validation_repair_active: policy.validation_repair.is_some(),
             transcript_policy: config.transcript_policy,
-            throughput_registry_path: experiment_dir.join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
+            progress: &self.progress,
+            trace,
             turn,
-            requested_validation_commands: &requested_validation_commands,
-            requested_validation_pending_after_write: !requested_validation_commands.is_empty()
-                && policy_before_turn.total_write_operations
-                    > requested_validation_completed_write_operations,
-            requested_validation_ledger: requested_validation_ledger.clone(),
-            nested_guidance: nested_guidance.as_ref(),
+            requested_validation_commands: &input.requested_validation_commands,
+            requested_validation_pending_after_write: !input
+                .requested_validation_commands
+                .is_empty()
+                && policy.total_write_operations > 0,
+            requested_validation_ledger: self.requested_validation_ledger.clone(),
+            nested_guidance: self.run.nested_guidance.as_ref(),
         })
-        .await
-        {
-            Ok(turn_result) => turn_result,
-            Err(error) => {
-                let current = crate::stash::capture(&tool_root).await;
-                let _ = trace.event(
-                    "agent.git_stash.exit",
-                    serde_json::json!({
-                        "baseline": stash_baseline, "current": current,
-                        "comparison": crate::stash::compare(&stash_baseline, &current),
-                        "exit_reason": "agent_stream_error",
-                    }),
-                );
-                let _ = trace_run_failed(
-                    &trace,
-                    "agent.stream",
-                    Some(turn),
-                    &error,
-                    &config,
-                    &tool_root,
-                    &goal_file,
-                );
-                return Err(error);
-            }
-        };
-        repair_action_only_next_turn = false;
-        final_response_only_next_turn = false;
-        let repair_no_content_interrupted = turn_result.repair_no_content_interrupted;
-        let action_boundary_interrupted = turn_result.action_boundary_interrupted;
-        let repair_depth_hard_stop = turn_result.repair_depth_hard_stop;
-        let authoritative_constrained_handoff =
-            turn_result.authoritative_constrained_handoff_required;
-        if policy_before_turn.validation_repair.is_none() {
-            authoritative_constrained_repair_active = false;
+        .await;
+        if let Err(error) = &result {
+            let current = crate::stash::capture(&input.tool_root).await;
+            let _ = trace.event(
+                "agent.git_stash.exit",
+                serde_json::json!({
+                    "baseline": baseline.stash, "current": current,
+                    "comparison": crate::stash::compare(&baseline.stash, &current),
+                    "exit_reason": "agent_stream_error",
+                }),
+            );
+            let _ = trace_run_failed(
+                trace,
+                "agent.stream",
+                Some(turn),
+                error,
+                config,
+                &input.tool_root,
+                &input.goal_file,
+            );
         }
-        let thinking_chars_this_turn = turn_result.thinking_chars;
-        let reasoning_checkpoint = turn_result.reasoning_checkpoint;
-        let response = turn_result.response;
-        requested_validation_ledger = turn_result.requested_validation_ledger;
-        for entry in &requested_validation_ledger.entries {
-            if matches!(
-                entry.status,
-                RequestedValidationStatus::Passed | RequestedValidationStatus::Failed
-            ) && entry.generation == Some(requested_validation_ledger.generation)
-            {
-                scope.observe_runtime(crate::runtime::RuntimeEvent::RequestedProbeObserved {
-                    probe_id: requested_probe_ids_by_command
-                        .get(&entry.command)
-                        .cloned()
-                        .unwrap_or_else(|| entry.command.clone()),
-                    command: entry
-                        .observed_command
-                        .clone()
-                        .unwrap_or_else(|| entry.command.clone()),
-                    status: entry.status_code,
-                    success: entry.status == RequestedValidationStatus::Passed,
-                });
-            }
-        }
-        messages = turn_result.messages;
-        let consumed_reasoning_checkpoints = if conversational {
-            remove_prior_reasoning_checkpoints_preserving(&mut messages, protected_users)
+        result
+    }
+
+    /// Take in the turn's result and let the runtime judge it.
+    fn judge_turn(
+        &mut self,
+        turn: usize,
+        plan: &TurnPlan,
+        start: &TurnStart,
+        result: StreamResponseResult,
+    ) -> Result<FinishedTurn> {
+        let PreparedRun { scope, trace, .. } = self.run;
+        let StreamResponseResult {
+            response,
+            messages,
+            thinking_chars,
+            reasoning_checkpoint,
+            repair_no_content_interrupted,
+            action_boundary_interrupted: action_boundary_interrupt,
+            repair_depth_hard_stop: repair_depth,
+            authoritative_constrained_handoff_required: constrained_handoff_required,
+            requested_validation_ledger,
+        } = result;
+        self.requested_validation_ledger = requested_validation_ledger;
+        self.report_requested_probes();
+        self.messages = messages;
+        let consumed_reasoning_checkpoints = if self.run.conversational {
+            remove_prior_reasoning_checkpoints_preserving(
+                &mut self.messages,
+                self.run.protected_users,
+            )
         } else {
-            remove_prior_reasoning_checkpoints(&mut messages)
+            remove_prior_reasoning_checkpoints(&mut self.messages)
         };
         trace.event(
             "agent.turn.finished",
             serde_json::json!({
                 "turn": turn,
                 "response": response,
-                "thinking_chars_this_turn": thinking_chars_this_turn,
+                "thinking_chars_this_turn": thinking_chars,
             }),
         )?;
+        let before = &start.policy;
         let policy = scope.policy_snapshot();
-        let tool_calls_this_turn = policy.total_tool_calls - policy_before_turn.total_tool_calls;
-        let wrote_this_turn =
-            policy.total_write_operations > policy_before_turn.total_write_operations;
-        let probed_this_turn = policy.total_shell_probes > policy_before_turn.total_shell_probes;
-        let runtime_after_effects = scope.runtime_state_snapshot();
-        let terminalize_after_validation = (!runtime_before_turn.terminal_readiness
-            && runtime_after_effects.terminal_readiness
-            && policy.total_shell_probes > policy_before_turn.total_shell_probes)
+        let tool_calls = policy.total_tool_calls - before.total_tool_calls;
+        let wrote = policy.total_write_operations > before.total_write_operations;
+        let probed = policy.total_shell_probes > before.total_shell_probes;
+        let passed_validation = (!start.terminal_readiness
+            && scope.runtime_state_snapshot().terminal_readiness
+            && probed)
             .then(|| policy.latest_successful_validation_after_write.clone())
             .flatten()
             .or_else(|| {
-                (!requested_validation_commands.is_empty()
-                    && !requested_validation_ledger_before_turn.is_satisfied()
-                    && requested_validation_ledger.is_satisfied())
-                .then(|| requested_validation_ledger.latest_successful_validation())
+                // An empty ledger is never satisfied, so this needs a request.
+                (!start.requested_validation_satisfied
+                    && self.requested_validation_ledger.is_satisfied())
+                .then(|| {
+                    self.requested_validation_ledger
+                        .latest_successful_validation()
+                })
                 .flatten()
             });
+        let tool_result_chars = policy
+            .total_tool_result_chars
+            .saturating_sub(before.total_tool_result_chars);
         trace.event(
             "agent.context.turn_pressure",
             serde_json::json!({
                 "turn": turn,
-                "tool_calls_this_turn": tool_calls_this_turn,
-                "tool_result_chars_this_turn": policy.total_tool_result_chars.saturating_sub(policy_before_turn.total_tool_result_chars),
-                "tool_result_estimated_tokens_this_turn": estimate_tokens(policy.total_tool_result_chars.saturating_sub(policy_before_turn.total_tool_result_chars)),
+                "tool_calls_this_turn": tool_calls,
+                "tool_result_chars_this_turn": tool_result_chars,
+                "tool_result_estimated_tokens_this_turn": estimate_tokens(tool_result_chars),
                 "cumulative_tool_result_chars": policy.total_tool_result_chars,
                 "cumulative_tool_result_estimated_tokens": policy.total_tool_result_estimated_tokens,
                 "max_tool_result_chars": policy.max_tool_result_chars,
                 "max_tool_result_estimated_tokens": policy.max_tool_result_estimated_tokens,
                 "max_tool_result_kind": policy.max_tool_result_kind,
                 "tool_result_chars_by_kind": policy.tool_result_chars_by_kind,
-                "thinking_chars_this_turn": thinking_chars_this_turn,
+                "thinking_chars_this_turn": thinking_chars,
             }),
         )?;
-        if let Some(interrupt) = &action_boundary_interrupted {
+        if let Some(interrupt) = &action_boundary_interrupt {
             scope.observe_runtime(crate::runtime::RuntimeEvent::ActionBoundaryInterrupted {
                 turn: interrupt.turn,
             });
@@ -1372,638 +1007,594 @@ async fn run_agent_with_gateway_inner<G: LlmGateway + ?Sized>(
             scope
                 .observe_runtime(crate::runtime::RuntimeEvent::RepairNoContentInterrupted { turn });
         }
-        let turn_decision = scope.observe_runtime(crate::runtime::RuntimeEvent::TurnFinished {
+        let decision = scope.observe_runtime(crate::runtime::RuntimeEvent::TurnFinished {
             turn,
             content: !response.trim().is_empty(),
-            thinking: thinking_chars_this_turn > 0,
-            tool_calls: tool_calls_this_turn,
-            mutated: wrote_this_turn,
-            probed: probed_this_turn,
-            repair_was_active_before: policy_before_turn.validation_repair.is_some(),
+            thinking: thinking_chars > 0,
+            tool_calls,
+            mutated: wrote,
+            probed,
+            repair_was_active_before: before.validation_repair.is_some(),
             repair_interrupted: repair_no_content_interrupted,
-            action_boundary_interrupted: action_boundary_interrupted.is_some(),
+            action_boundary_interrupted: action_boundary_interrupt.is_some(),
         });
-        let runtime_after_turn = scope.runtime_state_snapshot();
-        let consecutive_empty_responses = runtime_after_turn.consecutive_empty_responses;
-        let consecutive_hidden_only_no_action_turns =
-            runtime_after_turn.consecutive_hidden_only_no_action_turns;
-        let repair_no_action = matches!(
-            turn_decision,
-            crate::runtime::RuntimeDecision::EscalateRepair
-                | crate::runtime::RuntimeDecision::HardStopRepairNoAction
-        )
-        .then(|| RepairNoActionDecision {
-            turn,
-            tool_calls_this_turn,
-            reason: if repair_no_content_interrupted {
-                RepairNoActionReason::NoContentInterrupted
-            } else {
-                RepairNoActionReason::NoRepairAction
-            },
-            consecutive_no_action_turns: runtime_after_turn.consecutive_repair_no_action_turns,
-            escalation_required: matches!(
-                turn_decision,
-                crate::runtime::RuntimeDecision::HardStopRepairNoAction
-            ),
-            active_repair: policy
-                .validation_repair
-                .clone()
-                .expect("repair decision requires active repair"),
-            validation_repair_read_paths: policy.validation_repair_read_paths.clone(),
-            total_write_operations_before_turn: policy_before_turn.total_write_operations,
-            total_write_operations_after_turn: policy.total_write_operations,
-            total_shell_probes_before_turn: policy_before_turn.total_shell_probes,
-            total_shell_probes_after_turn: policy.total_shell_probes,
-        });
-        if let Some(decision) = &repair_no_action {
-            trace.event("agent.validation.repair_no_action", decision)?;
-            if decision.escalation_required {
-                trace.event("agent.validation.repair_escalated", decision)?;
+        let runtime = scope.runtime_state_snapshot();
+        let repair_no_action =
+            repair_no_action(&decision).map(|no_action| RepairNoActionDecision {
+                turn,
+                tool_calls_this_turn: tool_calls,
+                reason: if repair_no_content_interrupted {
+                    RepairNoActionReason::NoContentInterrupted
+                } else {
+                    RepairNoActionReason::NoRepairAction
+                },
+                consecutive_no_action_turns: runtime.consecutive_repair_no_action_turns,
+                escalation_required: no_action == NoAction::HardStop,
+                active_repair: policy
+                    .validation_repair
+                    .clone()
+                    .expect("the runtime counts repair turns only while a repair is active"),
+                validation_repair_read_paths: policy.validation_repair_read_paths.clone(),
+                total_write_operations_before_turn: before.total_write_operations,
+                total_write_operations_after_turn: policy.total_write_operations,
+                total_shell_probes_before_turn: before.total_shell_probes,
+                total_shell_probes_after_turn: policy.total_shell_probes,
+            });
+        if let Some(record) = &repair_no_action {
+            trace.event("agent.validation.repair_no_action", record)?;
+            if record.escalation_required {
+                trace.event("agent.validation.repair_escalated", record)?;
             }
         }
-        if let Some(decision) = &repair_no_action
-            && decision.escalation_required
-            && !is_fail_response(&response)
-        {
-            final_summary = repair_hard_failure_summary(decision);
-            trace.event("agent.validation.repair_hard_failed", decision)?;
-            outcome = Some(hard_stop(HardStopCause::RepairNoAction, &final_summary));
-            exhausted_iterations = false;
-            break;
-        }
-        if let Some(decision) = &repair_depth_hard_stop {
-            final_summary = repair_depth_failure_summary(decision);
-            outcome = Some(hard_stop(HardStopCause::RepairDepth, &final_summary));
-            exhausted_iterations = false;
-            break;
-        }
-        let action_boundary_no_action = action_boundary_interrupted.clone().and_then(|interrupt| {
-            matches!(
-                turn_decision,
-                crate::runtime::RuntimeDecision::PromptActionBoundary
-                    | crate::runtime::RuntimeDecision::HardStopActionBoundary
-            )
-            .then(|| ActionBoundaryNoActionDecision {
+        let action_boundary_no_action = action_boundary_interrupt.clone().and_then(|interrupt| {
+            let no_action = action_boundary_no_action(&decision, true)?;
+            Some(ActionBoundaryNoActionDecision {
                 turn,
-                tool_calls_this_turn,
-                consecutive_no_action_turns: runtime_after_turn
-                    .consecutive_action_boundary_no_action_turns,
-                escalation_required: matches!(
-                    turn_decision,
-                    crate::runtime::RuntimeDecision::HardStopActionBoundary
-                ),
+                tool_calls_this_turn: tool_calls,
+                consecutive_no_action_turns: runtime.consecutive_action_boundary_no_action_turns,
+                escalation_required: no_action == NoAction::HardStop,
                 interrupt,
-                total_write_operations_before_turn: policy_before_turn.total_write_operations,
+                total_write_operations_before_turn: before.total_write_operations,
                 total_write_operations_after_turn: policy.total_write_operations,
-                total_shell_probes_before_turn: policy_before_turn.total_shell_probes,
+                total_shell_probes_before_turn: before.total_shell_probes,
                 total_shell_probes_after_turn: policy.total_shell_probes,
                 validation_required_after_turn: policy.validation_required_after_write,
             })
         });
-        if let Some(decision) = &action_boundary_no_action {
-            trace.event("agent.action_boundary.no_action", decision)?;
-            if decision.escalation_required {
-                final_summary = action_boundary_no_action_failure_summary(decision);
-                trace.event("agent.action_boundary.hard_failed", decision)?;
-                outcome = Some(hard_stop(HardStopCause::ActionBoundary, &final_summary));
-                exhausted_iterations = false;
-                break;
+        Ok(FinishedTurn {
+            turn,
+            response,
+            thinking_chars,
+            reasoning_checkpoint,
+            consumed_reasoning_checkpoints,
+            policy,
+            tool_calls,
+            wrote,
+            probed,
+            decision,
+            consecutive_empty_responses: runtime.consecutive_empty_responses,
+            consecutive_hidden_only_turns: runtime.consecutive_hidden_only_no_action_turns,
+            repair_no_content_interrupted,
+            repair_no_action,
+            repair_depth,
+            action_boundary_interrupt,
+            action_boundary_no_action,
+            constrained_handoff_required,
+            constrained_repair_turn: plan.constrained_repair,
+            passed_validation,
+        })
+    }
+
+    /// Tell the runtime which requested probes have a result for the current
+    /// source.
+    fn report_requested_probes(&self) {
+        let ledger = &self.requested_validation_ledger;
+        for entry in &ledger.entries {
+            if matches!(
+                entry.status,
+                RequestedValidationStatus::Passed | RequestedValidationStatus::Failed
+            ) && entry.generation == Some(ledger.generation)
+            {
+                // Where declared probes share a command, the last one names it.
+                let probe_id = self
+                    .run
+                    .input
+                    .contract
+                    .probes
+                    .iter()
+                    .rev()
+                    .find(|probe| probe.command == entry.command)
+                    .map_or_else(|| entry.command.clone(), |probe| probe.id.clone());
+                self.run.scope.observe_runtime(
+                    crate::runtime::RuntimeEvent::RequestedProbeObserved {
+                        probe_id,
+                        command: entry
+                            .observed_command
+                            .clone()
+                            .unwrap_or_else(|| entry.command.clone()),
+                        status: entry.status_code,
+                        success: entry.status == RequestedValidationStatus::Passed,
+                    },
+                );
             }
-            final_summary = format!(
-                "turn {turn} action-boundary interrupt after hidden reasoning without required source progress or fresh validation"
-            );
-            trace.event("agent.action_boundary.prompted", &decision.interrupt)?;
-            messages.push(LlmMessage::user(action_boundary_interrupt_prompt(decision)));
-            continue;
         }
-        if authoritative_constrained_handoff {
-            authoritative_constrained_repair_active = true;
-            let removed_user_messages =
-                prune_superseded_agent_loop_guidance(&mut messages, protected_users);
-            trace.event(
-                "agent.validation.constrained_handoff_context_pruned",
-                serde_json::json!({
-                    "turn": turn,
-                    "removed_user_messages": removed_user_messages,
-                    "retained_initial_context": true,
-                }),
-            )?;
-            let repair = policy
-                .validation_repair
-                .as_ref()
-                .expect("authoritative failed probe requires active repair");
-            messages.push(LlmMessage::user(validation_repair_prompt_for_profile(
-                repair, profile,
-            )));
-            final_summary = format!(
-                "turn {turn} entered constrained validation repair after authoritative failure"
-            );
-            continue;
-        }
-        if response.trim().is_empty() {
-            if constrained_repair_turn && let Some(repair) = &policy.validation_repair {
-                trace.event(
-                    "agent.validation.repair_prompted",
-                    serde_json::json!({
-                        "turn": turn,
-                        "tool_calls_this_turn": tool_calls_this_turn,
-                        "policy": policy,
-                        "handoff_policy": config.repair_handoff_policy,
-                        "priority": "authoritative_failed_probe",
-                    }),
-                )?;
-                final_summary = format!(
-                    "turn {turn} entered constrained validation repair after authoritative failure"
-                );
-                if config.repair_handoff_policy.uses_action_only_retry()
-                    && repair_no_content_interrupted
-                {
-                    repair_action_only_next_turn = true;
-                    trace.event(
-                        "agent.validation.repair_action_only_scheduled",
-                        serde_json::json!({
-                            "turn": turn,
-                            "next_turn": turn + 1,
-                            "prior_thinking_chars": thinking_chars_this_turn,
-                            "prior_hidden_reasoning_retained": false,
-                            "next_reasoning_effort": ReasoningEffort::Disabled,
-                            "reason": "bounded_repair_diagnosis_ended_without_action",
-                        }),
-                    )?;
-                    messages.push(LlmMessage::user(validation_repair_action_only_prompt(
-                        repair, profile,
-                    )));
-                } else {
-                    messages.push(LlmMessage::user(validation_repair_prompt_for_profile(
-                        repair, profile,
-                    )));
-                }
-                continue;
-            }
-            if policy.validation_required_after_write {
-                trace.event(
-                    "agent.validation.required_after_edit",
-                    serde_json::json!({
-                        "turn": turn,
-                        "tool_calls_this_turn": tool_calls_this_turn,
-                        "policy": policy,
-                    }),
-                )?;
-                final_summary = format!("turn {turn} modified files without follow-up validation");
-                messages.push(LlmMessage::user(profile.post_write_validation_nudge(false)));
-                continue;
-            }
-            if let Some(decision) = &repair_no_action {
-                final_summary = format!(
-                    "turn {turn} made no validation-repair edit or probe after validation failure"
-                );
-                messages.push(LlmMessage::user(validation_repair_no_action_prompt(
-                    decision,
-                )));
-                continue;
-            }
-            if let Some(interrupt) = &action_boundary_interrupted {
-                final_summary = format!(
-                    "turn {turn} action-boundary interrupt after hidden reasoning with no visible action"
-                );
-                trace.event("agent.action_boundary.prompted", interrupt)?;
-                messages.push(LlmMessage::user(
-                    action_boundary_interrupt_prompt_for_interrupt(interrupt),
-                ));
-                continue;
-            }
-            if thinking_chars_this_turn > 0 && !wrote_this_turn && !probed_this_turn {
-                let escalation_required = consecutive_hidden_only_no_action_turns
-                    >= HIDDEN_ONLY_NO_ACTION_ESCALATION_TURNS;
-                trace.event(
-                    "agent.turn.thinking_only_response",
-                    serde_json::json!({
-                        "turn": turn,
-                        "thinking_chars_this_turn": thinking_chars_this_turn,
-                        "consecutive_empty_responses": consecutive_empty_responses,
-                        "consecutive_hidden_only_no_action_turns": consecutive_hidden_only_no_action_turns,
-                    }),
-                )?;
-                trace.event(
-                    "agent.turn.hidden_only_no_action",
-                    serde_json::json!({
-                        "turn": turn,
-                        "thinking_chars_this_turn": thinking_chars_this_turn,
-                        "tool_calls_this_turn": tool_calls_this_turn,
-                        "wrote_this_turn": wrote_this_turn,
-                        "probed_this_turn": probed_this_turn,
-                        "consecutive_hidden_only_no_action_turns": consecutive_hidden_only_no_action_turns,
-                        "escalation_required": escalation_required,
-                        "policy": policy,
-                    }),
-                )?;
-                if escalation_required {
-                    final_summary = hidden_only_no_action_hard_failure_summary(
-                        turn,
-                        consecutive_hidden_only_no_action_turns,
+    }
+
+    /// Record a hard stop and return it as the run's outcome.
+    fn stop_run(&mut self, finished: &FinishedTurn, cause: HardStopCause) -> Result<RunOutcome> {
+        let trace = &self.run.trace;
+        let turn = finished.turn;
+        let summary =
+            match cause {
+                HardStopCause::RepairNoAction => {
+                    let record = finished.repair_no_action.as_ref().expect(
+                        "this cause comes from the runtime decision the record is built from",
                     );
+                    trace.event("agent.validation.repair_hard_failed", record)?;
+                    repair_hard_failure_summary(record)
+                }
+                HardStopCause::RepairDepth => repair_depth_failure_summary(
+                    finished
+                        .repair_depth
+                        .as_ref()
+                        .expect("this cause means the stream returned a depth record"),
+                ),
+                HardStopCause::ActionBoundary => {
+                    let record = finished.action_boundary_no_action.as_ref().expect(
+                        "this cause comes from the runtime decision the record is built from",
+                    );
+                    trace.event("agent.action_boundary.no_action", record)?;
+                    trace.event("agent.action_boundary.hard_failed", record)?;
+                    action_boundary_no_action_failure_summary(record)
+                }
+                HardStopCause::ThinkingOnly => {
+                    self.trace_hidden_only_turn(finished, true)?;
+                    let turns = finished.consecutive_hidden_only_turns;
+                    let summary = hidden_only_no_action_hard_failure_summary(turn, turns);
                     trace.event(
                         "agent.turn.hidden_only_no_action_escalated",
                         serde_json::json!({
                             "turn": turn,
-                            "consecutive_hidden_only_no_action_turns": consecutive_hidden_only_no_action_turns,
-                            "thinking_chars_this_turn": thinking_chars_this_turn,
-                            "tool_calls_this_turn": tool_calls_this_turn,
+                            "consecutive_hidden_only_no_action_turns": turns,
+                            "thinking_chars_this_turn": finished.thinking_chars,
+                            "tool_calls_this_turn": finished.tool_calls,
                         }),
                     )?;
                     trace.event(
                         "agent.turn.hidden_only_no_action_hard_failed",
                         serde_json::json!({
                             "turn": turn,
-                            "consecutive_hidden_only_no_action_turns": consecutive_hidden_only_no_action_turns,
-                            "thinking_chars_this_turn": thinking_chars_this_turn,
-                            "tool_calls_this_turn": tool_calls_this_turn,
-                            "final_summary": final_summary,
+                            "consecutive_hidden_only_no_action_turns": turns,
+                            "thinking_chars_this_turn": finished.thinking_chars,
+                            "tool_calls_this_turn": finished.tool_calls,
+                            "final_summary": summary,
                         }),
                     )?;
-                    outcome = Some(hard_stop(HardStopCause::ThinkingOnly, &final_summary));
-                    exhausted_iterations = false;
-                    break;
+                    summary
                 }
-                final_summary = format!(
+                HardStopCause::EmptyResponse => {
+                    self.trace_empty_turn(finished, true)?;
+                    let empty = finished.consecutive_empty_responses;
+                    trace.event(
+                        "agent.turn.empty_response_escalated",
+                        serde_json::json!({
+                            "turn": turn,
+                            "consecutive_empty_responses": empty,
+                        }),
+                    )?;
+                    let summary = empty_response_hard_failure_summary(turn, empty);
+                    trace.event(
+                        "agent.turn.empty_response_hard_failed",
+                        serde_json::json!({
+                            "turn": turn,
+                            "consecutive_empty_responses": empty,
+                            "thinking_chars_this_turn": finished.thinking_chars,
+                            "final_summary": summary,
+                        }),
+                    )?;
+                    summary
+                }
+                HardStopCause::InspectionLoop
+                | HardStopCause::NoContentStream
+                | HardStopCause::IterationBudget => {
+                    unreachable!("streams and the turn budget stop on these, not a finished turn")
+                }
+            };
+        let outcome = hard_stop(cause, &summary);
+        self.final_summary = summary;
+        Ok(outcome)
+    }
+
+    /// Record why a turn needs another one and return the prompt for it.
+    fn follow_up(&mut self, finished: &FinishedTurn, decision: TurnDecision) -> Result<String> {
+        let PreparedRun {
+            config,
+            trace,
+            profile,
+            conversational,
+            ..
+        } = self.run;
+        let (profile, conversational) = (*profile, *conversational);
+        let turn = finished.turn;
+        let constrained_repair_summary = || {
+            format!("turn {turn} entered constrained validation repair after authoritative failure")
+        };
+        Ok(match decision {
+            TurnDecision::PromptActionBoundary => {
+                let record = finished.action_boundary_no_action.as_ref().expect(
+                    "this decision comes from the runtime decision the record is built from",
+                );
+                trace.event("agent.action_boundary.no_action", record)?;
+                self.final_summary = format!(
+                    "turn {turn} action-boundary interrupt after hidden reasoning without required source progress or fresh validation"
+                );
+                trace.event("agent.action_boundary.prompted", &record.interrupt)?;
+                action_boundary_interrupt_prompt(record)
+            }
+            TurnDecision::HandOffToRepair => {
+                self.authoritative_repair = true;
+                let removed_user_messages = prune_superseded_agent_loop_guidance(
+                    &mut self.messages,
+                    self.run.protected_users,
+                );
+                trace.event(
+                    "agent.validation.constrained_handoff_context_pruned",
+                    serde_json::json!({
+                        "turn": turn,
+                        "removed_user_messages": removed_user_messages,
+                        "retained_initial_context": true,
+                    }),
+                )?;
+                self.final_summary = constrained_repair_summary();
+                validation_repair_prompt_for_profile(finished.active_repair(), profile)
+            }
+            TurnDecision::PromptConstrainedRepair { action_only } => {
+                trace.event(
+                    "agent.validation.repair_prompted",
+                    serde_json::json!({
+                        "turn": turn,
+                        "tool_calls_this_turn": finished.tool_calls,
+                        "policy": finished.policy,
+                        "handoff_policy": config.repair_handoff_policy,
+                        "priority": "authoritative_failed_probe",
+                    }),
+                )?;
+                self.final_summary = constrained_repair_summary();
+                if action_only {
+                    trace.event(
+                        "agent.validation.repair_action_only_scheduled",
+                        serde_json::json!({
+                            "turn": turn,
+                            "next_turn": turn + 1,
+                            "prior_thinking_chars": finished.thinking_chars,
+                            "prior_hidden_reasoning_retained": false,
+                            "next_reasoning_effort": ReasoningEffort::Disabled,
+                            "reason": "bounded_repair_diagnosis_ended_without_action",
+                        }),
+                    )?;
+                    validation_repair_action_only_prompt(finished.active_repair(), profile)
+                } else {
+                    validation_repair_prompt_for_profile(finished.active_repair(), profile)
+                }
+            }
+            TurnDecision::RequireValidation => {
+                self.trace_validation_required(finished)?;
+                self.final_summary =
+                    format!("turn {turn} modified files without follow-up validation");
+                profile.post_write_validation_nudge(false)
+            }
+            TurnDecision::PromptRepairNoAction => {
+                self.final_summary = repair_no_action_failure_summary(turn);
+                validation_repair_no_action_prompt(finished.repair_no_action.as_ref().expect(
+                    "this decision comes from the runtime decision the record is built from",
+                ))
+            }
+            TurnDecision::PromptActionBoundaryInterrupt => {
+                let interrupt = finished
+                    .action_boundary_interrupt
+                    .as_ref()
+                    .expect("this decision means the turn was interrupted");
+                self.final_summary = format!(
+                    "turn {turn} action-boundary interrupt after hidden reasoning with no visible action"
+                );
+                trace.event("agent.action_boundary.prompted", interrupt)?;
+                action_boundary_interrupt_prompt_for_interrupt(interrupt)
+            }
+            TurnDecision::PromptHiddenOnly => {
+                self.trace_hidden_only_turn(finished, false)?;
+                self.final_summary = format!(
                     "turn {turn} produced hidden reasoning but no source mutation, validation probe, or final text"
                 );
-                if let Some(checkpoint) = &reasoning_checkpoint {
-                    let metadata = serde_json::json!({
-                        "source_turn": turn,
-                        "total_thinking_chars": checkpoint.total_thinking_chars,
-                        "retained_chars": checkpoint.retained_tail.len(),
-                        "retained_estimated_tokens": estimate_tokens(checkpoint.retained_tail.len()),
-                        "omitted_prefix_chars": checkpoint.omitted_prefix_chars,
-                        "retained_sha256": checkpoint.retained_sha256,
-                        "removed_consumed_checkpoints": consumed_reasoning_checkpoints,
-                        "authority": "self_generated_continuity_only",
-                        "reasoning_disabled_next_turn": false,
-                        "tool_surface_narrowed_next_turn": false,
-                    });
-                    trace.event(
-                        crate::runtime_events::AGENT_REASONING_CHECKPOINT_CAPTURED,
-                        &metadata,
-                    )?;
-                    pending_reasoning_checkpoint_delivery = Some(metadata);
-                }
-                messages.push(LlmMessage::user(if conversational {
+                self.capture_reasoning_checkpoint(finished)?;
+                if conversational {
                     "Your previous response contained thinking but no visible reply. Respond naturally to the user's message. Use tools only if the conversation calls for them, and explain any concrete blocker.".to_string()
-                } else { hidden_only_no_action_prompt(
-                    consecutive_hidden_only_no_action_turns,
-                    tool_calls_this_turn,
-                    reasoning_checkpoint.as_ref(),
-                ) }));
-                continue;
+                } else {
+                    hidden_only_no_action_prompt(
+                        finished.consecutive_hidden_only_turns,
+                        finished.tool_calls,
+                        finished.reasoning_checkpoint.as_ref(),
+                    )
+                }
             }
-            if tool_calls_this_turn > 0 {
+            TurnDecision::PromptAfterTools { .. } => {
                 trace.event(
                     "agent.turn.tool_only_response",
                     serde_json::json!({
                         "turn": turn,
-                        "tool_calls_this_turn": tool_calls_this_turn,
+                        "tool_calls_this_turn": finished.tool_calls,
+                        "policy": finished.policy,
+                    }),
+                )?;
+                self.final_summary = format!("turn {turn} used tools but produced no final text");
+                if let Some(validation) = &finished.passed_validation {
+                    self.final_reply_prompt(finished, validation)?
+                } else if conversational {
+                    "You used tools but produced no visible reply. Respond to the user's message using the observations; do additional work only when the conversation calls for it.".to_string()
+                } else {
+                    "You used tools but produced no final text. Continue from the current project state. \
+                     If validation passed, reply exactly DONE. If validation failed, fix the cause and validate again.".to_string()
+                }
+            }
+            TurnDecision::PromptEmptyResponse => {
+                self.trace_empty_turn(finished, false)?;
+                if conversational {
+                    "Your last response was empty. Answer the user's message naturally or explain what information you need. Tools and engineering work are not required for ordinary conversation.".to_string()
+                } else {
+                    empty_response_prompt(finished.consecutive_empty_responses)
+                }
+            }
+            TurnDecision::Stop(_) | TurnDecision::CheckCompletion => {
+                unreachable!("`run_turn` handles these before asking for a follow-up")
+            }
+        })
+    }
+
+    /// Decide whether visible text ends the run, and act on the answer.
+    async fn check_completion(&mut self, finished: FinishedTurn) -> Result<Option<RunOutcome>> {
+        let PreparedRun {
+            config,
+            input,
+            baseline,
+            trace,
+            scope,
+            profile,
+            conversational,
+            ..
+        } = self.run;
+        let turn = finished.turn;
+        let policy = &finished.policy;
+        self.final_summary.clone_from(&finished.response);
+        let comparison =
+            if needs_stash_check(&finished.response, *conversational, policy.total_tool_calls) {
+                let current = crate::stash::capture(&input.tool_root).await;
+                let comparison = crate::stash::compare(&baseline.stash, &current);
+                trace.event(
+                    "agent.git_stash.completion_check",
+                    serde_json::json!({
+                        "turn": turn, "baseline": baseline.stash, "current": current,
+                        "comparison": comparison, "done_allowed": !comparison.blocks_done(),
+                    }),
+                )?;
+                Some(comparison)
+            } else {
+                None
+            };
+        let acceptance = config
+            .acceptance_ledger
+            .then(|| scope.acceptance_ledger_snapshot());
+        let decision = decide_completion(&CompletionFacts {
+            response: &finished.response,
+            conversational: *conversational,
+            stash: comparison.as_ref(),
+            validation_required_after_write: policy.validation_required_after_write,
+            probes_satisfied: scope.runtime_state_snapshot().requested_probes_satisfied(),
+            requested_validation: &self.requested_validation_ledger,
+            acceptance: acceptance.as_ref(),
+            repair_active: policy.validation_repair.is_some(),
+            validation_passed: finished.passed_validation.is_some(),
+        });
+        self.next_turn = decision.next_turn();
+        let prompt = match decision {
+            CompletionDecision::Finish { outcome, token } => {
+                match token {
+                    None => trace.event(
+                        "session.reply.completed",
+                        serde_json::json!({"turn": turn, "completion": "visible_conversation_reply"}),
+                    )?,
+                    Some(token) => {
+                        let event = crate::runtime::RuntimeEvent::TerminalToken { token };
+                        scope.observe_runtime(event.clone());
+                        for legacy in crate::runtime_events::legacy_trace_events(&event) {
+                            trace.event(legacy.kind, legacy.payload)?;
+                        }
+                    }
+                }
+                return Ok(Some(outcome));
+            }
+            CompletionDecision::Withhold { gate, detail } => {
+                self.withheld = Some((gate, detail));
+                match gate {
+                    WithheldGate::Stash => {
+                        let comparison = comparison
+                            .as_ref()
+                            .expect("only a stash comparison closes this gate");
+                        trace.event("agent.git_stash.done_rejected", comparison)?;
+                        self.final_summary =
+                            "FAIL unresolved Git stash state at completion".to_string();
+                        comparison.prompt()
+                    }
+                    WithheldGate::Validation => {
+                        self.trace_validation_required(&finished)?;
+                        profile.post_write_validation_nudge(true)
+                    }
+                    WithheldGate::Probes => {
+                        trace.event(
+                            "agent.validation.done_rejected",
+                            serde_json::json!({
+                                "turn": turn,
+                                "response": finished.response,
+                                "ledger": self.requested_validation_ledger,
+                            }),
+                        )?;
+                        done_rejected_prompt(&self.requested_validation_ledger)
+                    }
+                    WithheldGate::AcceptanceLedger => {
+                        let acceptance = acceptance
+                            .as_ref()
+                            .expect("only an acceptance ledger closes this gate");
+                        trace.event(
+                            crate::runtime_events::ACCEPTANCE_LEDGER_DONE_REJECTED,
+                            serde_json::json!({
+                                "turn": turn,
+                                "response": finished.response,
+                                "ledger": acceptance,
+                                "authority": "coverage_only",
+                            }),
+                        )?;
+                        acceptance_ledger_done_rejected_prompt(acceptance)
+                    }
+                }
+            }
+            CompletionDecision::PromptFinalReply => self.final_reply_prompt(
+                &finished,
+                finished
+                    .passed_validation
+                    .as_ref()
+                    .expect("this decision means the turn's validation passed"),
+            )?,
+            CompletionDecision::PromptRepair => {
+                trace.event(
+                    "agent.validation.repair_prompted",
+                    serde_json::json!({
+                        "turn": turn,
+                        "tool_calls_this_turn": finished.tool_calls,
                         "policy": policy,
                     }),
                 )?;
-                final_summary = format!("turn {turn} used tools but produced no final text");
-                if let Some(validation) = terminalize_after_validation.as_ref() {
-                    trace.event(
-                        "agent.validation.success_terminal_prompted",
-                        serde_json::json!({
-                            "turn": turn,
-                            "tool_calls_this_turn": tool_calls_this_turn,
-                            "validation": validation,
-                            "requested_validation_commands": &requested_validation_commands,
-                        }),
-                    )?;
-                    final_response_only_next_turn = true;
-                    messages.push(LlmMessage::user(successful_validation_reply_prompt(
-                        validation, &trace,
-                    )));
-                    continue;
+                match &finished.repair_no_action {
+                    Some(record) => validation_repair_no_action_prompt(record),
+                    None => {
+                        validation_repair_prompt_for_profile(finished.active_repair(), *profile)
+                    }
                 }
-                messages.push(LlmMessage::user(if conversational {
-                    "You used tools but produced no visible reply. Respond to the user's message using the observations; do additional work only when the conversation calls for it."
-                } else { "You used tools but produced no final text. Continue from the current project state. \
-                     If validation passed, reply exactly DONE. If validation failed, fix the cause and validate again."
-                }));
-                continue;
             }
-            let empty_response_decision = EmptyResponseDecision {
-                escalation_required: matches!(
-                    turn_decision,
-                    crate::runtime::RuntimeDecision::HardStopEmptyResponse
-                ),
-                prompt: if conversational {
-                    "Your last response was empty. Answer the user's message naturally or explain what information you need. Tools and engineering work are not required for ordinary conversation.".into()
-                } else {
-                    empty_response_prompt(consecutive_empty_responses)
-                },
-            };
-            if thinking_chars_this_turn > 0 {
-                trace.event(
-                    "agent.turn.thinking_only_response",
-                    serde_json::json!({
-                        "turn": turn,
-                        "thinking_chars_this_turn": thinking_chars_this_turn,
-                        "consecutive_empty_responses": consecutive_empty_responses,
-                    }),
-                )?;
+            CompletionDecision::Continue => {
+                "Continue from the current experiment state. Use tools as needed. \
+                 Run deterministic validation before replying DONE. Reply FAIL only if blocked."
+                    .to_string()
             }
-            trace.event(
-                "agent.turn.empty_response",
-                serde_json::json!({
-                    "turn": turn,
-                    "thinking_chars_this_turn": thinking_chars_this_turn,
-                    "consecutive_empty_responses": consecutive_empty_responses,
-                    "escalation_required": empty_response_decision.escalation_required,
-                }),
-            )?;
-            if empty_response_decision.escalation_required {
-                trace.event(
-                    "agent.turn.empty_response_escalated",
-                    serde_json::json!({
-                        "turn": turn,
-                        "consecutive_empty_responses": consecutive_empty_responses,
-                    }),
-                )?;
-                final_summary =
-                    empty_response_hard_failure_summary(turn, consecutive_empty_responses);
-                trace.event(
-                    "agent.turn.empty_response_hard_failed",
-                    serde_json::json!({
-                        "turn": turn,
-                        "consecutive_empty_responses": consecutive_empty_responses,
-                        "thinking_chars_this_turn": thinking_chars_this_turn,
-                        "final_summary": final_summary,
-                    }),
-                )?;
-                outcome = Some(hard_stop(HardStopCause::EmptyResponse, &final_summary));
-                exhausted_iterations = false;
-                break;
-            }
-            messages.push(LlmMessage::user(empty_response_decision.prompt));
-            continue;
-        }
-        final_summary = response.clone();
-        let conversational_reply = conversational && !response.trim().is_empty();
-        if (!conversational && is_done_response(&final_summary))
-            || (conversational_reply && policy.total_tool_calls > 0)
-        {
-            let current = crate::stash::capture(&tool_root).await;
-            let comparison = crate::stash::compare(&stash_baseline, &current);
-            trace.event(
-                "agent.git_stash.completion_check",
-                serde_json::json!({
-                    "turn": turn, "baseline": stash_baseline, "current": current,
-                    "comparison": comparison, "done_allowed": !comparison.blocks_done(),
-                }),
-            )?;
-            if comparison.blocks_done() {
-                trace.event("agent.git_stash.done_rejected", &comparison)?;
-                final_summary = "FAIL unresolved Git stash state at completion".to_string();
-                final_response_only_next_turn = false;
-                withheld = Some((WithheldGate::Stash, comparison.summary()));
-                messages.push(LlmMessage::user(comparison.prompt()));
-                continue;
-            }
-        }
-        if policy.validation_required_after_write {
-            trace.event(
-                "agent.validation.required_after_edit",
-                serde_json::json!({
-                    "turn": turn,
-                    "tool_calls_this_turn": tool_calls_this_turn,
-                    "policy": policy,
-                }),
-            )?;
-            withheld = Some((
-                WithheldGate::Validation,
-                "edits were not validated before the reply".to_string(),
-            ));
-            messages.push(LlmMessage::user(profile.post_write_validation_nudge(true)));
-            continue;
-        }
-        if (is_done_response(&final_summary) || conversational_reply)
-            && !scope.runtime_state_snapshot().requested_probes_satisfied()
-        {
-            trace.event(
-                "agent.validation.done_rejected",
-                serde_json::json!({
-                    "turn": turn,
-                    "response": final_summary,
-                    "ledger": requested_validation_ledger,
-                }),
-            )?;
-            withheld = Some((
-                WithheldGate::Probes,
-                requested_validation_ledger.incomplete_account(),
-            ));
-            messages.push(LlmMessage::user(done_rejected_prompt(
-                &requested_validation_ledger,
-            )));
-            continue;
-        }
-        if (is_done_response(&final_summary) || conversational_reply) && config.acceptance_ledger {
-            let acceptance = scope.acceptance_ledger_snapshot();
-            if !acceptance.is_complete() {
-                trace.event(
-                    crate::runtime_events::ACCEPTANCE_LEDGER_DONE_REJECTED,
-                    serde_json::json!({
-                        "turn": turn,
-                        "response": final_summary,
-                        "ledger": acceptance,
-                        "authority": "coverage_only",
-                    }),
-                )?;
-                withheld = Some((
-                    WithheldGate::AcceptanceLedger,
-                    format!(
-                        "acceptance coverage incomplete for mutation epoch {}: {}",
-                        acceptance.mutation_epoch,
-                        acceptance.incomplete_ids.join(", ")
-                    ),
-                ));
-                messages.push(LlmMessage::user(acceptance_ledger_done_rejected_prompt(
-                    &acceptance,
-                )));
-                continue;
-            }
-        }
-        if conversational_reply && policy.validation_repair.is_none() {
-            trace.event(
-                "session.reply.completed",
-                serde_json::json!({"turn": turn, "completion": "visible_conversation_reply"}),
-            )?;
-            outcome = Some(RunOutcome::Replied);
-            exhausted_iterations = false;
-            break;
-        }
-        if is_terminal_response(&final_summary) {
-            if let Some(token) = crate::runtime::terminal_token(&final_summary) {
-                let event = crate::runtime::RuntimeEvent::TerminalToken { token };
-                scope.observe_runtime(event.clone());
-                for legacy in crate::runtime_events::legacy_trace_events(&event) {
-                    trace.event(legacy.kind, legacy.payload)?;
-                }
-                outcome = Some(match token {
-                    crate::runtime::TerminalToken::Done => RunOutcome::Done,
-                    crate::runtime::TerminalToken::Fail => RunOutcome::Failed {
-                        reason: final_summary.clone(),
-                    },
-                });
-            }
-            exhausted_iterations = false;
-            break;
-        }
-        if let Some(validation) = terminalize_after_validation.as_ref() {
-            trace.event(
-                "agent.validation.success_terminal_prompted",
-                serde_json::json!({
-                    "turn": turn,
-                    "tool_calls_this_turn": tool_calls_this_turn,
-                    "validation": validation,
-                    "requested_validation_commands": &requested_validation_commands,
-                }),
-            )?;
-            final_response_only_next_turn = true;
-            messages.push(LlmMessage::user(successful_validation_reply_prompt(
-                validation, &trace,
-            )));
-            continue;
-        }
-        if let Some(repair) = &policy.validation_repair
-            && should_prompt_validation_repair(&policy, &final_summary)
-        {
-            trace.event(
-                "agent.validation.repair_prompted",
-                serde_json::json!({
-                    "turn": turn,
-                    "tool_calls_this_turn": tool_calls_this_turn,
-                    "policy": policy,
-                }),
-            )?;
-            if let Some(decision) = &repair_no_action {
-                messages.push(LlmMessage::user(validation_repair_no_action_prompt(
-                    decision,
-                )));
-            } else {
-                messages.push(LlmMessage::user(validation_repair_prompt_for_profile(
-                    repair, profile,
-                )));
-            }
-            continue;
-        }
-        messages.push(LlmMessage::user(
-            "Continue from the current experiment state. Use tools as needed. \
-             Run deterministic validation before replying DONE. Reply FAIL only if blocked.",
-        ));
+        };
+        self.messages.push(LlmMessage::user(prompt));
+        Ok(None)
     }
 
-    let outcome = outcome.unwrap_or_else(|| match withheld.take() {
-        Some((gate, detail)) => RunOutcome::Withheld { gate, detail },
-        None => RunOutcome::HardStop {
-            cause: HardStopCause::IterationBudget,
-            detail: format!(
-                "{} turns used; last: {final_summary}",
-                config.max_iterations
-            ),
-        },
-    });
-    if exhausted_iterations {
-        let final_policy = scope.policy_snapshot();
-        if final_policy.validation_required_after_write {
-            trace.event(
-                "agent.validation.required_after_edit_at_max_iterations",
+    /// Record that validation passed and ask only for the final reply.
+    fn final_reply_prompt(
+        &self,
+        finished: &FinishedTurn,
+        validation: &SuccessfulValidationSnapshot,
+    ) -> Result<String> {
+        let trace = &self.run.trace;
+        trace.event(
+            "agent.validation.success_terminal_prompted",
+            serde_json::json!({
+                "turn": finished.turn,
+                "tool_calls_this_turn": finished.tool_calls,
+                "validation": validation,
+                "requested_validation_commands": &self.run.input.requested_validation_commands,
+            }),
+        )?;
+        Ok(successful_validation_reply_prompt(validation, trace))
+    }
+
+    fn trace_validation_required(&self, finished: &FinishedTurn) -> Result<()> {
+        self.run.trace.event(
+            "agent.validation.required_after_edit",
+            serde_json::json!({
+                "turn": finished.turn,
+                "tool_calls_this_turn": finished.tool_calls,
+                "policy": finished.policy,
+            }),
+        )
+    }
+
+    fn trace_hidden_only_turn(
+        &self,
+        finished: &FinishedTurn,
+        escalation_required: bool,
+    ) -> Result<()> {
+        let trace = &self.run.trace;
+        let turns = finished.consecutive_hidden_only_turns;
+        trace.event(
+            "agent.turn.thinking_only_response",
+            serde_json::json!({
+                "turn": finished.turn,
+                "thinking_chars_this_turn": finished.thinking_chars,
+                "consecutive_empty_responses": finished.consecutive_empty_responses,
+                "consecutive_hidden_only_no_action_turns": turns,
+            }),
+        )?;
+        trace.event(
+            "agent.turn.hidden_only_no_action",
+            serde_json::json!({
+                "turn": finished.turn,
+                "thinking_chars_this_turn": finished.thinking_chars,
+                "tool_calls_this_turn": finished.tool_calls,
+                "wrote_this_turn": finished.wrote,
+                "probed_this_turn": finished.probed,
+                "consecutive_hidden_only_no_action_turns": turns,
+                "escalation_required": escalation_required,
+                "policy": finished.policy,
+            }),
+        )
+    }
+
+    fn trace_empty_turn(&self, finished: &FinishedTurn, escalation_required: bool) -> Result<()> {
+        if finished.thinking_chars > 0 {
+            self.run.trace.event(
+                "agent.turn.thinking_only_response",
                 serde_json::json!({
-                    "max_iterations": config.max_iterations,
-                    "policy": final_policy,
-                    "final_summary": final_summary,
+                    "turn": finished.turn,
+                    "thinking_chars_this_turn": finished.thinking_chars,
+                    "consecutive_empty_responses": finished.consecutive_empty_responses,
                 }),
             )?;
         }
+        self.run.trace.event(
+            "agent.turn.empty_response",
+            serde_json::json!({
+                "turn": finished.turn,
+                "thinking_chars_this_turn": finished.thinking_chars,
+                "consecutive_empty_responses": finished.consecutive_empty_responses,
+                "escalation_required": escalation_required,
+            }),
+        )
     }
-    let stash_final = crate::stash::capture(&tool_root).await;
-    trace.event(
-        "agent.git_stash.exit",
-        serde_json::json!({
-            "baseline": stash_baseline, "current": stash_final,
-            "comparison": crate::stash::compare(&stash_baseline, &stash_final),
-        }),
-    )?;
-    scope.observe_runtime(crate::runtime::RuntimeEvent::RunFinished);
-    if let Some((_, plan, interactions)) = &acceptance_ledger {
-        harness_files.extend([harness_path(plan), harness_path(interactions)]);
-    }
-    let workspace_final = match &workspace_baseline {
-        Ok(_) => workspace_snapshot(scope.clone(), harness_files).await,
-        // A second walk would only repeat why the first one failed.
-        Err(note) => Err(note.clone()),
-    };
-    let changes = crate::run_report::workspace_changes(
-        &workspace_baseline,
-        &workspace_final,
-        edited_before_run,
-    );
-    let checks = crate::run_report::RunChecks {
-        declared: declared_checks(
-            &resolved_contract.probes,
-            &scope.runtime_state_snapshot(),
-            &requested_validation_ledger,
-        ),
-        observed: scope.observed_commands(),
-        unchecked_paths: scope
-            .runtime_state_snapshot()
-            .pending_evidence_paths
-            .into_keys()
-            .collect(),
-    };
 
-    let summary = AgentRunSummary {
-        provider: config.provider,
-        experiment_dir,
-        tool_root,
-        goal_file,
-        trace_file: trace.path().to_path_buf(),
-        model: config.model,
-        max_iterations: config.max_iterations,
-        max_model_interactions: config.max_model_interactions,
-        context_window_tokens: config.context_window_tokens,
-        packet_type: config.packet_type,
-        expected_output_tokens: config.expected_output_tokens,
-        max_tokens: config.max_tokens,
-        reasoning_effort: config.reasoning_effort,
-        reasoning_profile: config.reasoning_profile.clone(),
-        preserve_reasoning: config.preserve_reasoning,
-        max_thinking_only_tokens: config.max_thinking_only_tokens,
-        repair_exit_thinking_tokens: config.repair_exit_thinking_tokens,
-        repair_handoff_policy: config.repair_handoff_policy,
-        action_boundary_interrupt_tokens: config.action_boundary_interrupt_tokens,
-        reasoning_checkpoint_tokens: config.reasoning_checkpoint_tokens,
-        transcript_policy: config.transcript_policy,
-        initial_context_catalog_file: config.initial_context_catalog_file,
-        semantic_advisor_model: config.semantic_advisor_model,
-        acceptance_ledger: config.acceptance_ledger,
-        acceptance_ledger_entry_count: acceptance_ledger
-            .as_ref()
-            .map(|(spec, _, _)| spec.entries.len())
-            .unwrap_or(0),
-        acceptance_plan_trace_file: acceptance_ledger.as_ref().map(|(_, path, _)| path.clone()),
-        acceptance_interactions_trace_file: acceptance_ledger
-            .as_ref()
-            .map(|(_, _, path)| path.clone()),
-        required_initial_context_ids: initial_context.required_ids,
-        advisory_selected_context_ids: initial_context.advisory_selected_ids,
-        excluded_initial_context_ids: initial_context.excluded_ids,
-        final_summary,
-        outcome,
-        changes,
-        checks,
-        harness_source_state,
-    };
-    trace.event("run.finished", &summary)?;
-    trace.conversation_checkpoint(&messages);
-    Ok(summary)
+    /// Record the retained reasoning the next turn will carry.
+    fn capture_reasoning_checkpoint(&mut self, finished: &FinishedTurn) -> Result<()> {
+        let Some(checkpoint) = &finished.reasoning_checkpoint else {
+            return Ok(());
+        };
+        let metadata = serde_json::json!({
+            "source_turn": finished.turn,
+            "total_thinking_chars": checkpoint.total_thinking_chars,
+            "retained_chars": checkpoint.retained_tail.len(),
+            "retained_estimated_tokens": estimate_tokens(checkpoint.retained_tail.len()),
+            "omitted_prefix_chars": checkpoint.omitted_prefix_chars,
+            "retained_sha256": checkpoint.retained_sha256,
+            "removed_consumed_checkpoints": finished.consumed_reasoning_checkpoints,
+            "authority": "self_generated_continuity_only",
+            "reasoning_disabled_next_turn": false,
+            "tool_surface_narrowed_next_turn": false,
+        });
+        self.run.trace.event(
+            crate::runtime_events::AGENT_REASONING_CHECKPOINT_CAPTURED,
+            &metadata,
+        )?;
+        self.pending_checkpoint_delivery = Some(metadata);
+        Ok(())
+    }
 }
 
 /// Every declared check, for the run report: each declared probe in contract
@@ -2126,14 +1717,6 @@ fn trace_run_failed(
             "goal_file": goal_file,
         }),
     )
-}
-
-fn is_terminal_response(response: &str) -> bool {
-    is_fail_response(response)
-        || response
-            .lines()
-            .map(str::trim)
-            .any(|line| line.eq_ignore_ascii_case("DONE"))
 }
 
 fn is_done_response(response: &str) -> bool {
@@ -2394,10 +1977,6 @@ impl RequestedValidationLedger {
     }
 }
 
-fn should_prompt_validation_repair(policy: &ToolPolicySnapshot, response: &str) -> bool {
-    policy.validation_repair.is_some() && !is_terminal_response(response)
-}
-
 #[cfg(test)]
 fn should_terminalize_after_successful_validation(
     before: &ToolPolicySnapshot,
@@ -2647,18 +2226,11 @@ struct StreamResponseRequest<'a, G: LlmGateway + ?Sized> {
     completion_config: CompletionConfig,
     context_window_tokens: Option<usize>,
     packet_type: &'a str,
-    expected_output_tokens: usize,
-    max_thinking_only_tokens: usize,
-    repair_exit_thinking_tokens: usize,
+    limits: StreamLimits,
     repair_handoff_policy: RepairHandoffPolicy,
-    action_boundary_interrupt_tokens: usize,
-    reasoning_checkpoint_tokens: usize,
     validation_repair_active: bool,
     transcript_policy: TranscriptPolicy,
-    throughput_registry_path: PathBuf,
-    progress_projection_override: Option<ModelProgressProjection>,
-    progress_status_interval_override: Option<Duration>,
-    runner_activity_override: Option<RunnerActivitySample>,
+    progress: &'a dyn ProgressSource,
     trace: &'a TraceRecorder,
     turn: usize,
     requested_validation_commands: &'a [String],
@@ -2759,93 +2331,117 @@ enum RepairDepthReason {
     RedContextAfterRepairAction,
 }
 
+/// What a turn's model calls accumulate.
+#[derive(Default)]
+struct TurnStream {
+    totals: TurnTotals,
+    response: String,
+    reasoning_checkpoint_tail: String,
+    repair_no_content_interrupted: bool,
+    action_boundary_interrupted: Option<ActionBoundaryInterrupt>,
+}
+
+impl TurnStream {
+    fn into_result(
+        self,
+        messages: Vec<LlmMessage>,
+        requested_validation_ledger: RequestedValidationLedger,
+        repair_depth_hard_stop: Option<RepairDepthDecision>,
+        authoritative_constrained_handoff_required: bool,
+    ) -> StreamResponseResult {
+        let thinking_chars = self.totals.thinking_chars;
+        StreamResponseResult {
+            response: self.response,
+            messages,
+            thinking_chars,
+            reasoning_checkpoint: reasoning_checkpoint(
+                thinking_chars,
+                self.reasoning_checkpoint_tail,
+            ),
+            repair_no_content_interrupted: self.repair_no_content_interrupted,
+            action_boundary_interrupted: self.action_boundary_interrupted,
+            repair_depth_hard_stop,
+            authoritative_constrained_handoff_required,
+            requested_validation_ledger,
+        }
+    }
+}
+
+/// What stays fixed across a turn's model calls and tool rounds.
+struct StreamContext<'a, G: LlmGateway + ?Sized> {
+    request: &'a StreamResponseRequest<'a, G>,
+    profile: &'static dyn crate::profile::DomainProfile,
+    correlation_id: String,
+}
+
+/// One provider call within a turn.
+struct ModelCall<'a> {
+    depth: usize,
+    messages: &'a [LlmMessage],
+    tools: &'a [Box<dyn LlmTool>],
+    pressure_band: &'static str,
+    validation_repair_active: bool,
+}
+
+/// What one provider stream produced.
+struct CallOutcome {
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<LlmToolCall>,
+    /// A policy ended the stream, so its text is not a finished message.
+    interrupted: bool,
+}
+
+/// Run one turn: model calls and the tool rounds they ask for, until the
+/// model stops calling tools or a policy ends the turn.
 async fn stream_response<G: LlmGateway + ?Sized>(
     request: StreamResponseRequest<'_, G>,
 ) -> Result<StreamResponseResult> {
     let StreamResponseRequest {
-        provider,
-        gateway,
-        model,
-        messages,
-        tools,
-        completion_config,
-        context_window_tokens,
-        packet_type,
-        expected_output_tokens,
-        max_thinking_only_tokens,
-        repair_exit_thinking_tokens,
-        repair_handoff_policy,
-        action_boundary_interrupt_tokens,
-        reasoning_checkpoint_tokens,
-        validation_repair_active,
-        transcript_policy,
-        throughput_registry_path,
-        progress_projection_override,
-        progress_status_interval_override,
-        runner_activity_override,
         trace,
         turn,
-        requested_validation_commands,
-        requested_validation_pending_after_write,
-        requested_validation_ledger,
-        nested_guidance,
+        tools,
+        context_window_tokens,
+        transcript_policy,
+        ..
     } = request;
-    let mut validation_repair_active = validation_repair_active;
+    let completion_config = &request.completion_config;
     trace.event(
         "agent.stream.started",
         serde_json::json!({
             "turn": turn,
         }),
     )?;
-    let mut current_messages = messages.to_vec();
-    let mut response = String::new();
-    let mut chunk_count = 0usize;
-    let mut content_chars = 0usize;
-    let mut thinking_chunk_count = 0usize;
-    let mut thinking_chars = 0usize;
-    let reasoning_checkpoint_max_chars =
-        reasoning_checkpoint_tokens.saturating_mul(APPROX_CHARS_PER_TOKEN);
-    let mut reasoning_checkpoint_tail = String::new();
-    let mut stream_progress_frame_count = 0usize;
-    let mut tool_call_progress_frame_count = 0usize;
-    let mut no_content_segment_eval_count = 0usize;
-    let mut repair_no_content_interrupted = false;
-    let mut action_boundary_interrupted = None;
-    let no_assistant_content_limit =
-        expected_output_tokens.saturating_mul(NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER);
-    let mut inspection_loop_tracker = InspectionLoopTracker::default();
-    let mut final_response_only_after_validation: Option<SuccessfulValidationSnapshot> = None;
-    let mut constrained_repair_handoff_required = false;
-    let mut requested_validation_pending_after_write = requested_validation_pending_after_write;
-    let mut requested_validation_ledger = requested_validation_ledger;
-    let profile = crate::profile::profile_by_ref(&requested_validation_ledger.profile)?;
-    let no_tools: Vec<Box<dyn LlmTool>> = Vec::new();
-    let correlation_id = format!(
-        "harness-turn-{turn}-{}",
-        chrono::Utc::now().timestamp_millis()
+    let context = StreamContext {
+        request: &request,
+        profile: crate::profile::profile_by_ref(&request.requested_validation_ledger.profile)?,
+        correlation_id: stream_correlation_id(turn, request.progress.now()),
+    };
+    let mut messages = request.messages.to_vec();
+    let mut stream = TurnStream::default();
+    let mut rounds = ToolRoundState::new(
+        request.requested_validation_commands,
+        request.repair_handoff_policy.is_constrained(),
+        request.requested_validation_ledger.clone(),
+        request.requested_validation_pending_after_write,
+        request.validation_repair_active,
     );
+    let mut inspections = InspectionLoopTracker::default();
     let mut previous_call_total_chars = None;
 
-    for depth in 0..=completion_config.max_tool_iterations {
-        if depth >= completion_config.max_tool_iterations {
-            anyhow::bail!(
-                "Maximum model interactions exceeded: limit {}",
-                completion_config.max_tool_iterations
-            );
-        }
-
-        let active_tools = if final_response_only_after_validation.is_some() {
-            &no_tools
+    for depth in 0..completion_config.max_tool_iterations {
+        let active_tools = if rounds.final_response_only() {
+            &[]
         } else {
             tools
         };
         let ledger = context_assembly_ledger(ContextAssemblyInput {
-            model,
+            model: request.model,
             turn,
             llm_call_depth: depth,
-            messages: &current_messages,
+            messages: &messages,
             tools: active_tools,
-            completion_config: &completion_config,
+            completion_config,
             context_window_tokens,
             previous_call_total_chars,
             transcript_policy,
@@ -2853,789 +2449,58 @@ async fn stream_response<G: LlmGateway + ?Sized>(
         previous_call_total_chars = ledger.total_chars();
         let mut ledger_record = serde_json::to_value(&ledger)?;
         if let Some(residency) = trace.residency() {
-            residency.annotate_ledger(&mut ledger_record, &current_messages, active_tools, turn);
+            residency.annotate_ledger(&mut ledger_record, &messages, active_tools, turn);
         }
         trace.value_event("llm.context_assembly.ledger", ledger_record)?;
-        if let Some(decision) = repair_depth_decision(validation_repair_active, &ledger) {
+        if let Some(decision) = repair_depth_decision(rounds.repair_active(), &ledger) {
             trace.event("agent.validation.repair_depth_hard_failed", &decision)?;
-            trace.event(
-                "agent.stream.finished",
-                serde_json::json!({
-                    "turn": turn,
-                    "chunks": chunk_count,
-                    "chars": content_chars,
-                    "thinking_chunks": thinking_chunk_count,
-                    "thinking_chars": thinking_chars,
-                    "llm_call_count": depth,
-                    "repair_depth_hard_stop": &decision,
-                }),
-            )?;
-            return Ok(StreamResponseResult {
-                response,
-                messages: current_messages,
-                thinking_chars,
-                reasoning_checkpoint: reasoning_checkpoint(
-                    thinking_chars,
-                    reasoning_checkpoint_tail,
-                ),
-                repair_no_content_interrupted,
-                action_boundary_interrupted,
-                repair_depth_hard_stop: Some(decision),
-                authoritative_constrained_handoff_required: false,
-                requested_validation_ledger,
-            });
+            trace_stream_finished(trace, turn, &stream.totals, depth, Some(&decision))?;
+            return Ok(stream.into_result(messages, rounds.into_ledger(), Some(decision), false));
         }
-        let projection = progress_projection_override.clone().unwrap_or_else(|| {
-            model_progress_projection(
-                provider,
-                model,
-                expected_output_tokens,
-                ledger.pressure_band,
-                &throughput_registry_path,
-            )
-        });
-        trace.event(
-            "llm.stream.projection",
-            serde_json::json!({
-                "turn": turn,
-                "llm_call_depth": depth,
-                "model": model,
-                "packet_type": packet_type,
-                "expected_output_tokens": expected_output_tokens,
-                "context_band": ledger.pressure_band,
-                "warmup_seconds": MODEL_PROGRESS_WARMUP_SECONDS,
-                "tool_call_json_slack_seconds": MODEL_PROGRESS_TOOL_JSON_SLACK_SECONDS,
-                "variance_multiplier": MODEL_PROGRESS_VARIANCE_MULTIPLIER,
-                "conservative_tokens_per_second": projection.conservative_tokens_per_second,
-                "throughput_sample_count": projection.sample_count,
-                "expected_max_seconds": projection.expected_max_seconds,
-                "allowed_seconds": projection.allowed_seconds,
-                "initial_progress_state": "WaitingForFirstToken",
-            }),
-        )?;
 
-        let mut call_content = String::new();
-        let mut call_reasoning = String::new();
-        let mut call_interrupted = false;
-        let mut accumulated_tool_calls = Vec::new();
-        let started = Instant::now();
-        let mut latest_progress_state = ModelProgressState::WaitingForFirstToken;
-        let mut last_observable_progress = started;
-        let mut stalled_candidate_checks = 0usize;
-        let mut call_stream_progress_frame_count = 0usize;
-        let mut call_tool_call_progress_frame_count = 0usize;
-        let mut call_thinking_chunk_count = 0usize;
-        let mut call_thinking_chars = 0usize;
-        let mut call_action_intent_hits = 0usize;
-        let mut call_action_intent_buffer = String::new();
-        let mut last_action_intent_hit_token: Option<usize> = None;
-        trace_model_progress_status(ModelProgressStatusInput {
-            trace,
-            turn,
-            llm_call_depth: depth,
-            model,
-            progress_state: latest_progress_state,
-            elapsed: started.elapsed(),
-            seconds_since_observable_progress: 0.0,
-            projection: &projection,
-            runner_activity: None,
-            stalled_candidate_checks,
-            automatic_interrupt: false,
-        })?;
-        trace_provider_request(ProviderRequestTraceInput {
-            provider,
-            trace,
-            model,
-            turn,
-            llm_call_depth: depth,
-            messages: &current_messages,
+        let call = ModelCall {
+            depth,
+            messages: &messages,
             tools: active_tools,
-            completion_config: &completion_config,
-            max_thinking_only_tokens,
-            repair_exit_thinking_tokens,
-            validation_repair_active,
-        })?;
-        trace.reply_started();
-        // Mojentic stamps its client timing (first token, request duration)
-        // on the completion's terminal metrics chunk.
-        let mut terminal_metrics: Option<StreamMetrics> = None;
-        let mut stream = gateway.complete_stream(
-            model,
-            &current_messages,
-            Some(active_tools),
-            &completion_config,
-        );
-        let mut status_interval = tokio::time::interval(
-            progress_status_interval_override.unwrap_or_else(progress_status_interval),
-        );
-        status_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        status_interval.tick().await;
-
-        loop {
-            let chunk_result = tokio::select! {
-                chunk_result = stream.next() => chunk_result,
-                _ = status_interval.tick() => {
-                    let runner_activity = if let Some(sample) = &runner_activity_override {
-                        sample.clone()
-                    } else {
-                        sample_runner_activity(provider).await
-                    };
-                    latest_progress_state = classify_model_progress(
-                        latest_progress_state,
-                        started.elapsed(),
-                        last_observable_progress.elapsed(),
-                        projection.allowed_seconds,
-                        Some(&runner_activity),
-                        stalled_candidate_checks,
-                    );
-                    if latest_progress_state == ModelProgressState::PossiblyStalled {
-                        stalled_candidate_checks += 1;
-                    } else if latest_progress_state.has_progress_evidence() {
-                        stalled_candidate_checks = 0;
-                    }
-                    let automatic_interrupt =
-                        latest_progress_state == ModelProgressState::Stalled;
-                    trace_model_progress_status(ModelProgressStatusInput {
-                        trace,
-                        turn,
-                        llm_call_depth: depth,
-                        model,
-                        progress_state: latest_progress_state,
-                        elapsed: started.elapsed(),
-                        seconds_since_observable_progress: last_observable_progress
-                            .elapsed()
-                            .as_secs_f64(),
-                        projection: &projection,
-                        runner_activity: Some(&runner_activity),
-                        stalled_candidate_checks,
-                        automatic_interrupt,
-                    })?;
-                    if automatic_interrupt {
-                        trace.event(
-                            "llm.progress.interrupted",
-                            serde_json::json!({
-                                "turn": turn,
-                                "llm_call_depth": depth,
-                                "model": model,
-                                "progress_state": latest_progress_state.as_str(),
-                                "elapsed_seconds": started.elapsed().as_secs_f64(),
-                                "allowed_seconds": projection.allowed_seconds,
-                                "seconds_since_observable_progress": last_observable_progress
-                                    .elapsed()
-                                    .as_secs_f64(),
-                                "stalled_candidate_checks": stalled_candidate_checks,
-                                "runner_activity": &runner_activity,
-                            }),
-                        )?;
-                        anyhow::bail!(
-                            "interrupted stalled model call after {:.3}s; projected allowance was {:.3}s",
-                            started.elapsed().as_secs_f64(),
-                            projection.allowed_seconds
-                        );
-                    }
-                    continue;
-                }
-            };
-            let Some(chunk_result) = chunk_result else {
-                break;
-            };
-            match chunk_result {
-                Ok(StreamChunk::Content(chunk)) => {
-                    last_observable_progress = Instant::now();
-                    stalled_candidate_checks = 0;
-                    latest_progress_state = ModelProgressState::Generating;
-                    no_content_segment_eval_count = 0;
-                    chunk_count += 1;
-                    content_chars += chunk.len();
-                    if call_content.is_empty() && !response.is_empty() && !response.ends_with('\n')
-                    {
-                        response.push('\n');
-                    }
-                    call_content.push_str(&chunk);
-                    response.push_str(&chunk);
-                    trace.event(
-                        "agent.stream.chunk",
-                        serde_json::json!({
-                            "turn": turn,
-                            "llm_call_depth": depth,
-                            "chunk": chunk_count,
-                            "chars": chunk.len(),
-                            "total_chars": content_chars,
-                            "preview": limit_preview(&chunk, 120),
-                        }),
-                    )?;
-                    trace.stream_content(&chunk);
-                }
-                Ok(StreamChunk::ToolCalls(tool_calls)) => {
-                    last_observable_progress = Instant::now();
-                    stalled_candidate_checks = 0;
-                    latest_progress_state = ModelProgressState::GeneratingToolCall;
-                    no_content_segment_eval_count = 0;
-                    trace.event(
-                        crate::runtime_events::LLM_STREAM_TOOL_CALLS_COMPLETED,
-                        serde_json::json!({
-                            "turn": turn,
-                            "llm_call_depth": depth,
-                            "tool_call_count": tool_calls.len(),
-                            "tool_call_names": tool_calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
-                        }),
-                    )?;
-                    trace_response_tool_calls(trace, turn, depth, &tool_calls)?;
-                    accumulated_tool_calls = tool_calls;
-                }
-                Ok(StreamChunk::Thinking(thinking)) => {
-                    if completion_config.preserve_reasoning {
-                        call_reasoning.push_str(&thinking);
-                    }
-                    last_observable_progress = Instant::now();
-                    stalled_candidate_checks = 0;
-                    latest_progress_state = ModelProgressState::Generating;
-                    no_content_segment_eval_count = 0;
-                    thinking_chunk_count += 1;
-                    thinking_chars += thinking.len();
-                    push_bounded_buffer(
-                        &mut reasoning_checkpoint_tail,
-                        &thinking,
-                        reasoning_checkpoint_max_chars,
-                    );
-                    call_thinking_chunk_count += 1;
-                    call_thinking_chars += thinking.len();
-                    trace.stream_thinking(&thinking);
-                    push_bounded_buffer(
-                        &mut call_action_intent_buffer,
-                        &thinking,
-                        ACTION_BOUNDARY_INTENT_BUFFER_CHARS,
-                    );
-                    trace.event(
-                        "llm.stream.thinking",
-                        serde_json::json!({
-                            "turn": turn,
-                            "llm_call_depth": depth,
-                            "chunk": thinking_chunk_count,
-                            "call_chunk": call_thinking_chunk_count,
-                            "chars": thinking.len(),
-                            "total_thinking_chars": thinking_chars,
-                            "call_thinking_chars": call_thinking_chars,
-                            "preview": limit_preview(&thinking, 240),
-                        }),
-                    )?;
-                    let call_thinking_estimated_tokens = estimate_tokens(call_thinking_chars);
-                    if action_intent_signal_for_profile(&call_action_intent_buffer, profile)
-                        && last_action_intent_hit_token.is_none_or(|last_hit_token| {
-                            call_thinking_estimated_tokens
-                                >= last_hit_token + ACTION_BOUNDARY_INTENT_HIT_GAP_TOKENS
-                        })
-                    {
-                        call_action_intent_hits += 1;
-                        last_action_intent_hit_token = Some(call_thinking_estimated_tokens);
-                    }
-                    if !validation_repair_active
-                        && action_boundary_interrupt_tokens > 0
-                        && call_content.is_empty()
-                        && accumulated_tool_calls.is_empty()
-                        && call_tool_call_progress_frame_count == 0
-                        && call_action_intent_hits >= ACTION_BOUNDARY_INTENT_HIT_LIMIT
-                        && call_thinking_estimated_tokens > action_boundary_interrupt_tokens
-                    {
-                        let interrupt = ActionBoundaryInterrupt {
-                            turn,
-                            llm_call_depth: depth,
-                            call_thinking_chars,
-                            call_thinking_estimated_tokens,
-                            action_boundary_interrupt_tokens,
-                            action_intent_hits: call_action_intent_hits,
-                            hit_limit: ACTION_BOUNDARY_INTENT_HIT_LIMIT,
-                            latest_preview: limit_preview(&call_action_intent_buffer, 240),
-                        };
-                        trace.event("agent.action_boundary.interrupted", &interrupt)?;
-                        action_boundary_interrupted = Some(interrupt);
-                        call_interrupted = true;
-                        break;
-                    }
-                    if max_thinking_only_tokens > 0
-                        && call_content.is_empty()
-                        && accumulated_tool_calls.is_empty()
-                        && call_tool_call_progress_frame_count == 0
-                        && call_thinking_estimated_tokens > max_thinking_only_tokens
-                    {
-                        trace.event(
-                            crate::runtime_events::LLM_THINKING_ONLY_STREAM_ACTION_TRANSITIONED,
-                            serde_json::json!({
-                                "turn": turn,
-                                "llm_call_depth": depth,
-                                "call_thinking_chars": call_thinking_chars,
-                                "call_thinking_estimated_tokens": call_thinking_estimated_tokens,
-                                "max_thinking_only_tokens": max_thinking_only_tokens,
-                                "expected_output_tokens": expected_output_tokens,
-                                "thinking_chunk_count": call_thinking_chunk_count,
-                                "content_chars": call_content.len(),
-                                "tool_call_count": accumulated_tool_calls.len(),
-                                "call_tool_call_progress_frame_count": call_tool_call_progress_frame_count,
-                                "latest_preview": limit_preview(&thinking, 240),
-                                "next_policy": "action_only_turn",
-                            }),
-                        )?;
-                        call_interrupted = true;
-                        break;
-                    }
-                    if validation_repair_active
-                        && repair_exit_thinking_tokens > 0
-                        && call_content.is_empty()
-                        && accumulated_tool_calls.is_empty()
-                        && call_tool_call_progress_frame_count == 0
-                        && call_thinking_estimated_tokens > repair_exit_thinking_tokens
-                    {
-                        repair_no_content_interrupted = true;
-                        trace.event(
-                            "agent.validation.repair_exit_interrupted",
-                            serde_json::json!({
-                                "turn": turn,
-                                "llm_call_depth": depth,
-                                "call_thinking_chars": call_thinking_chars,
-                                "call_thinking_estimated_tokens": call_thinking_estimated_tokens,
-                                "repair_exit_thinking_tokens": repair_exit_thinking_tokens,
-                                "max_thinking_only_tokens": max_thinking_only_tokens,
-                                "expected_output_tokens": expected_output_tokens,
-                                "thinking_chunk_count": call_thinking_chunk_count,
-                                "content_chars": call_content.len(),
-                                "tool_call_count": accumulated_tool_calls.len(),
-                                "call_tool_call_progress_frame_count": call_tool_call_progress_frame_count,
-                                "latest_preview": limit_preview(&thinking, 240),
-                            }),
-                        )?;
-                        call_interrupted = true;
-                        break;
-                    }
-                }
-                // Only Mojentic's OpenAI Responses API sends this, and microgentic does not use it.
-                Ok(StreamChunk::Completed { .. }) => {}
-                Ok(StreamChunk::Progress(progress)) => {
-                    last_observable_progress = Instant::now();
-                    stalled_candidate_checks = 0;
-                    stream_progress_frame_count += 1;
-                    call_stream_progress_frame_count += 1;
-                    let progress_has_tool_call =
-                        progress.tool_call_count > 0 || progress.accumulated_tool_call_count > 0;
-                    let progress_has_content = progress.content_chars > 0;
-                    let progress_has_thinking = progress.thinking_chars > 0;
-                    if progress.tool_call_count > 0 || progress.accumulated_tool_call_count > 0 {
-                        tool_call_progress_frame_count += 1;
-                        call_tool_call_progress_frame_count += 1;
-                        latest_progress_state = ModelProgressState::GeneratingToolCall;
-                    } else if progress.content_chars > 0 || progress.thinking_chars > 0 {
-                        latest_progress_state = ModelProgressState::Generating;
-                    }
-                    trace.event(
-                        "llm.stream.progress",
-                        serde_json::json!({
-                            "turn": turn,
-                            "llm_call_depth": depth,
-                            "provider": progress.provider,
-                            "frame_index": progress.frame_index,
-                            "done": progress.done,
-                            "content_chars": progress.content_chars,
-                            "thinking_chars": progress.thinking_chars,
-                            "tool_call_count": progress.tool_call_count,
-                            "accumulated_tool_call_count": progress.accumulated_tool_call_count,
-                            "stream_progress_frame_count": stream_progress_frame_count,
-                            "call_stream_progress_frame_count": call_stream_progress_frame_count,
-                            "tool_call_progress_frame_count": tool_call_progress_frame_count,
-                            "call_tool_call_progress_frame_count": call_tool_call_progress_frame_count,
-                            "progress_state": if progress.done { "DoneFrame" } else { latest_progress_state.as_str() },
-                        }),
-                    )?;
-                    if validation_repair_active
-                        && !progress_has_content
-                        && !progress_has_thinking
-                        && !progress_has_tool_call
-                        && call_content.is_empty()
-                        && call_thinking_chars == 0
-                        && accumulated_tool_calls.is_empty()
-                        && call_stream_progress_frame_count
-                            >= REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT
-                    {
-                        repair_no_content_interrupted = true;
-                        trace.event(
-                            "agent.validation.repair_no_content_interrupted",
-                            serde_json::json!({
-                                "turn": turn,
-                                "llm_call_depth": depth,
-                                "expected_output_tokens": expected_output_tokens,
-                                "progress_frame_limit": REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT,
-                                "call_stream_progress_frame_count": call_stream_progress_frame_count,
-                                "call_tool_call_progress_frame_count": call_tool_call_progress_frame_count,
-                                "stream_progress_frame_count": stream_progress_frame_count,
-                                "tool_call_progress_frame_count": tool_call_progress_frame_count,
-                                "turn_content_chars": content_chars,
-                                "call_content_chars": call_content.len(),
-                                "turn_thinking_chars": thinking_chars,
-                                "call_thinking_chars": call_thinking_chars,
-                                "validation_repair_active": validation_repair_active,
-                            }),
-                        )?;
-                        call_interrupted = true;
-                        break;
-                    }
-                }
-                Ok(StreamChunk::Metrics(metrics)) => {
-                    terminal_metrics = Some(metrics.clone());
-                    last_observable_progress = Instant::now();
-                    stalled_candidate_checks = 0;
-                    if call_content.is_empty()
-                        && call_thinking_chars == 0
-                        && accumulated_tool_calls.is_empty()
-                    {
-                        no_content_segment_eval_count = no_content_segment_eval_count
-                            .saturating_add(metrics.eval_count.unwrap_or_default() as usize);
-                    }
-                    trace.event(
-                        "llm.stream.metrics",
-                        serde_json::json!({
-                            "turn": turn,
-                            "llm_call_depth": depth,
-                            "provider": &metrics.provider,
-                            "total_duration_ns": metrics.total_duration_ns,
-                            "load_duration_ns": metrics.load_duration_ns,
-                            "prompt_eval_count": metrics.prompt_eval_count,
-                            "prompt_eval_duration_ns": metrics.prompt_eval_duration_ns,
-                            "eval_count": metrics.eval_count,
-                            "eval_duration_ns": metrics.eval_duration_ns,
-                            "tokens_per_second": metrics.tokens_per_second,
-                            "packet_type": packet_type,
-                            "expected_output_tokens": expected_output_tokens,
-                            "context_band": ledger.pressure_band,
-                            "turn_thinking_chars": thinking_chars,
-                            "call_thinking_chars": call_thinking_chars,
-                        }),
-                    )?;
-                    if let Some(sample) = throughput_sample(
-                        model,
-                        packet_type,
-                        expected_output_tokens,
-                        ledger.pressure_band,
-                        turn,
-                        depth,
-                        &metrics,
-                    ) {
-                        append_throughput_sample(&throughput_registry_path, &sample)?;
-                        trace.event("llm.throughput.sample", &sample)?;
-                    }
-                    if call_content.is_empty()
-                        && call_thinking_chars == 0
-                        && accumulated_tool_calls.is_empty()
-                        && no_assistant_content_limit > 0
-                        && no_content_segment_eval_count > no_assistant_content_limit
-                    {
-                        trace.event(
-                            "llm.no_content_stream.hard_failed",
-                            serde_json::json!({
-                                "turn": turn,
-                                "llm_call_depth": depth,
-                                "observed_output_tokens_without_assistant_content": no_content_segment_eval_count,
-                                "expected_output_tokens": expected_output_tokens,
-                                "multiplier": NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER,
-                                "limit": no_assistant_content_limit,
-                                "turn_content_chars": content_chars,
-                                "call_content_chars": call_content.len(),
-                                "turn_thinking_chars": thinking_chars,
-                                "call_thinking_chars": call_thinking_chars,
-                                "tool_call_progress_frame_count": tool_call_progress_frame_count,
-                                "stream_progress_frame_count": stream_progress_frame_count,
-                            }),
-                        )?;
-                        return Err(hard_stop_error(
-                            HardStopCause::NoContentStream,
-                            format!(
-                                "no assistant content after {no_content_segment_eval_count} observed output tokens since the latest content or tool call; expected output budget was {expected_output_tokens}"
-                            ),
-                        ));
-                    }
-                }
-                Err(error) => {
-                    let output_limit = crate::completion_failure::OutputLimit::from_error(
-                        &error,
-                        completion_config.max_tokens,
-                    );
-                    if let Some(limit) = &output_limit {
-                        let _ = trace.event("llm.completion.output_limit", limit);
-                    }
-                    let _ = trace.event(
-                        "agent.stream.failed",
-                        serde_json::json!({
-                            "turn": turn,
-                            "llm_call_depth": depth,
-                            "chunks": chunk_count,
-                            "chars": content_chars,
-                            "error": error.to_string(),
-                        }),
-                    );
-                    let error = anyhow::Error::new(error);
-                    return Err(match output_limit {
-                        Some(limit) => error.context(limit),
-                        None => error,
-                    });
-                }
-            }
-        }
-        drop(stream);
-        let timing = terminal_metrics.as_ref();
-        if let Some(residency) = trace.residency() {
-            residency.reference_text(trace, &call_content, turn)?;
-        }
-
-        trace.event(
-            "llm.context_assembly.response",
-            serde_json::json!({
-                "turn": turn,
-                "llm_call_depth": depth,
-                "duration_ms": started.elapsed().as_millis(),
-                "time_to_first_token_ms": timing.and_then(|metrics| metrics.time_to_first_token_ms),
-                "first_token_kind": timing.and_then(|metrics| metrics.first_token_kind.as_deref()),
-                "request_duration_ms": timing.and_then(|metrics| metrics.request_duration_ms),
-                "content_chars": call_content.len(),
-                "content_estimated_tokens": estimate_tokens(call_content.len()),
-                "thinking_chars": call_thinking_chars,
-                "turn_thinking_chars": thinking_chars,
-                "thinking_chunk_count": call_thinking_chunk_count,
-                "stream_progress_frame_count": stream_progress_frame_count,
-                "call_stream_progress_frame_count": call_stream_progress_frame_count,
-                "tool_call_progress_frame_count": tool_call_progress_frame_count,
-                "call_tool_call_progress_frame_count": call_tool_call_progress_frame_count,
-                "final_progress_state": latest_progress_state.as_str(),
-                "tool_call_count": accumulated_tool_calls.len(),
-                "tool_call_names": accumulated_tool_calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
-            }),
-        )?;
-
-        if accumulated_tool_calls.is_empty() {
-            if !call_interrupted && (!call_content.is_empty() || !call_reasoning.is_empty()) {
-                let mut assistant = LlmMessage::assistant(call_content);
-                assistant.reasoning_content =
-                    (!call_reasoning.is_empty()).then_some(call_reasoning);
-                current_messages.push(assistant);
-            }
-            trace.conversation_checkpoint(&current_messages);
-            trace.event(
-                "agent.stream.finished",
-                serde_json::json!({
-                    "turn": turn,
-                    "chunks": chunk_count,
-                    "chars": content_chars,
-                    "thinking_chunks": thinking_chunk_count,
-                    "thinking_chars": thinking_chars,
-                    "llm_call_count": depth + 1,
-                }),
-            )?;
-            return Ok(StreamResponseResult {
-                response,
-                messages: current_messages,
-                thinking_chars,
-                reasoning_checkpoint: reasoning_checkpoint(
-                    thinking_chars,
-                    reasoning_checkpoint_tail,
-                ),
-                repair_no_content_interrupted,
-                action_boundary_interrupted,
-                repair_depth_hard_stop: None,
-                authoritative_constrained_handoff_required: false,
-                requested_validation_ledger,
-            });
-        }
-
-        let assistant_message = LlmMessage {
-            role: MessageRole::Assistant,
-            content: Some(call_content),
-            tool_calls: Some(accumulated_tool_calls.clone()),
-            image_paths: None,
-            reasoning_content: (!call_interrupted && !call_reasoning.is_empty())
-                .then_some(call_reasoning),
-            native_items: None,
+            pressure_band: ledger.pressure_band,
+            validation_repair_active: rounds.repair_active(),
         };
-        let assistant_chars = message_chars(&assistant_message);
-        current_messages.push(assistant_message);
-        trace.event(
-            "llm.context_assembly.appended",
-            serde_json::json!({
-                "turn": turn,
-                "llm_call_depth": depth,
-                "component": "assistant_tool_request",
-                "reason": "retained model tool request so the next LLM call can see which tools were requested",
-                "message_chars": assistant_chars,
-                "estimated_tokens": estimate_tokens(assistant_chars),
-                "message_count_after_append": current_messages.len(),
-            }),
-        )?;
+        let outcome = consume_model_call(&context, &call, &mut stream).await?;
 
-        let mut atomic_line_range_results = run_response_atomic_line_mutation_batches(
-            &accumulated_tool_calls,
+        if outcome.tool_calls.is_empty() {
+            if !outcome.interrupted
+                && (!outcome.content.is_empty() || !outcome.reasoning.is_empty())
+            {
+                let mut assistant = LlmMessage::assistant(outcome.content);
+                assistant.reasoning_content =
+                    (!outcome.reasoning.is_empty()).then_some(outcome.reasoning);
+                messages.push(assistant);
+            }
+            trace.conversation_checkpoint(&messages);
+            trace_stream_finished(trace, turn, &stream.totals, depth + 1, None)?;
+            return Ok(stream.into_result(messages, rounds.into_ledger(), None, false));
+        }
+
+        let tool_call_count = outcome.tool_calls.len();
+        run_tool_round(
+            &context,
+            depth,
             active_tools,
-            &correlation_id,
+            outcome,
+            &mut messages,
+            &mut rounds,
+            &mut inspections,
         )
-        .await;
-        let mut recorded_atomic_batch_mutations = std::collections::BTreeSet::new();
-        for (call_index, call) in accumulated_tool_calls.iter().enumerate() {
-            let tool_result = match atomic_line_range_results.remove(&call_index) {
-                Some(result) => result,
-                None => run_tool_call(call, active_tools, &correlation_id).await,
-            };
-            let tool_message = LlmMessage {
-                role: MessageRole::Tool,
-                content: Some(tool_result.content.clone()),
-                tool_calls: Some(vec![call.clone()]),
-                image_paths: None,
-                reasoning_content: None,
-                native_items: None,
-            };
-            let tool_message_chars = message_chars(&tool_message);
-            current_messages.push(tool_message);
-            trace.event(
-                "llm.context_assembly.appended",
-                serde_json::json!({
-                    "turn": turn,
-                    "llm_call_depth": depth,
-                    "component": "tool_result",
-                    "reason": "retained raw tool result for the next in-turn LLM call",
-                    "tool_call_id": &call.id,
-                    "tool_name": &call.name,
-                    "ok": tool_result.ok,
-                    "duration_ms": tool_result.duration_ms,
-                    "content_chars": tool_result.content.len(),
-                    "content_estimated_tokens": estimate_tokens(tool_result.content.len()),
-                    "message_chars": tool_message_chars,
-                    "estimated_tokens": estimate_tokens(tool_message_chars),
-                    "message_count_after_append": current_messages.len(),
-                }),
-            )?;
-            trace.tool_finished(call, tool_result.ok, &tool_result.content);
-            if let Some(decision) =
-                inspection_loop_tracker.observe(turn, depth, call, &tool_result, profile)
-            {
-                trace.event("agent.inspection_loop.hard_failed", &decision)?;
-                return Err(hard_stop_error(
-                    HardStopCause::InspectionLoop,
-                    inspection_loop_failure_summary(&decision),
-                ));
-            }
-            if is_meaningful_source_edit(call, &tool_result, profile) {
-                requested_validation_pending_after_write = true;
-                let should_record_mutation = atomic_line_range_batch_identity(&tool_result)
-                    .is_none_or(|identity| recorded_atomic_batch_mutations.insert(identity));
-                if should_record_mutation {
-                    requested_validation_ledger.note_source_mutation();
-                }
-            }
-            let requested_validation_observation =
-                requested_validation_ledger.observe_tool_result(&tool_result);
-            if let Some(observation) = &requested_validation_observation {
-                if observation.source_mutation {
-                    requested_validation_pending_after_write = true;
-                }
-                trace.event(
-                    "agent.validation.ledger_observed",
-                    serde_json::json!({
-                        "turn": turn,
-                        "llm_call_depth": depth,
-                        "tool_call_id": &call.id,
-                        "tool_name": &call.name,
-                        "observation": observation,
-                        "ledger": &requested_validation_ledger,
-                    }),
-                )?;
-            }
-            if repair_handoff_policy.is_constrained()
-                && call.name == "execute_probe"
-                && tool_result_requires_repair(&tool_result)
-            {
-                constrained_repair_handoff_required = true;
-                trace.event(
-                    "agent.validation.constrained_handoff_required",
-                    serde_json::json!({
-                        "turn": turn,
-                        "llm_call_depth": depth,
-                        "tool_call_id": &call.id,
-                        "tool_name": &call.name,
-                        "next_policy": "end_in_flight_turn_and_prompt_repair",
-                    }),
-                )?;
-            }
-            if call.name == "execute_probe" && tool_result_requires_repair(&tool_result) {
-                validation_repair_active = true;
-            }
-            let successful_validation = successful_validation_from_tool_result(
-                &tool_result,
-                requested_validation_commands,
-                requested_validation_pending_after_write,
-            );
-            let should_terminalize_for_validation = if requested_validation_commands.is_empty() {
-                successful_validation.clone()
-            } else if requested_validation_ledger.is_satisfied() {
-                requested_validation_ledger.latest_successful_validation()
-            } else {
-                None
-            };
-            if final_response_only_after_validation.is_none()
-                && let Some(validation) = should_terminalize_for_validation
-            {
-                trace.event(
-                    "agent.validation.success_terminal_prompted",
-                    serde_json::json!({
-                        "turn": turn,
-                        "llm_call_depth": depth,
-                        "tool_call_id": &call.id,
-                        "tool_name": &call.name,
-                        "validation": &validation,
-                        "requested_validation_commands": requested_validation_commands,
-                        "scope": "in_turn",
-                    }),
-                )?;
-                current_messages.push(LlmMessage::user(successful_validation_reply_prompt(
-                    &validation,
-                    trace,
-                )));
-                final_response_only_after_validation = Some(validation);
-                requested_validation_pending_after_write = false;
-            }
-        }
-        if let Some(nested) = nested_guidance {
-            let arguments: Vec<_> = accumulated_tool_calls
-                .iter()
-                .map(|call| &call.arguments)
-                .collect();
-            if let Some(residency) = trace.residency() {
-                residency.reference_tool_calls(trace, &arguments, turn)?;
-            }
-            for file in nested.take_for(&arguments) {
-                let message = crate::guidance::nested_message(&file);
-                trace.event(
-                    "context.guidance.nested_injected",
-                    serde_json::json!({
-                        "turn": turn,
-                        "llm_call_depth": depth,
-                        "path": &file.shown,
-                        "applies_to": match &file.scope {
-                            crate::guidance::Scope::Nested { directory } => directory.as_str(),
-                            _ => ".",
-                        },
-                        "sha256": &file.sha256,
-                        "chars": message.chars().count(),
-                    }),
-                )?;
-                if let Some(residency) = trace.residency() {
-                    residency.activate_nested(trace, &file, &message, turn)?;
-                }
-                current_messages.push(LlmMessage::user(message));
-            }
-        }
-        trace.conversation_checkpoint(&current_messages);
+        .await?;
         coalesce_retained_file_observations(
-            &mut current_messages,
+            &mut messages,
             trace,
             turn,
             depth,
-            context_window_tokens.unwrap_or_else(|| requested_num_ctx(&completion_config)),
+            context_window_tokens.unwrap_or_else(|| requested_num_ctx(completion_config)),
         )?;
         compact_retained_tool_results(
-            &mut current_messages,
+            &mut messages,
             active_tools,
             trace,
             turn,
@@ -3643,35 +2508,687 @@ async fn stream_response<G: LlmGateway + ?Sized>(
             transcript_policy,
             context_window_tokens,
         )?;
-        trace.conversation_checkpoint(&current_messages);
-        if constrained_repair_handoff_required {
+        trace.conversation_checkpoint(&messages);
+        if rounds.handoff_required() {
             trace.event(
                 "agent.validation.constrained_handoff_started",
                 serde_json::json!({
                     "turn": turn,
                     "llm_call_depth": depth,
-                    "response_chars": response.len(),
-                    "tool_call_count": accumulated_tool_calls.len(),
+                    "response_chars": stream.response.len(),
+                    "tool_call_count": tool_call_count,
                 }),
             )?;
-            return Ok(StreamResponseResult {
-                response,
-                messages: current_messages,
-                thinking_chars,
-                reasoning_checkpoint: reasoning_checkpoint(
-                    thinking_chars,
-                    reasoning_checkpoint_tail,
-                ),
-                repair_no_content_interrupted,
-                action_boundary_interrupted,
-                repair_depth_hard_stop: None,
-                authoritative_constrained_handoff_required: true,
-                requested_validation_ledger,
-            });
+            return Ok(stream.into_result(messages, rounds.into_ledger(), None, true));
         }
     }
 
-    unreachable!("tool iteration loop always returns or errors before exhaustion")
+    anyhow::bail!(
+        "Maximum model interactions exceeded: limit {}",
+        completion_config.max_tool_iterations
+    )
+}
+
+fn trace_stream_finished(
+    trace: &TraceRecorder,
+    turn: usize,
+    totals: &TurnTotals,
+    llm_call_count: usize,
+    repair_depth_hard_stop: Option<&RepairDepthDecision>,
+) -> Result<()> {
+    let mut payload = serde_json::json!({
+        "turn": turn,
+        "chunks": totals.content_chunks,
+        "chars": totals.content_chars,
+        "thinking_chunks": totals.thinking_chunks,
+        "thinking_chars": totals.thinking_chars,
+        "llm_call_count": llm_call_count,
+    });
+    if let Some(decision) = repair_depth_hard_stop {
+        payload["repair_depth_hard_stop"] = serde_json::to_value(decision)?;
+    }
+    trace.event("agent.stream.finished", payload)
+}
+
+/// Stream one provider call to its end, or until a policy interrupts it.
+async fn consume_model_call<G: LlmGateway + ?Sized>(
+    context: &StreamContext<'_, G>,
+    call: &ModelCall<'_>,
+    turn_stream: &mut TurnStream,
+) -> Result<CallOutcome> {
+    let StreamResponseRequest {
+        provider,
+        gateway,
+        model,
+        ref completion_config,
+        packet_type,
+        limits,
+        progress: progress_source,
+        trace,
+        turn,
+        ..
+    } = *context.request;
+    let expected_output_tokens = limits.expected_output_tokens;
+    let depth = call.depth;
+    let validation_repair_active = call.validation_repair_active;
+    let projection = model_progress_projection(
+        &matching_throughput_samples(
+            progress_source.throughput_samples(),
+            provider,
+            model,
+            call.pressure_band,
+            &host_signature(),
+        ),
+        expected_output_tokens,
+    );
+    trace.event(
+        "llm.stream.projection",
+        serde_json::json!({
+            "turn": turn,
+            "llm_call_depth": depth,
+            "model": model,
+            "packet_type": packet_type,
+            "expected_output_tokens": expected_output_tokens,
+            "context_band": call.pressure_band,
+            "warmup_seconds": MODEL_PROGRESS_WARMUP_SECONDS,
+            "tool_call_json_slack_seconds": MODEL_PROGRESS_TOOL_JSON_SLACK_SECONDS,
+            "variance_multiplier": MODEL_PROGRESS_VARIANCE_MULTIPLIER,
+            "conservative_tokens_per_second": projection.conservative_tokens_per_second,
+            "throughput_sample_count": projection.sample_count,
+            "expected_max_seconds": projection.expected_max_seconds,
+            "allowed_seconds": projection.allowed_seconds,
+            "initial_progress_state": "WaitingForFirstToken",
+        }),
+    )?;
+
+    let mut progress = CallProgress::new(limits, validation_repair_active, turn_stream.totals);
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
+    let mut interrupted = false;
+    let mut action_intent_buffer = String::new();
+    let started = Instant::now();
+    let mut last_observable_progress = started;
+    trace_model_progress_status(ModelProgressStatusInput {
+        trace,
+        turn,
+        llm_call_depth: depth,
+        model,
+        progress_state: progress.state,
+        elapsed: started.elapsed(),
+        seconds_since_observable_progress: 0.0,
+        projection: &projection,
+        runner_activity: None,
+        stalled_candidate_checks: progress.stalled_candidate_checks,
+        automatic_interrupt: false,
+    })?;
+    trace_provider_request(ProviderRequestTraceInput {
+        provider,
+        trace,
+        model,
+        turn,
+        llm_call_depth: depth,
+        messages: call.messages,
+        tools: call.tools,
+        completion_config,
+        max_thinking_only_tokens: limits.max_thinking_only_tokens,
+        repair_exit_thinking_tokens: limits.repair_exit_thinking_tokens,
+        validation_repair_active,
+    })?;
+    trace.reply_started();
+    // Mojentic stamps its client timing (first token, request duration)
+    // on the completion's terminal metrics chunk.
+    let mut terminal_metrics: Option<StreamMetrics> = None;
+    let mut stream =
+        gateway.complete_stream(model, call.messages, Some(call.tools), completion_config);
+    let mut status_interval = tokio::time::interval(progress_source.status_interval());
+    status_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    status_interval.tick().await;
+
+    loop {
+        let chunk_result = tokio::select! {
+            chunk_result = stream.next() => chunk_result,
+            _ = status_interval.tick() => {
+                let runner_activity = progress_source.runner_activity().await;
+                let decision = progress.observe_status_check(
+                    started.elapsed(),
+                    last_observable_progress.elapsed(),
+                    projection.allowed_seconds,
+                    &runner_activity,
+                );
+                let automatic_interrupt = decision == StreamDecision::Stalled;
+                trace_model_progress_status(ModelProgressStatusInput {
+                    trace,
+                    turn,
+                    llm_call_depth: depth,
+                    model,
+                    progress_state: progress.state,
+                    elapsed: started.elapsed(),
+                    seconds_since_observable_progress: last_observable_progress
+                        .elapsed()
+                        .as_secs_f64(),
+                    projection: &projection,
+                    runner_activity: Some(&runner_activity),
+                    stalled_candidate_checks: progress.stalled_candidate_checks,
+                    automatic_interrupt,
+                })?;
+                if automatic_interrupt {
+                    trace.event(
+                        "llm.progress.interrupted",
+                        serde_json::json!({
+                            "turn": turn,
+                            "llm_call_depth": depth,
+                            "model": model,
+                            "progress_state": progress.state.as_str(),
+                            "elapsed_seconds": started.elapsed().as_secs_f64(),
+                            "allowed_seconds": projection.allowed_seconds,
+                            "seconds_since_observable_progress": last_observable_progress
+                                .elapsed()
+                                .as_secs_f64(),
+                            "stalled_candidate_checks": progress.stalled_candidate_checks,
+                            "runner_activity": &runner_activity,
+                        }),
+                    )?;
+                    anyhow::bail!(
+                        "interrupted stalled model call after {:.3}s; projected allowance was {:.3}s",
+                        started.elapsed().as_secs_f64(),
+                        projection.allowed_seconds
+                    );
+                }
+                continue;
+            }
+        };
+        let Some(chunk_result) = chunk_result else {
+            break;
+        };
+        match chunk_result {
+            Ok(StreamChunk::Content(chunk)) => {
+                last_observable_progress = Instant::now();
+                progress.observe_content(chunk.len());
+                let response = &mut turn_stream.response;
+                if content.is_empty() && !response.is_empty() && !response.ends_with('\n') {
+                    response.push('\n');
+                }
+                content.push_str(&chunk);
+                response.push_str(&chunk);
+                trace.event(
+                    "agent.stream.chunk",
+                    serde_json::json!({
+                        "turn": turn,
+                        "llm_call_depth": depth,
+                        "chunk": progress.turn.content_chunks,
+                        "chars": chunk.len(),
+                        "total_chars": progress.turn.content_chars,
+                        "preview": limit_preview(&chunk, 120),
+                    }),
+                )?;
+                trace.stream_content(&chunk);
+            }
+            Ok(StreamChunk::ToolCalls(calls)) => {
+                last_observable_progress = Instant::now();
+                progress.observe_tool_calls(calls.len());
+                trace.event(
+                    crate::runtime_events::LLM_STREAM_TOOL_CALLS_COMPLETED,
+                    serde_json::json!({
+                        "turn": turn,
+                        "llm_call_depth": depth,
+                        "tool_call_count": calls.len(),
+                        "tool_call_names": calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
+                    }),
+                )?;
+                trace_response_tool_calls(trace, turn, depth, &calls)?;
+                tool_calls = calls;
+            }
+            Ok(StreamChunk::Thinking(thinking)) => {
+                last_observable_progress = Instant::now();
+                if completion_config.preserve_reasoning {
+                    reasoning.push_str(&thinking);
+                }
+                push_bounded_buffer(
+                    &mut turn_stream.reasoning_checkpoint_tail,
+                    &thinking,
+                    limits
+                        .reasoning_checkpoint_tokens
+                        .saturating_mul(APPROX_CHARS_PER_TOKEN),
+                );
+                trace.stream_thinking(&thinking);
+                push_bounded_buffer(
+                    &mut action_intent_buffer,
+                    &thinking,
+                    ACTION_BOUNDARY_INTENT_BUFFER_CHARS,
+                );
+                let decision = progress.observe_thinking(
+                    thinking.len(),
+                    action_intent_signal_for_profile(&action_intent_buffer, context.profile),
+                );
+                trace.event(
+                    "llm.stream.thinking",
+                    serde_json::json!({
+                        "turn": turn,
+                        "llm_call_depth": depth,
+                        "chunk": progress.turn.thinking_chunks,
+                        "call_chunk": progress.thinking_chunks,
+                        "chars": thinking.len(),
+                        "total_thinking_chars": progress.turn.thinking_chars,
+                        "call_thinking_chars": progress.thinking_chars,
+                        "preview": limit_preview(&thinking, 240),
+                    }),
+                )?;
+                match decision {
+                    StreamDecision::InterruptAtActionBoundary => {
+                        let interrupt = ActionBoundaryInterrupt {
+                            turn,
+                            llm_call_depth: depth,
+                            call_thinking_chars: progress.thinking_chars,
+                            call_thinking_estimated_tokens: progress.thinking_estimated_tokens(),
+                            action_boundary_interrupt_tokens: limits
+                                .action_boundary_interrupt_tokens,
+                            action_intent_hits: progress.action_intent_hits,
+                            hit_limit: ACTION_BOUNDARY_INTENT_HIT_LIMIT,
+                            latest_preview: limit_preview(&action_intent_buffer, 240),
+                        };
+                        trace.event("agent.action_boundary.interrupted", &interrupt)?;
+                        turn_stream.action_boundary_interrupted = Some(interrupt);
+                        interrupted = true;
+                        break;
+                    }
+                    StreamDecision::TransitionThinkingOnly => {
+                        trace.event(
+                            crate::runtime_events::LLM_THINKING_ONLY_STREAM_ACTION_TRANSITIONED,
+                            serde_json::json!({
+                                "turn": turn,
+                                "llm_call_depth": depth,
+                                "call_thinking_chars": progress.thinking_chars,
+                                "call_thinking_estimated_tokens": progress.thinking_estimated_tokens(),
+                                "max_thinking_only_tokens": limits.max_thinking_only_tokens,
+                                "expected_output_tokens": expected_output_tokens,
+                                "thinking_chunk_count": progress.thinking_chunks,
+                                "content_chars": content.len(),
+                                "tool_call_count": tool_calls.len(),
+                                "call_tool_call_progress_frame_count": progress.tool_call_progress_frames,
+                                "latest_preview": limit_preview(&thinking, 240),
+                                "next_policy": "action_only_turn",
+                            }),
+                        )?;
+                        interrupted = true;
+                        break;
+                    }
+                    StreamDecision::ExitRepairThinking => {
+                        turn_stream.repair_no_content_interrupted = true;
+                        trace.event(
+                            "agent.validation.repair_exit_interrupted",
+                            serde_json::json!({
+                                "turn": turn,
+                                "llm_call_depth": depth,
+                                "call_thinking_chars": progress.thinking_chars,
+                                "call_thinking_estimated_tokens": progress.thinking_estimated_tokens(),
+                                "repair_exit_thinking_tokens": limits.repair_exit_thinking_tokens,
+                                "max_thinking_only_tokens": limits.max_thinking_only_tokens,
+                                "expected_output_tokens": expected_output_tokens,
+                                "thinking_chunk_count": progress.thinking_chunks,
+                                "content_chars": content.len(),
+                                "tool_call_count": tool_calls.len(),
+                                "call_tool_call_progress_frame_count": progress.tool_call_progress_frames,
+                                "latest_preview": limit_preview(&thinking, 240),
+                            }),
+                        )?;
+                        interrupted = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            // Only Mojentic's OpenAI Responses API sends this, and microgentic does not use it.
+            Ok(StreamChunk::Completed { .. }) => {}
+            Ok(StreamChunk::Progress(frame)) => {
+                last_observable_progress = Instant::now();
+                let decision = progress.observe_progress_frame(
+                    frame.tool_call_count > 0 || frame.accumulated_tool_call_count > 0,
+                    frame.content_chars > 0,
+                    frame.thinking_chars > 0,
+                );
+                trace.event(
+                    "llm.stream.progress",
+                    serde_json::json!({
+                        "turn": turn,
+                        "llm_call_depth": depth,
+                        "provider": frame.provider,
+                        "frame_index": frame.frame_index,
+                        "done": frame.done,
+                        "content_chars": frame.content_chars,
+                        "thinking_chars": frame.thinking_chars,
+                        "tool_call_count": frame.tool_call_count,
+                        "accumulated_tool_call_count": frame.accumulated_tool_call_count,
+                        "stream_progress_frame_count": progress.turn.progress_frames,
+                        "call_stream_progress_frame_count": progress.progress_frames,
+                        "tool_call_progress_frame_count": progress.turn.tool_call_progress_frames,
+                        "call_tool_call_progress_frame_count": progress.tool_call_progress_frames,
+                        "progress_state": if frame.done { "DoneFrame" } else { progress.state.as_str() },
+                    }),
+                )?;
+                if decision == StreamDecision::InterruptRepairWithoutContent {
+                    turn_stream.repair_no_content_interrupted = true;
+                    trace.event(
+                        "agent.validation.repair_no_content_interrupted",
+                        serde_json::json!({
+                            "turn": turn,
+                            "llm_call_depth": depth,
+                            "expected_output_tokens": expected_output_tokens,
+                            "progress_frame_limit": REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT,
+                            "call_stream_progress_frame_count": progress.progress_frames,
+                            "call_tool_call_progress_frame_count": progress.tool_call_progress_frames,
+                            "stream_progress_frame_count": progress.turn.progress_frames,
+                            "tool_call_progress_frame_count": progress.turn.tool_call_progress_frames,
+                            "turn_content_chars": progress.turn.content_chars,
+                            "call_content_chars": content.len(),
+                            "turn_thinking_chars": progress.turn.thinking_chars,
+                            "call_thinking_chars": progress.thinking_chars,
+                            "validation_repair_active": validation_repair_active,
+                        }),
+                    )?;
+                    interrupted = true;
+                    break;
+                }
+            }
+            Ok(StreamChunk::Metrics(metrics)) => {
+                terminal_metrics = Some(metrics.clone());
+                last_observable_progress = Instant::now();
+                let decision =
+                    progress.observe_metrics(metrics.eval_count.unwrap_or_default() as usize);
+                trace.event(
+                    "llm.stream.metrics",
+                    serde_json::json!({
+                        "turn": turn,
+                        "llm_call_depth": depth,
+                        "provider": &metrics.provider,
+                        "total_duration_ns": metrics.total_duration_ns,
+                        "load_duration_ns": metrics.load_duration_ns,
+                        "prompt_eval_count": metrics.prompt_eval_count,
+                        "prompt_eval_duration_ns": metrics.prompt_eval_duration_ns,
+                        "eval_count": metrics.eval_count,
+                        "eval_duration_ns": metrics.eval_duration_ns,
+                        "tokens_per_second": metrics.tokens_per_second,
+                        "packet_type": packet_type,
+                        "expected_output_tokens": expected_output_tokens,
+                        "context_band": call.pressure_band,
+                        "turn_thinking_chars": progress.turn.thinking_chars,
+                        "call_thinking_chars": progress.thinking_chars,
+                    }),
+                )?;
+                if let Some(sample) =
+                    throughput_sample(context.request, call, &metrics, progress_source.now())
+                {
+                    progress_source.append_throughput_sample(&sample)?;
+                    trace.event("llm.throughput.sample", &sample)?;
+                }
+                if decision == StreamDecision::HardStopNoContent {
+                    let no_content_tokens = progress.turn.no_content_segment_tokens;
+                    trace.event(
+                        "llm.no_content_stream.hard_failed",
+                        serde_json::json!({
+                            "turn": turn,
+                            "llm_call_depth": depth,
+                            "observed_output_tokens_without_assistant_content": no_content_tokens,
+                            "expected_output_tokens": expected_output_tokens,
+                            "multiplier": NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER,
+                            "limit": limits.no_assistant_content_tokens(),
+                            "turn_content_chars": progress.turn.content_chars,
+                            "call_content_chars": content.len(),
+                            "turn_thinking_chars": progress.turn.thinking_chars,
+                            "call_thinking_chars": progress.thinking_chars,
+                            "tool_call_progress_frame_count": progress.turn.tool_call_progress_frames,
+                            "stream_progress_frame_count": progress.turn.progress_frames,
+                        }),
+                    )?;
+                    return Err(hard_stop_error(
+                        HardStopCause::NoContentStream,
+                        format!(
+                            "no assistant content after {no_content_tokens} observed output tokens since the latest content or tool call; expected output budget was {expected_output_tokens}"
+                        ),
+                    ));
+                }
+            }
+            Err(error) => {
+                let output_limit = crate::completion_failure::OutputLimit::from_error(
+                    &error,
+                    completion_config.max_tokens,
+                );
+                if let Some(limit) = &output_limit {
+                    let _ = trace.event("llm.completion.output_limit", limit);
+                }
+                let _ = trace.event(
+                    "agent.stream.failed",
+                    serde_json::json!({
+                        "turn": turn,
+                        "llm_call_depth": depth,
+                        "chunks": progress.turn.content_chunks,
+                        "chars": progress.turn.content_chars,
+                        "error": error.to_string(),
+                    }),
+                );
+                let error = anyhow::Error::new(error);
+                return Err(match output_limit {
+                    Some(limit) => error.context(limit),
+                    None => error,
+                });
+            }
+        }
+    }
+    drop(stream);
+    turn_stream.totals = progress.turn;
+    let timing = terminal_metrics.as_ref();
+    if let Some(residency) = trace.residency() {
+        residency.reference_text(trace, &content, turn)?;
+    }
+
+    trace.event(
+        "llm.context_assembly.response",
+        serde_json::json!({
+            "turn": turn,
+            "llm_call_depth": depth,
+            "duration_ms": started.elapsed().as_millis(),
+            "time_to_first_token_ms": timing.and_then(|metrics| metrics.time_to_first_token_ms),
+            "first_token_kind": timing.and_then(|metrics| metrics.first_token_kind.as_deref()),
+            "request_duration_ms": timing.and_then(|metrics| metrics.request_duration_ms),
+            "content_chars": content.len(),
+            "content_estimated_tokens": estimate_tokens(content.len()),
+            "thinking_chars": progress.thinking_chars,
+            "turn_thinking_chars": progress.turn.thinking_chars,
+            "thinking_chunk_count": progress.thinking_chunks,
+            "stream_progress_frame_count": progress.turn.progress_frames,
+            "call_stream_progress_frame_count": progress.progress_frames,
+            "tool_call_progress_frame_count": progress.turn.tool_call_progress_frames,
+            "call_tool_call_progress_frame_count": progress.tool_call_progress_frames,
+            "final_progress_state": progress.state.as_str(),
+            "tool_call_count": tool_calls.len(),
+            "tool_call_names": tool_calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
+        }),
+    )?;
+    Ok(CallOutcome {
+        content,
+        reasoning,
+        tool_calls,
+        interrupted,
+    })
+}
+
+/// Run the tools one response asked for and append the request, each result
+/// and any nested guidance to the messages.
+async fn run_tool_round<G: LlmGateway + ?Sized>(
+    context: &StreamContext<'_, G>,
+    depth: usize,
+    tools: &[Box<dyn LlmTool>],
+    outcome: CallOutcome,
+    messages: &mut Vec<LlmMessage>,
+    rounds: &mut ToolRoundState<'_>,
+    inspections: &mut InspectionLoopTracker,
+) -> Result<()> {
+    let StreamResponseRequest {
+        trace,
+        turn,
+        requested_validation_commands,
+        nested_guidance,
+        ..
+    } = *context.request;
+    let StreamContext {
+        profile,
+        correlation_id,
+        ..
+    } = context;
+    let CallOutcome {
+        content,
+        reasoning,
+        tool_calls,
+        interrupted,
+    } = outcome;
+    let assistant_message = LlmMessage {
+        role: MessageRole::Assistant,
+        content: Some(content),
+        tool_calls: Some(tool_calls.clone()),
+        image_paths: None,
+        reasoning_content: (!interrupted && !reasoning.is_empty()).then_some(reasoning),
+        native_items: None,
+    };
+    let assistant_chars = message_chars(&assistant_message);
+    messages.push(assistant_message);
+    trace.event(
+        "llm.context_assembly.appended",
+        serde_json::json!({
+            "turn": turn,
+            "llm_call_depth": depth,
+            "component": "assistant_tool_request",
+            "reason": "retained model tool request so the next LLM call can see which tools were requested",
+            "message_chars": assistant_chars,
+            "estimated_tokens": estimate_tokens(assistant_chars),
+            "message_count_after_append": messages.len(),
+        }),
+    )?;
+
+    let mut atomic_line_range_results =
+        run_response_atomic_line_mutation_batches(&tool_calls, tools, correlation_id).await;
+    rounds.begin_round();
+    for (call_index, call) in tool_calls.iter().enumerate() {
+        let tool_result = match atomic_line_range_results.remove(&call_index) {
+            Some(result) => result,
+            None => run_tool_call(call, tools, correlation_id).await,
+        };
+        let tool_message = LlmMessage {
+            role: MessageRole::Tool,
+            content: Some(tool_result.content.clone()),
+            tool_calls: Some(vec![call.clone()]),
+            image_paths: None,
+            reasoning_content: None,
+            native_items: None,
+        };
+        let tool_message_chars = message_chars(&tool_message);
+        messages.push(tool_message);
+        trace.event(
+            "llm.context_assembly.appended",
+            serde_json::json!({
+                "turn": turn,
+                "llm_call_depth": depth,
+                "component": "tool_result",
+                "reason": "retained raw tool result for the next in-turn LLM call",
+                "tool_call_id": &call.id,
+                "tool_name": &call.name,
+                "ok": tool_result.ok,
+                "duration_ms": tool_result.duration_ms,
+                "content_chars": tool_result.content.len(),
+                "content_estimated_tokens": estimate_tokens(tool_result.content.len()),
+                "message_chars": tool_message_chars,
+                "estimated_tokens": estimate_tokens(tool_message_chars),
+                "message_count_after_append": messages.len(),
+            }),
+        )?;
+        trace.tool_finished(call, tool_result.ok, &tool_result.content);
+        if let Some(decision) = inspections.observe(turn, depth, call, &tool_result, *profile) {
+            trace.event("agent.inspection_loop.hard_failed", &decision)?;
+            return Err(hard_stop_error(
+                HardStopCause::InspectionLoop,
+                inspection_loop_failure_summary(&decision),
+            ));
+        }
+        let observation = rounds.observe(ToolResultFacts {
+            result: &tool_result,
+            source_edit: is_meaningful_source_edit(call, &tool_result, *profile),
+            declared_probe: call.name == "execute_probe",
+        });
+        if let Some(ledger_observation) = &observation.ledger {
+            trace.event(
+                "agent.validation.ledger_observed",
+                serde_json::json!({
+                    "turn": turn,
+                    "llm_call_depth": depth,
+                    "tool_call_id": &call.id,
+                    "tool_name": &call.name,
+                    "observation": ledger_observation,
+                    "ledger": rounds.ledger(),
+                }),
+            )?;
+        }
+        if observation.handoff_required {
+            trace.event(
+                "agent.validation.constrained_handoff_required",
+                serde_json::json!({
+                    "turn": turn,
+                    "llm_call_depth": depth,
+                    "tool_call_id": &call.id,
+                    "tool_name": &call.name,
+                    "next_policy": "end_in_flight_turn_and_prompt_repair",
+                }),
+            )?;
+        }
+        if let Some(validation) = &observation.ending_validation {
+            trace.event(
+                "agent.validation.success_terminal_prompted",
+                serde_json::json!({
+                    "turn": turn,
+                    "llm_call_depth": depth,
+                    "tool_call_id": &call.id,
+                    "tool_name": &call.name,
+                    "validation": validation,
+                    "requested_validation_commands": requested_validation_commands,
+                    "scope": "in_turn",
+                }),
+            )?;
+            messages.push(LlmMessage::user(successful_validation_reply_prompt(
+                validation, trace,
+            )));
+        }
+    }
+    if let Some(nested) = nested_guidance {
+        let arguments: Vec<_> = tool_calls.iter().map(|call| &call.arguments).collect();
+        if let Some(residency) = trace.residency() {
+            residency.reference_tool_calls(trace, &arguments, turn)?;
+        }
+        for file in nested.take_for(&arguments) {
+            let message = crate::guidance::nested_message(&file);
+            trace.event(
+                "context.guidance.nested_injected",
+                serde_json::json!({
+                    "turn": turn,
+                    "llm_call_depth": depth,
+                    "path": &file.shown,
+                    "applies_to": match &file.scope {
+                        crate::guidance::Scope::Nested { directory } => directory.as_str(),
+                        _ => ".",
+                    },
+                    "sha256": &file.sha256,
+                    "chars": message.chars().count(),
+                }),
+            )?;
+            if let Some(residency) = trace.residency() {
+                residency.activate_nested(trace, &file, &message, turn)?;
+            }
+            messages.push(LlmMessage::user(message));
+        }
+    }
+    trace.conversation_checkpoint(messages);
+    Ok(())
+}
+
+fn stream_correlation_id(turn: usize, now: chrono::DateTime<chrono::Utc>) -> String {
+    format!("harness-turn-{turn}-{}", now.timestamp_millis())
 }
 
 fn tool_result_requires_repair(result: &ToolCallRunResult) -> bool {
@@ -3796,36 +3313,6 @@ struct ModelProgressProjection {
     sample_count: usize,
     expected_max_seconds: f64,
     allowed_seconds: f64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ModelProgressState {
-    WaitingForFirstToken,
-    Generating,
-    GeneratingToolCall,
-    ProgressUnknown,
-    PossiblyStalled,
-    Stalled,
-}
-
-impl ModelProgressState {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::WaitingForFirstToken => "WaitingForFirstToken",
-            Self::Generating => "Generating",
-            Self::GeneratingToolCall => "GeneratingToolCall",
-            Self::ProgressUnknown => "ProgressUnknown",
-            Self::PossiblyStalled => "PossiblyStalled",
-            Self::Stalled => "Stalled",
-        }
-    }
-
-    fn has_progress_evidence(self) -> bool {
-        matches!(
-            self,
-            Self::Generating | Self::GeneratingToolCall | Self::ProgressUnknown
-        )
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4163,15 +3650,11 @@ fn context_assembly_ledger(input: ContextAssemblyInput<'_>) -> ContextAssemblyLe
     }
 }
 
+/// How long a call may take, from samples that already match it.
 fn model_progress_projection(
-    provider: Provider,
-    model: &str,
+    samples: &[ThroughputSample],
     expected_output_tokens: usize,
-    context_band: &str,
-    throughput_registry_path: &Path,
 ) -> ModelProgressProjection {
-    let samples =
-        load_matching_throughput_samples(throughput_registry_path, provider, model, context_band);
     let conservative_tokens_per_second = percentile(
         samples
             .iter()
@@ -5519,45 +5002,6 @@ fn is_failed_validation_tool_result(content: &str) -> bool {
         && content.contains("\"repair_required\"")
 }
 
-fn classify_model_progress(
-    latest_visible_state: ModelProgressState,
-    elapsed: Duration,
-    since_observable_progress: Duration,
-    allowed_seconds: f64,
-    runner_activity: Option<&RunnerActivitySample>,
-    stalled_candidate_checks: usize,
-) -> ModelProgressState {
-    if runner_activity.is_some_and(RunnerActivitySample::has_activity_evidence) {
-        return match latest_visible_state {
-            ModelProgressState::Generating | ModelProgressState::GeneratingToolCall => {
-                latest_visible_state
-            }
-            _ => ModelProgressState::ProgressUnknown,
-        };
-    }
-
-    if elapsed.as_secs_f64() <= allowed_seconds {
-        return latest_visible_state;
-    }
-
-    if latest_visible_state.has_progress_evidence()
-        && since_observable_progress.as_secs_f64()
-            <= DEFAULT_PROGRESS_STATUS_INTERVAL_SECONDS as f64
-    {
-        return latest_visible_state;
-    }
-
-    if !runner_activity.is_some_and(RunnerActivitySample::has_inactivity_evidence) {
-        return ModelProgressState::ProgressUnknown;
-    }
-
-    if stalled_candidate_checks + 1 >= STALLED_CONFIRMATION_CHECKS {
-        ModelProgressState::Stalled
-    } else {
-        ModelProgressState::PossiblyStalled
-    }
-}
-
 fn progress_status_interval() -> Duration {
     std::env::var("HARNESS_PROGRESS_STATUS_INTERVAL_SECONDS")
         .ok()
@@ -5734,25 +5178,22 @@ fn normalize_utilization_percent(value: f64) -> Option<f64> {
     }
 }
 
-fn throughput_sample(
-    model: &str,
-    packet_type: &str,
-    expected_output_tokens: usize,
-    context_band: &str,
-    turn: usize,
-    llm_call_depth: usize,
+fn throughput_sample<G: LlmGateway + ?Sized>(
+    request: &StreamResponseRequest<'_, G>,
+    call: &ModelCall<'_>,
     metrics: &StreamMetrics,
+    timestamp: chrono::DateTime<chrono::Utc>,
 ) -> Option<ThroughputSample> {
     Some(ThroughputSample {
-        timestamp: chrono::Utc::now(),
-        model: model.to_string(),
+        timestamp,
+        model: request.model.to_string(),
         provider: metrics.provider.clone(),
         host_signature: host_signature(),
-        context_band: context_band.to_string(),
-        packet_type: packet_type.to_string(),
-        expected_output_tokens,
-        turn,
-        llm_call_depth,
+        context_band: call.pressure_band.to_string(),
+        packet_type: request.packet_type.to_string(),
+        expected_output_tokens: request.limits.expected_output_tokens,
+        turn: request.turn,
+        llm_call_depth: call.depth,
         prompt_eval_count: metrics.prompt_eval_count,
         prompt_eval_duration_ns: metrics.prompt_eval_duration_ns,
         eval_count: metrics.eval_count?,
@@ -5773,19 +5214,29 @@ fn append_throughput_sample(path: &Path, sample: &ThroughputSample) -> Result<()
     Ok(())
 }
 
-fn load_matching_throughput_samples(
-    path: &Path,
+fn read_throughput_samples(path: &Path) -> Vec<ThroughputSample> {
+    std::fs::read_to_string(path)
+        .map(|content| parse_throughput_samples(&content))
+        .unwrap_or_default()
+}
+
+/// The samples in registry text, skipping lines that do not parse.
+fn parse_throughput_samples(content: &str) -> Vec<ThroughputSample> {
+    content
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn matching_throughput_samples(
+    samples: Vec<ThroughputSample>,
     provider: Provider,
     model: &str,
     context_band: &str,
+    host_signature: &str,
 ) -> Vec<ThroughputSample> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let host_signature = host_signature();
-    content
-        .lines()
-        .filter_map(|line| serde_json::from_str::<ThroughputSample>(line).ok())
+    samples
+        .into_iter()
         .filter(|sample| {
             sample.model == model
                 && sample.provider == provider.as_str()
@@ -6137,11 +5588,6 @@ fn action_intent_signal_for_profile(
             .iter()
             .any(|phrase| text.contains(phrase));
     intent && action
-}
-
-#[cfg(test)]
-fn action_intent_signal(thinking: &str) -> bool {
-    action_intent_signal_for_profile(thinking, crate::profile::default_profile())
 }
 
 fn push_bounded_buffer(buffer: &mut String, chunk: &str, max_chars: usize) {
@@ -6576,20 +6022,6 @@ fn action_boundary_interrupt_prompt_text(
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EmptyResponseDecision {
-    escalation_required: bool,
-    prompt: String,
-}
-
-#[cfg(test)]
-fn empty_response_decision(consecutive_empty_responses: usize) -> EmptyResponseDecision {
-    EmptyResponseDecision {
-        escalation_required: consecutive_empty_responses >= EMPTY_RESPONSE_ESCALATION_TURNS,
-        prompt: empty_response_prompt(consecutive_empty_responses),
-    }
-}
-
 fn validation_repair_prompt_for_profile(
     repair: &ValidationRepairSnapshot,
     profile: &dyn crate::profile::DomainProfile,
@@ -6633,11 +6065,6 @@ fn validation_repair_action_only_prompt(
         failure_details = failure_details,
         repair_ladder_suffix = profile.repair_ladder_suffix(),
     )
-}
-
-#[cfg(test)]
-fn validation_repair_prompt(repair: &ValidationRepairSnapshot) -> String {
-    validation_repair_prompt_for_profile(repair, crate::profile::default_profile())
 }
 
 fn validation_repair_no_action_prompt(decision: &RepairNoActionDecision) -> String {
@@ -6692,6 +6119,9 @@ fn repair_detail_text(repair: &ValidationRepairSnapshot) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::stream_policy::{
+        ACTION_BOUNDARY_INTENT_HIT_GAP_TOKENS, STALLED_CONFIRMATION_CHECKS, classify_model_progress,
+    };
     use super::*;
 
     #[test]
@@ -6759,7 +6189,20 @@ mod tests {
             ]
         );
     }
-    use crate::tools::coding_tools;
+    use crate::tools::{ToolSurface, coding_tools};
+
+    fn action_intent_signal(thinking: &str) -> bool {
+        action_intent_signal_for_profile(thinking, crate::profile::default_profile())
+    }
+
+    fn validation_repair_prompt(repair: &ValidationRepairSnapshot) -> String {
+        validation_repair_prompt_for_profile(repair, crate::profile::default_profile())
+    }
+
+    fn is_terminal_response(response: &str) -> bool {
+        crate::runtime::terminal_token(response).is_some()
+    }
+
     use async_trait::async_trait;
     use futures::stream;
     use mojentic::llm::models::LlmGatewayResponse;
@@ -6797,34 +6240,77 @@ mod tests {
         assert_eq!(messages[1].content.as_deref(), Some("old task"));
     }
 
+    /// A `same-model` sample from the `green` band of a host named `host`.
+    fn throughput_record(provider: &str, tokens_per_second: f64) -> ThroughputSample {
+        ThroughputSample {
+            timestamp: chrono::DateTime::UNIX_EPOCH,
+            model: "same-model".into(),
+            provider: provider.into(),
+            host_signature: "host".into(),
+            context_band: "green".into(),
+            packet_type: "narrow-patch".into(),
+            expected_output_tokens: 128,
+            turn: 1,
+            llm_call_depth: 1,
+            prompt_eval_count: None,
+            prompt_eval_duration_ns: None,
+            eval_count: 20,
+            eval_duration_ns: 1_000_000_000,
+            tokens_per_second,
+        }
+    }
+
     #[test]
     fn throughput_lookup_isolates_providers_even_for_the_same_model() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("throughput.jsonl");
-        for (provider, speed) in [("omlx", 10.0), ("ollama", 20.0)] {
-            let sample = ThroughputSample {
-                timestamp: chrono::Utc::now(),
-                model: "same-model".into(),
-                provider: provider.into(),
-                host_signature: host_signature(),
-                context_band: "green".into(),
-                packet_type: "narrow-patch".into(),
-                expected_output_tokens: 128,
-                turn: 1,
-                llm_call_depth: 1,
-                prompt_eval_count: None,
-                prompt_eval_duration_ns: None,
-                eval_count: 20,
-                eval_duration_ns: 1_000_000_000,
-                tokens_per_second: speed,
-            };
-            append_throughput_sample(&path, &sample).unwrap();
-        }
+        let registry = format!(
+            "{}\nnot a sample\n{}\n",
+            serde_json::to_string(&throughput_record("omlx", 10.0)).unwrap(),
+            serde_json::to_string(&throughput_record("ollama", 20.0)).unwrap(),
+        );
         for (provider, speed) in [(Provider::Omlx, 10.0), (Provider::Ollama, 20.0)] {
-            let samples = load_matching_throughput_samples(&path, provider, "same-model", "green");
+            let samples = matching_throughput_samples(
+                parse_throughput_samples(&registry),
+                provider,
+                "same-model",
+                "green",
+                "host",
+            );
             assert_eq!(samples.len(), 1);
             assert_eq!(samples[0].tokens_per_second, speed);
         }
+        for (model, band, host) in [
+            ("other-model", "green", "host"),
+            ("same-model", "red", "host"),
+            ("same-model", "green", "other-host"),
+        ] {
+            assert!(
+                matching_throughput_samples(
+                    parse_throughput_samples(&registry),
+                    Provider::Omlx,
+                    model,
+                    band,
+                    host,
+                )
+                .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn projection_uses_the_slow_end_of_matching_samples_or_the_default_rate() {
+        let samples = [
+            throughput_record("omlx", 40.0),
+            throughput_record("omlx", 20.0),
+        ];
+        let known = model_progress_projection(&samples, 200);
+        assert_eq!(known.conservative_tokens_per_second, 20.0);
+        assert_eq!(known.sample_count, 2);
+        assert_eq!(known.expected_max_seconds, 190.0);
+        assert_eq!(known.allowed_seconds, 380.0);
+
+        let unknown = model_progress_projection(&[], 200);
+        assert_eq!(unknown.conservative_tokens_per_second, 1.0);
+        assert_eq!(unknown.allowed_seconds, 760.0);
     }
 
     #[test]
@@ -8503,67 +7989,45 @@ mod tests {
         assert!(content.contains("\"projected_allowance_exceeded\":true"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stalled_stream_interrupts_after_confirmed_stalled() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
-        let config = CompletionConfig {
-            temperature: Some(0.2),
-            max_tool_iterations: 1,
-            ..Default::default()
-        };
-        let error = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &NeverYieldGateway,
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let error = stream_in_memory(StreamResponseRequest {
             model: "fake-stalled-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
-            tools: &[],
-            completion_config: config,
             context_window_tokens: Some(1_000),
             packet_type: "diagnosis-only",
-            expected_output_tokens: 1,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
-            validation_repair_active: false,
             transcript_policy: TranscriptPolicy::SummarizedTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: Some(ModelProgressProjection {
-                conservative_tokens_per_second: 1000.0,
-                sample_count: 1,
-                expected_max_seconds: 0.01,
-                allowed_seconds: 0.01,
-            }),
-            progress_status_interval_override: Some(Duration::from_millis(50)),
-            runner_activity_override: Some(inactive_runner()),
-            trace: &trace,
-            turn: 1,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            limits: StreamLimits {
+                expected_output_tokens: 1,
+                ..STREAM_LIMITS
+            },
+            ..stream_request(&NeverYieldGateway, &trace, &progress)
         })
         .await
         .unwrap_err();
 
         assert!(error.to_string().contains("interrupted stalled model call"));
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"llm.progress.interrupted\""));
         assert!(content.contains("\"progress_state\":\"Stalled\""));
         assert!(content.contains("\"automatic_interrupt\":true"));
+        // One output token at the default rate allows 362 s. Checks run every
+        // 30 s, so the thirteenth is the first past it and the next confirms.
+        let mut expected = CALL_OPENING.to_vec();
+        expected.extend(["llm.progress.status"; 14]);
+        expected.push("llm.progress.interrupted");
+        assert_eq!(event_kinds(&content), expected);
+        let interrupt = &trace_payloads(&content, "llm.progress.interrupted")[0];
+        assert_eq!(interrupt["elapsed_seconds"], json!(420.0));
+        assert_eq!(interrupt["stalled_candidate_checks"], json!(1));
     }
 
     #[tokio::test]
     async fn stream_response_hard_stops_repeated_pre_validation_reads() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(workspace.join("src")).unwrap();
-        std::fs::write(workspace.join("src/lib.rs"), "fn main() {}\n").unwrap();
-        let trace = Arc::new(TraceRecorder::create(&temp.path().join("traces")).unwrap());
-        let scope = ToolScope::new(workspace, Arc::clone(&trace)).unwrap();
-        let tools = coding_tools(&scope);
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("read_file"))];
         let read_args = HashMap::from([
             ("path".to_string(), json!("src/lib.rs")),
             ("line_start".to_string(), json!(1)),
@@ -8576,37 +8040,11 @@ mod tests {
             vec![tool_call_chunk("read_file", read_args)],
         ]);
 
-        let error = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
+        let error = stream_in_memory(StreamResponseRequest {
             tools: &tools,
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 10,
-                ..Default::default()
-            },
-            context_window_tokens: Some(8_000),
-            packet_type: "multi-file-patch",
-            expected_output_tokens: 4_096,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
-            validation_repair_active: false,
             transcript_policy: TranscriptPolicy::SummarizedTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
-            turn: 1,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            completion_config: stream_config(10),
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap_err();
@@ -8616,108 +8054,67 @@ mod tests {
                 .to_string()
                 .contains("pre-validation inspection loop detected")
         );
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"agent.inspection_loop.hard_failed\""));
         assert!(content.contains("read_file:src/lib.rs:1-20"));
     }
 
     #[tokio::test]
     async fn stream_response_hard_stops_no_content_stream_runaway() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
         let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Metrics(stream_metrics(
             (NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER + 1) as u64,
         ))]]);
 
-        let error = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
-            tools: &[],
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 1,
-                ..Default::default()
+        let error = stream_in_memory(StreamResponseRequest {
+            limits: StreamLimits {
+                expected_output_tokens: 1,
+                ..STREAM_LIMITS
             },
-            context_window_tokens: Some(8_000),
-            packet_type: "multi-file-patch",
-            expected_output_tokens: 1,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
-            validation_repair_active: false,
-            transcript_policy: TranscriptPolicy::FullTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
-            turn: 1,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap_err();
 
         assert!(error.to_string().contains("no assistant content"));
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"llm.no_content_stream.hard_failed\""));
     }
 
     #[tokio::test]
     async fn stream_response_transitions_thinking_only_stream_to_action_turn() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
         let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Thinking(
             "I am planning concrete edits but not emitting a tool call.".to_string(),
         )]]);
 
-        let result = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
-            tools: &[],
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 1,
-                ..Default::default()
+        let result = stream_in_memory(StreamResponseRequest {
+            limits: StreamLimits {
+                max_thinking_only_tokens: 1,
+                ..STREAM_LIMITS
             },
-            context_window_tokens: Some(8_000),
-            packet_type: "multi-file-patch",
-            expected_output_tokens: 4_096,
-            max_thinking_only_tokens: 1,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
-            validation_repair_active: false,
-            transcript_policy: TranscriptPolicy::FullTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
-            turn: 1,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap();
 
         assert!(result.response.is_empty());
         assert!(result.thinking_chars > 0);
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"llm.stream.thinking\""));
         assert!(content.contains("\"kind\":\"llm.thinking_only_stream.action_transitioned\""));
         assert!(content.contains("\"next_policy\":\"action_only_turn\""));
+        assert_eq!(
+            event_kinds(&content),
+            stream_events(&[
+                "llm.stream.thinking",
+                "llm.thinking_only_stream.action_transitioned",
+                "llm.context_assembly.response",
+                "agent.stream.finished",
+            ])
+        );
         assert!(content.contains("\"max_thinking_only_tokens\":1"));
         assert!(content.contains("\"content_chars\":0"));
         assert!(content.contains("\"tool_call_count\":0"));
@@ -8725,45 +8122,20 @@ mod tests {
 
     #[tokio::test]
     async fn stream_response_interrupts_pre_validation_action_boundary() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
         let gateway = ScriptedGateway::new(vec![vec![
             StreamChunk::Thinking("Let me write the first file. ".to_string()),
             StreamChunk::Thinking("x".repeat(ACTION_BOUNDARY_INTENT_HIT_GAP_TOKENS * 4)),
             StreamChunk::Thinking("I will use write_file for src/lib.rs. ".to_string()),
         ]]);
 
-        let result = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
-            tools: &[],
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 1,
-                ..Default::default()
+        let result = stream_in_memory(StreamResponseRequest {
+            limits: StreamLimits {
+                action_boundary_interrupt_tokens: 1,
+                ..STREAM_LIMITS
             },
-            context_window_tokens: Some(8_000),
-            packet_type: "multi-file-patch",
-            expected_output_tokens: 4_096,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 1,
-            reasoning_checkpoint_tokens: 0,
-            validation_repair_active: false,
-            transcript_policy: TranscriptPolicy::FullTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
-            turn: 1,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap();
@@ -8771,16 +8143,26 @@ mod tests {
         assert_eq!(result.response, "");
         assert!(result.action_boundary_interrupted.is_some());
         assert!(!result.repair_no_content_interrupted);
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"agent.action_boundary.interrupted\""));
         assert!(content.contains("\"action_intent_hits\":2"));
         assert!(!content.contains("\"kind\":\"llm.thinking_only_stream.hard_failed\""));
+        assert_eq!(
+            event_kinds(&content),
+            stream_events(&[
+                "llm.stream.thinking",
+                "llm.stream.thinking",
+                "agent.action_boundary.interrupted",
+                "llm.context_assembly.response",
+                "agent.stream.finished",
+            ])
+        );
     }
 
     #[tokio::test]
     async fn stream_response_detects_action_boundary_across_split_thinking_chunks() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
         let gateway = ScriptedGateway::new(vec![vec![
             StreamChunk::Thinking("I".to_string()),
             StreamChunk::Thinking("'m".to_string()),
@@ -8792,94 +8174,46 @@ mod tests {
             StreamChunk::Thinking(" before calling write_file.".to_string()),
         ]]);
 
-        let result = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
-            tools: &[],
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 1,
-                ..Default::default()
+        let result = stream_in_memory(StreamResponseRequest {
+            limits: StreamLimits {
+                action_boundary_interrupt_tokens: 1,
+                ..STREAM_LIMITS
             },
-            context_window_tokens: Some(8_000),
-            packet_type: "multi-file-patch",
-            expected_output_tokens: 4_096,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 1,
-            reasoning_checkpoint_tokens: 0,
-            validation_repair_active: false,
-            transcript_policy: TranscriptPolicy::FullTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
-            turn: 1,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap();
 
         assert_eq!(result.response, "");
         assert!(result.action_boundary_interrupted.is_some());
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"agent.action_boundary.interrupted\""));
         assert!(content.contains("\"action_intent_hits\":2"));
     }
 
     #[tokio::test]
     async fn stream_response_interrupts_validation_repair_thinking_exit() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
         let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Thinking(
             "I am still considering the same repair without choosing a patch or probe.".to_string(),
         )]]);
 
-        let result = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
-            tools: &[],
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 1,
-                ..Default::default()
-            },
-            context_window_tokens: Some(8_000),
-            packet_type: "multi-file-patch",
-            expected_output_tokens: 4_096,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 1,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
+        let result = stream_in_memory(StreamResponseRequest {
             validation_repair_active: true,
-            transcript_policy: TranscriptPolicy::FullTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
             turn: 5,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            limits: StreamLimits {
+                repair_exit_thinking_tokens: 1,
+                ..STREAM_LIMITS
+            },
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap();
 
         assert_eq!(result.response, "");
         assert!(result.repair_no_content_interrupted);
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"agent.validation.repair_exit_interrupted\""));
         assert!(content.contains("\"repair_exit_thinking_tokens\":1"));
         let provider_requests = trace_payloads(
@@ -8903,51 +8237,24 @@ mod tests {
 
     #[tokio::test]
     async fn stream_response_interrupts_validation_repair_no_content_progress() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
         let progress_frames = (0..REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT)
             .map(|index| StreamChunk::Progress(stream_progress(index, 0, 0, 0)))
             .collect::<Vec<_>>();
         let gateway = ScriptedGateway::new(vec![progress_frames]);
 
-        let result = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
-            tools: &[],
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 1,
-                ..Default::default()
-            },
-            context_window_tokens: Some(8_000),
-            packet_type: "multi-file-patch",
-            expected_output_tokens: 4_096,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
+        let result = stream_in_memory(StreamResponseRequest {
             validation_repair_active: true,
-            transcript_policy: TranscriptPolicy::FullTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
             turn: 5,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap();
 
         assert_eq!(result.response, "");
         assert!(result.repair_no_content_interrupted);
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"agent.validation.repair_no_content_interrupted\""));
         assert!(content.contains("\"validation_repair_active\":true"));
         assert!(content.contains("\"call_stream_progress_frame_count\":1024"));
@@ -8956,9 +8263,9 @@ mod tests {
 
     #[tokio::test]
     async fn stream_response_hard_stops_validation_repair_at_depth_limit() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
-        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool)];
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("echo"))];
         let gateway = ScriptedGateway::new(
             (0..MAX_VALIDATION_REPAIR_LLM_CALL_DEPTH)
                 .map(|index| {
@@ -8970,37 +8277,14 @@ mod tests {
                 .collect(),
         );
 
-        let result = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
+        let result = stream_in_memory(StreamResponseRequest {
             tools: &tools,
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: MAX_VALIDATION_REPAIR_LLM_CALL_DEPTH + 5,
-                ..Default::default()
-            },
             context_window_tokens: Some(131_072),
-            packet_type: "multi-file-patch",
-            expected_output_tokens: 4_096,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
             validation_repair_active: true,
             transcript_policy: TranscriptPolicy::SummarizedTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
             turn: 5,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            completion_config: stream_config(MAX_VALIDATION_REPAIR_LLM_CALL_DEPTH + 5),
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap();
@@ -9014,52 +8298,28 @@ mod tests {
             decision.llm_call_depth,
             MAX_VALIDATION_REPAIR_LLM_CALL_DEPTH
         );
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"agent.validation.repair_depth_hard_failed\""));
         assert!(content.contains("\"reason\":\"max_llm_call_depth\""));
     }
 
     #[tokio::test]
     async fn stream_response_hard_stops_validation_repair_red_context_after_action() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
-        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool)];
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("echo"))];
         let gateway = ScriptedGateway::new(vec![vec![tool_call_chunk(
             "echo",
             HashMap::from([("value".to_string(), json!("large enough"))]),
         )]]);
 
-        let result = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
+        let result = stream_in_memory(StreamResponseRequest {
             tools: &tools,
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 5,
-                ..Default::default()
-            },
             context_window_tokens: Some(1),
-            packet_type: "multi-file-patch",
-            expected_output_tokens: 4_096,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
             validation_repair_active: true,
-            transcript_policy: TranscriptPolicy::FullTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
             turn: 6,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            completion_config: stream_config(5),
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap();
@@ -9071,16 +8331,16 @@ mod tests {
         ));
         assert_eq!(decision.llm_call_depth, 1);
         assert_eq!(decision.pressure_band, "red");
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"agent.validation.repair_depth_hard_failed\""));
         assert!(content.contains("\"reason\":\"red_context_after_repair_action\""));
     }
 
     #[tokio::test]
     async fn stream_response_hard_stops_later_no_content_segment_after_tool_work() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
-        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool)];
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("echo"))];
         let gateway = ScriptedGateway::new(vec![
             vec![
                 StreamChunk::Content("I will inspect first.".to_string()),
@@ -9091,37 +8351,14 @@ mod tests {
             ))],
         ]);
 
-        let error = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
-            messages: &[LlmMessage::system("system"), LlmMessage::user("task")],
+        let error = stream_in_memory(StreamResponseRequest {
             tools: &tools,
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 5,
-                ..Default::default()
+            completion_config: stream_config(5),
+            limits: StreamLimits {
+                expected_output_tokens: 1,
+                ..STREAM_LIMITS
             },
-            context_window_tokens: Some(8_000),
-            packet_type: "multi-file-patch",
-            expected_output_tokens: 1,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
-            validation_repair_active: false,
-            transcript_policy: TranscriptPolicy::FullTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
-            turn: 1,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap_err();
@@ -9131,7 +8368,7 @@ mod tests {
                 .to_string()
                 .contains("since the latest content or tool call")
         );
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"llm.no_content_stream.hard_failed\""));
         assert!(content.contains("\"turn_content_chars\":21"));
         assert!(content.contains("\"call_content_chars\":0"));
@@ -9180,48 +8417,28 @@ mod tests {
 
     #[tokio::test]
     async fn stream_response_traces_exact_provider_request_beside_context_ledger() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
         let gateway = FakeToolGateway;
-        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool)];
+        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("echo"))];
         let messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
-        let config = CompletionConfig {
-            temperature: Some(0.2),
-            max_tool_iterations: 5,
-            ..Default::default()
-        };
 
-        let result = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
+        let result = stream_in_memory(StreamResponseRequest {
             messages: &messages,
             tools: &tools,
-            completion_config: config,
             context_window_tokens: Some(1_000),
             packet_type: "narrow-patch",
-            expected_output_tokens: 2_048,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
-            validation_repair_active: false,
             transcript_policy: TranscriptPolicy::SummarizedTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
-            turn: 1,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            completion_config: stream_config(5),
+            limits: StreamLimits {
+                expected_output_tokens: 2_048,
+                ..STREAM_LIMITS
+            },
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap();
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
 
         assert_eq!(result.response, "DONE");
         assert!(
@@ -9274,43 +8491,24 @@ mod tests {
 
     #[tokio::test]
     async fn stream_response_returns_tool_transcript_for_tool_only_turn() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
         let gateway = ToolOnlyGateway;
-        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool)];
+        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("echo"))];
         let messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
 
-        let result = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
+        let result = stream_in_memory(StreamResponseRequest {
             messages: &messages,
             tools: &tools,
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 5,
-                ..Default::default()
-            },
             context_window_tokens: Some(1_000),
             packet_type: "narrow-patch",
-            expected_output_tokens: 2_048,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
-            validation_repair_active: false,
             transcript_policy: TranscriptPolicy::SummarizedTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
-            turn: 1,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            completion_config: stream_config(5),
+            limits: StreamLimits {
+                expected_output_tokens: 2_048,
+                ..STREAM_LIMITS
+            },
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap();
@@ -9330,47 +8528,46 @@ mod tests {
 
     #[tokio::test]
     async fn stream_response_preserves_call_boundary_before_final_status() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
         let gateway = ContentThenToolGateway;
-        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool)];
+        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("echo"))];
         let messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
 
-        let result = stream_response(StreamResponseRequest {
-            provider: Provider::Omlx,
-            gateway: &gateway,
-            model: "fake-model",
+        let result = stream_in_memory(StreamResponseRequest {
             messages: &messages,
             tools: &tools,
-            completion_config: CompletionConfig {
-                temperature: Some(0.2),
-                max_tool_iterations: 5,
-                ..Default::default()
-            },
             context_window_tokens: Some(1_000),
             packet_type: "narrow-patch",
-            expected_output_tokens: 2_048,
-            max_thinking_only_tokens: usize::MAX,
-            repair_exit_thinking_tokens: 16_384,
-            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
-            action_boundary_interrupt_tokens: 0,
-            reasoning_checkpoint_tokens: 0,
-            validation_repair_active: false,
             transcript_policy: TranscriptPolicy::SummarizedTranscript,
-            throughput_registry_path: temp.path().join("model-throughput.jsonl"),
-            progress_projection_override: None,
-            progress_status_interval_override: None,
-            runner_activity_override: None,
-            trace: &trace,
-            turn: 1,
-            requested_validation_commands: &[],
-            requested_validation_pending_after_write: false,
-            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
-            nested_guidance: None,
+            completion_config: stream_config(5),
+            limits: StreamLimits {
+                expected_output_tokens: 2_048,
+                ..STREAM_LIMITS
+            },
+            ..stream_request(&gateway, &trace, &progress)
         })
         .await
         .unwrap();
 
+        assert_eq!(
+            event_kinds(&trace.recorded_jsonl()),
+            stream_events(&[
+                "agent.stream.chunk",
+                "llm.stream.tool_calls_completed",
+                "llm.response.tool_call.normalized",
+                "llm.context_assembly.response",
+                "llm.context_assembly.appended",
+                "llm.context_assembly.appended",
+                "llm.context_assembly.ledger",
+                "llm.stream.projection",
+                "llm.progress.status",
+                "llm.provider_request.assembled",
+                "agent.stream.chunk",
+                "llm.context_assembly.response",
+                "agent.stream.finished",
+            ])
+        );
         assert_eq!(result.response, "Validation passed: ok\nDONE");
         assert!(is_terminal_response(&result.response));
     }
@@ -9401,30 +8598,34 @@ mod tests {
 
     #[test]
     fn validation_repair_prompt_is_skipped_for_terminal_status() {
-        let repair = ValidationRepairSnapshot {
-            active: true,
-            command: "cargo clippy --all-targets".to_string(),
-            command_family: "cargo clippy".to_string(),
-            status: Some(101),
-            failure_text: "warning: length comparison to zero".to_string(),
-            failure_details: Vec::new(),
-            repeated_command_family_count: 1,
-            repeated_failure_summary_count: 1,
+        let requested = RequestedValidationLedger::new(Vec::new());
+        let decide = |response| {
+            decide_completion(&CompletionFacts {
+                response,
+                conversational: false,
+                stash: None,
+                validation_required_after_write: false,
+                probes_satisfied: true,
+                requested_validation: &requested,
+                acceptance: None,
+                repair_active: true,
+                validation_passed: false,
+            })
         };
-        let policy = repair_policy_snapshot(3, 3, Some(repair), BTreeMap::new());
 
-        assert!(!should_prompt_validation_repair(
-            &policy,
-            "All validation passed.\nDONE"
-        ));
-        assert!(!should_prompt_validation_repair(
-            &policy,
-            "FAIL dependency unavailable"
-        ));
-        assert!(should_prompt_validation_repair(
-            &policy,
-            "I will inspect the failing clippy warning."
-        ));
+        for terminal in [
+            "All validation passed.\nDONE",
+            "FAIL dependency unavailable",
+        ] {
+            assert!(matches!(
+                decide(terminal),
+                CompletionDecision::Finish { .. }
+            ));
+        }
+        assert_eq!(
+            decide("I will inspect the failing clippy warning."),
+            CompletionDecision::PromptRepair
+        );
     }
 
     #[test]
@@ -9562,15 +8763,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_response_decision_escalates_after_repeated_true_empty_turns() {
-        let first = empty_response_decision(1);
-        let third = empty_response_decision(EMPTY_RESPONSE_ESCALATION_TURNS);
-
-        assert!(!first.escalation_required);
-        assert!(first.prompt.contains("previous turn ended"));
-        assert!(third.escalation_required);
-        assert!(third.prompt.contains("Empty-response escalation is active"));
-        assert!(third.prompt.contains("one bounded step"));
+    fn empty_response_prompt_escalates_after_repeated_true_empty_turns() {
+        assert!(empty_response_prompt(1).contains("previous turn ended"));
+        let third = empty_response_prompt(EMPTY_RESPONSE_ESCALATION_TURNS);
+        assert!(third.contains("Empty-response escalation is active"));
+        assert!(third.contains("one bounded step"));
     }
 
     #[test]
@@ -11889,6 +11086,131 @@ mod tests {
         }
     }
 
+    /// Progress evidence held in memory: no registry file, processes or clock.
+    struct FakeProgress {
+        samples: StdMutex<Vec<ThroughputSample>>,
+        activity: RunnerActivitySample,
+        now: chrono::DateTime<chrono::Utc>,
+    }
+
+    impl Default for FakeProgress {
+        fn default() -> Self {
+            Self {
+                samples: StdMutex::new(Vec::new()),
+                activity: inactive_runner(),
+                now: chrono::DateTime::UNIX_EPOCH,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ProgressSource for FakeProgress {
+        fn throughput_samples(&self) -> Vec<ThroughputSample> {
+            self.samples.lock().unwrap().clone()
+        }
+
+        fn append_throughput_sample(&self, sample: &ThroughputSample) -> Result<()> {
+            self.samples.lock().unwrap().push(sample.clone());
+            Ok(())
+        }
+
+        async fn runner_activity(&self) -> RunnerActivitySample {
+            self.activity.clone()
+        }
+
+        fn status_interval(&self) -> Duration {
+            Duration::from_secs(DEFAULT_PROGRESS_STATUS_INTERVAL_SECONDS)
+        }
+
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            self.now
+        }
+    }
+
+    const STREAM_LIMITS: StreamLimits = StreamLimits {
+        expected_output_tokens: 4_096,
+        max_thinking_only_tokens: usize::MAX,
+        repair_exit_thinking_tokens: 16_384,
+        action_boundary_interrupt_tokens: 0,
+        reasoning_checkpoint_tokens: 0,
+    };
+
+    fn stream_config(max_tool_iterations: usize) -> CompletionConfig {
+        CompletionConfig {
+            temperature: Some(0.2),
+            max_tool_iterations,
+            ..Default::default()
+        }
+    }
+
+    fn task_messages() -> &'static [LlmMessage] {
+        static MESSAGES: std::sync::LazyLock<Vec<LlmMessage>> = std::sync::LazyLock::new(|| {
+            vec![LlmMessage::system("system"), LlmMessage::user("task")]
+        });
+        &MESSAGES
+    }
+
+    /// A one-call request on turn 1 with no tools, limits or requested
+    /// validation. Tests override the fields they are about.
+    fn stream_request<'a, G: LlmGateway + ?Sized>(
+        gateway: &'a G,
+        trace: &'a TraceRecorder,
+        progress: &'a FakeProgress,
+    ) -> StreamResponseRequest<'a, G> {
+        StreamResponseRequest {
+            provider: Provider::Omlx,
+            gateway,
+            model: "fake-model",
+            messages: task_messages(),
+            tools: &[],
+            completion_config: stream_config(1),
+            context_window_tokens: Some(8_000),
+            packet_type: "multi-file-patch",
+            limits: STREAM_LIMITS,
+            repair_handoff_policy: RepairHandoffPolicy::TextOnly,
+            validation_repair_active: false,
+            transcript_policy: TranscriptPolicy::FullTranscript,
+            progress,
+            trace,
+            turn: 1,
+            requested_validation_commands: &[],
+            requested_validation_pending_after_write: false,
+            requested_validation_ledger: RequestedValidationLedger::new(Vec::new()),
+            nested_guidance: None,
+        }
+    }
+
+    /// Stream with no credentials to redact, so the trace never reads the
+    /// environment for them.
+    async fn stream_in_memory<G: LlmGateway + ?Sized>(
+        request: StreamResponseRequest<'_, G>,
+    ) -> Result<StreamResponseResult> {
+        crate::recovery::TEST_CREDENTIALS
+            .scope(Vec::new(), stream_response(request))
+            .await
+    }
+
+    /// The events every stream records before its first chunk.
+    const CALL_OPENING: [&str; 5] = [
+        "agent.stream.started",
+        "llm.context_assembly.ledger",
+        "llm.stream.projection",
+        "llm.progress.status",
+        "llm.provider_request.assembled",
+    ];
+
+    fn stream_events(after_opening: &[&'static str]) -> Vec<&'static str> {
+        [&CALL_OPENING[..], after_opening].concat()
+    }
+
+    fn event_kinds(content: &str) -> Vec<String> {
+        content
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|event| event["kind"].as_str().unwrap().to_string())
+            .collect()
+    }
+
     fn trace_payloads(content: &str, kind: &str) -> Vec<Value> {
         content
             .lines()
@@ -12290,7 +11612,15 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct EchoTool;
+    struct EchoTool {
+        name: &'static str,
+    }
+
+    impl EchoTool {
+        fn named(name: &'static str) -> Self {
+            Self { name }
+        }
+    }
 
     #[async_trait]
     impl LlmTool for EchoTool {
@@ -12306,7 +11636,7 @@ mod tests {
             ToolDescriptor {
                 r#type: "function".to_string(),
                 function: FunctionDescriptor {
-                    name: "echo".to_string(),
+                    name: self.name.to_string(),
                     description: "Echo a value.".to_string(),
                     parameters: json!({
                         "type": "object",

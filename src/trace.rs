@@ -8,10 +8,36 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Where trace lines go: the run's file, or memory for tests that do no I/O.
+#[derive(Debug)]
+enum Sink {
+    File(File),
+    #[cfg(test)]
+    Memory(Vec<u8>),
+}
+
+impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(file) => file.write(bytes),
+            #[cfg(test)]
+            Self::Memory(buffer) => buffer.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::File(file) => file.flush(),
+            #[cfg(test)]
+            Self::Memory(_) => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TraceRecorder {
     path: PathBuf,
-    file: Mutex<File>,
+    sink: Mutex<Sink>,
     conversation: Option<Arc<crate::conversation::ConversationRun>>,
     /// Ask for natural replies instead of DONE/FAIL tokens. True for the TUI
     /// conversation and everyday `run`.
@@ -35,11 +61,35 @@ impl TraceRecorder {
         let (path, file) = create_unique_trace(dir, Utc::now())?;
         Ok(Self {
             path,
-            file: Mutex::new(file),
+            sink: Mutex::new(Sink::File(file)),
             conversation,
             natural_replies,
             residency: None,
         })
+    }
+
+    /// A recorder that keeps its events in memory, for tests that do no I/O.
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Self {
+        Self {
+            path: PathBuf::from("in-memory-trace.jsonl"),
+            sink: Mutex::new(Sink::Memory(Vec::new())),
+            conversation: None,
+            natural_replies: false,
+            residency: None,
+        }
+    }
+
+    /// The JSON Lines text an in-memory recorder holds, as a trace file
+    /// would contain it.
+    #[cfg(test)]
+    pub(crate) fn recorded_jsonl(&self) -> String {
+        match &*self.sink.lock().expect("trace mutex poisoned") {
+            Sink::Memory(buffer) => {
+                String::from_utf8(buffer.clone()).expect("serde_json writes UTF-8")
+            }
+            Sink::File(_) => panic!("only an in-memory recorder can be read back"),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -67,10 +117,10 @@ impl TraceRecorder {
             exact: credential_redacted.then_some(false),
         };
         {
-            let mut file = self.file.lock().expect("trace mutex poisoned");
-            serde_json::to_writer(&mut *file, &record)?;
-            file.write_all(b"\n")?;
-            file.flush()?;
+            let mut sink = self.sink.lock().expect("trace mutex poisoned");
+            serde_json::to_writer(&mut *sink, &record)?;
+            sink.write_all(b"\n")?;
+            sink.flush()?;
         }
         if let Some(conversation) = &self.conversation {
             conversation.observe(kind, &record.payload);
@@ -235,6 +285,31 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn an_in_memory_recorder_reads_back_its_events_in_order() {
+        let recorder = TraceRecorder::in_memory();
+        // A credential scope keeps redaction away from the environment.
+        crate::recovery::TEST_CREDENTIALS
+            .scope(Vec::new(), async {
+                recorder.event("run.started", json!({"turn": 1})).unwrap();
+                recorder.event("run.finished", json!({"turn": 2})).unwrap();
+            })
+            .await;
+        let events: Vec<(Value, Value)> = recorder
+            .recorded_jsonl()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|event| (event["kind"].clone(), event["payload"].clone()))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (json!("run.started"), json!({"turn": 1})),
+                (json!("run.finished"), json!({"turn": 2})),
+            ]
+        );
     }
 
     #[test]

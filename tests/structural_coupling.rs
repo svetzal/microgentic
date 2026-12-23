@@ -26,14 +26,35 @@
 //!   excluded by the word-boundary check rather than a path exclusion, since
 //!   "cargo" only appears as a sub-word of a larger identifier.
 
-use std::fs;
-use std::path::Path;
+/// Pair each path with its text, embedded at build time so these tests read
+/// no files.
+macro_rules! sources {
+    ($($path:literal),+ $(,)?) => {
+        &[$(($path, include_str!(concat!("../", $path)))),+]
+    };
+}
+
+/// The agent runtime: the turn loop in `src/agent.rs` and its modules.
+const AGENT_SOURCES: &[(&str, &str)] = sources![
+    "src/agent.rs",
+    "src/agent/progress.rs",
+    "src/agent/run_setup.rs",
+    "src/agent/stream_policy.rs",
+    "src/agent/turn_policy.rs",
+];
+
+/// Modules that decide from plain data and must have no effects.
+const EFFECT_FREE_SOURCES: &[(&str, &str)] = sources![
+    "src/runtime.rs",
+    "src/agent/stream_policy.rs",
+    "src/agent/turn_policy.rs",
+];
 
 /// Core production source files that must contain no domain-specific
 /// literals. `src/profile/**`, `src/baseline.rs` are intentionally excluded
 /// (see module doc).
-const CORE_SOURCE_FILES: &[&str] = &[
-    "src/agent.rs",
+/// The agent's own files are in [`AGENT_SOURCES`].
+const CORE_SOURCES: &[(&str, &str)] = sources![
     "src/acceptance_plan.rs",
     "src/tools.rs",
     "src/contract.rs",
@@ -59,7 +80,8 @@ const FORBIDDEN_TOKENS: &[&str] = &[
 
 /// Remove every `#[cfg(test)]\nmod tests { ... }` block from `source`,
 /// matching nested braces so the whole test module (including any nested
-/// blocks) is stripped, not just up to the first inner `}`.
+/// blocks) is stripped, not just up to the first inner `}`. Any other
+/// `#[cfg(test)]` item stays, along with the production code after it.
 fn strip_test_modules(source: &str) -> String {
     let mut result = String::new();
     let mut rest = source;
@@ -68,23 +90,18 @@ fn strip_test_modules(source: &str) -> String {
             result.push_str(rest);
             break;
         };
-        // Find "mod tests" after the attribute (allow for other attributes
-        // or whitespace/comments between the attribute and the mod, as long
-        // as we land on this specific pattern; if not found treat as plain
-        // text and move past the attribute to avoid an infinite loop).
-        let after_attr = &rest[attr_offset..];
-        let Some(mod_rel_offset) = after_attr.find("mod tests") else {
+        let after_attr = &rest[attr_offset + "#[cfg(test)]".len()..];
+        if !after_attr.trim_start().starts_with("mod tests") {
             result.push_str(&rest[..attr_offset + "#[cfg(test)]".len()]);
-            rest = &rest[attr_offset + "#[cfg(test)]".len()..];
+            rest = after_attr;
+            continue;
+        }
+        let Some(brace_rel_offset) = after_attr.find('{') else {
+            result.push_str(&rest[..attr_offset + "#[cfg(test)]".len()]);
+            rest = after_attr;
             continue;
         };
-        let mod_offset = attr_offset + mod_rel_offset;
-        let Some(brace_rel_offset) = rest[mod_offset..].find('{') else {
-            result.push_str(&rest[..attr_offset + "#[cfg(test)]".len()]);
-            rest = &rest[attr_offset + "#[cfg(test)]".len()..];
-            continue;
-        };
-        let open_brace = mod_offset + brace_rel_offset;
+        let open_brace = attr_offset + "#[cfg(test)]".len() + brace_rel_offset;
 
         // Keep everything before the attribute.
         result.push_str(&rest[..attr_offset]);
@@ -119,11 +136,6 @@ fn strip_test_modules(source: &str) -> String {
 
 #[test]
 fn runtime_reducer_and_policy_are_effect_free() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let path = repo_root.join("src/runtime.rs");
-    let source = fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
-    let production = strip_test_modules(&source);
     let forbidden = [
         "use mojentic",
         "use tokio",
@@ -135,32 +147,42 @@ fn runtime_reducer_and_policy_are_effect_free() {
         "crate::trace::",
         "crate::profile::",
         "crate::profile",
+        // Effects can also arrive by full path or through a parent module.
+        ".await",
+        "Instant::now",
+        "Utc::now",
+        "std::env",
+        "TraceRecorder",
+        "use super::*",
     ];
-    let found = forbidden
-        .iter()
-        .filter(|token| production.contains(**token))
-        .copied()
-        .collect::<Vec<_>>();
-    assert!(
-        found.is_empty(),
-        "runtime reducer/policy must not import provider, filesystem, subprocess, clock, tracing, or profile effects: {found:?}"
-    );
+    for (path, source) in EFFECT_FREE_SOURCES {
+        let production = strip_test_modules(source);
+        let found = forbidden
+            .iter()
+            .filter(|token| production.contains(**token))
+            .collect::<Vec<_>>();
+        assert!(
+            found.is_empty(),
+            "{path} must not use provider, filesystem, subprocess, clock, environment, tracing, or profile effects: {found:?}"
+        );
+    }
 }
 
 #[test]
 fn orchestration_adapters_do_not_reintroduce_transition_state() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tools: &[(&str, &str)] = sources!["src/tools.rs"];
     let forbidden = [
-        ("src/tools.rs", "struct ToolPolicyState"),
-        ("src/agent.rs", "struct ActionBoundaryNoActionTracker"),
-        ("src/agent.rs", "struct RepairNoActionTracker"),
+        (tools, "struct ToolPolicyState"),
+        (AGENT_SOURCES, "struct ActionBoundaryNoActionTracker"),
+        (AGENT_SOURCES, "struct RepairNoActionTracker"),
     ];
-    for (relative, token) in forbidden {
-        let source = fs::read_to_string(repo_root.join(relative)).unwrap();
-        assert!(
-            !strip_test_modules(&source).contains(token),
-            "{relative} must delegate transition ownership to RuntimeState: found {token}"
-        );
+    for (sources, token) in forbidden {
+        for (path, source) in sources {
+            assert!(
+                !strip_test_modules(source).contains(token),
+                "{path} must delegate transition ownership to RuntimeState: found {token}"
+            );
+        }
     }
 }
 
@@ -194,14 +216,10 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
 
 #[test]
 fn core_runtime_files_contain_no_domain_specific_literals() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut failures = Vec::new();
 
-    for relative_path in CORE_SOURCE_FILES {
-        let path = repo_root.join(relative_path);
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
-        let stripped = strip_test_modules(&source);
+    for (relative_path, source) in CORE_SOURCES.iter().chain(AGENT_SOURCES) {
+        let stripped = strip_test_modules(source);
 
         for token in FORBIDDEN_TOKENS {
             if contains_word(&stripped, token) {
@@ -220,18 +238,16 @@ fn core_runtime_files_contain_no_domain_specific_literals() {
 
 #[test]
 fn core_runtime_has_no_second_domain_identity_or_benchmark_literals() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let guarded = [
+    let guarded: &[(&str, &str)] = sources![
         "src/runtime.rs",
-        "src/agent.rs",
         "src/tools.rs",
         "src/contract.rs",
         "src/trace_analysis.rs",
     ];
     let forbidden = ["text_transform", "Project Aurora", "brief.md", "Mia Chen"];
     let mut failures = Vec::new();
-    for relative in guarded {
-        let production = strip_test_modules(&fs::read_to_string(repo_root.join(relative)).unwrap());
+    for (relative, source) in guarded.iter().chain(AGENT_SOURCES) {
+        let production = strip_test_modules(source);
         for literal in forbidden {
             if production.contains(literal) {
                 failures.push(format!("{relative}: {literal:?}"));
@@ -247,24 +263,23 @@ fn core_runtime_has_no_second_domain_identity_or_benchmark_literals() {
 
 #[test]
 fn resolved_run_orchestration_never_reselects_a_default_or_coding_profile() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let production =
-        strip_test_modules(&fs::read_to_string(repo_root.join("src/agent.rs")).unwrap());
     let forbidden = [
         "default_profile(",
         "profile::coding",
         "run_coding_agent",
         "coding_tools",
     ];
-    let found = forbidden
-        .iter()
-        .filter(|token| production.contains(**token))
-        .copied()
-        .collect::<Vec<_>>();
-    assert!(
-        found.is_empty(),
-        "resolved run orchestration must use the contract-selected profile: {found:?}"
-    );
+    for (path, source) in AGENT_SOURCES {
+        let production = strip_test_modules(source);
+        let found = forbidden
+            .iter()
+            .filter(|token| production.contains(**token))
+            .collect::<Vec<_>>();
+        assert!(
+            found.is_empty(),
+            "{path}: resolved run orchestration must use the contract-selected profile: {found:?}"
+        );
+    }
 }
 
 #[test]
@@ -274,6 +289,14 @@ fn strip_test_modules_removes_nested_braces_and_keeps_surrounding_code() {
     assert!(stripped.contains("fn a() {}"));
     assert!(stripped.contains("fn b() {}"));
     assert!(!stripped.contains("cargo"));
+    assert!(!stripped.contains("mod tests"));
+}
+
+#[test]
+fn strip_test_modules_keeps_production_code_after_another_test_only_item() {
+    let source = "#[cfg(test)]\nfn helper() {}\nfn production() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+    let stripped = strip_test_modules(source);
+    assert!(stripped.contains("fn production() {}"));
     assert!(!stripped.contains("mod tests"));
 }
 
