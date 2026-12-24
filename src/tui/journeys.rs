@@ -7,7 +7,10 @@ use super::*;
 use crate::preferences::Preferences;
 use crossterm::event::{KeyEvent, KeyEventState};
 use serde_json::json;
+use session::tests::MemoryIo;
 use status_bar::GitStatus;
+use tokio::sync::oneshot;
+use tokio::task::AbortHandle;
 
 const WIDE: (u16, u16) = (160, 40);
 const COLOUR: Palette = Palette { colour: true };
@@ -45,11 +48,18 @@ fn view() -> View {
 /// A reply in progress, fed by the test instead of a worker.
 fn reply() -> ActiveRun {
     let (_sender, events) = unbounded_channel();
+    scripted_reply(tokio::spawn(std::future::pending()), events)
+}
+
+fn scripted_reply(
+    result: JoinHandle<std::io::Result<Output>>,
+    events: UnboundedReceiver<ConversationEvent>,
+) -> ActiveRun {
     ActiveRun {
         pid: None,
         started: Duration::ZERO,
         cancelled: false,
-        result: tokio::spawn(std::future::pending()),
+        result,
         events,
         activity: String::new(),
         streamed_text: String::new(),
@@ -764,6 +774,158 @@ fn the_status_bar_shows_identity_git_state_and_a_known_window_in_colour() {
     let screen = outside.screen(Duration::ZERO, (160, 30));
     assert_eq!(screen.rows()[28], " 🤖 test-model  🧠 low  📁 project");
     assert!(!screen.painted().contains('🌿'));
+}
+
+fn pending_result<T: Send + 'static>() -> (oneshot::Sender<T>, JoinHandle<T>) {
+    let (send, receive) = oneshot::channel();
+    (send, tokio::spawn(async move { receive.await.unwrap() }))
+}
+
+async fn release_result<T>(send: oneshot::Sender<T>, task: AbortHandle, result: T) {
+    assert!(send.send(result).is_ok());
+    // Let the released task finish before the loop's nonblocking poll.
+    while !task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn exchange_refreshes_git(
+    final_event: Option<ConversationEvent>,
+    completion_label: &str,
+    updated_git: Option<GitStatus>,
+    updated_bar: &str,
+) {
+    const ROOT: &str = "/work/project";
+    const INITIAL_BAR: &str = " 🤖 test-model  🧠 low  📁 project  🌿 main ●1 …2 ↑3 ↓4";
+
+    let mut conversation = Conversation::new(session(ROOT, "test-model"));
+    let screen = |conversation: &Conversation| {
+        compose(&conversation.view, &conversation.session, 0, WIDE.0, WIDE.1)
+    };
+    let mut io = MemoryIo::default();
+    let (initial_git, result) = pending_result();
+    let initial_task = result.abort_handle();
+    io.git_result = Some(result);
+    conversation.session.request_git_refresh(&mut io);
+    release_result(
+        initial_git,
+        initial_task,
+        Some(GitStatus {
+            branch: "main".into(),
+            changed: 1,
+            untracked: 2,
+            ahead: 3,
+            behind: 4,
+        }),
+    )
+    .await;
+    conversation.session.finish_git_refresh().await;
+    let initial = screen(&conversation);
+    assert_eq!(initial.rest.row_text(initial.bar_row), INITIAL_BAR);
+
+    let (send_event, events) = unbounded_channel();
+    let (worker, result) = pending_result();
+    let worker_task = result.abort_handle();
+    conversation.active = Some(scripted_reply(result, events));
+    send_event.send(ConversationEvent::ReplyStarted).unwrap();
+    send_event.send(content("I edited the project.")).unwrap();
+
+    let (git, result) = pending_result();
+    let git_task = result.abort_handle();
+    io.git_result = Some(result);
+    advance_exchange(
+        &mut conversation.view,
+        &mut conversation.session,
+        &mut conversation.active,
+        &mut io,
+    )
+    .await
+    .unwrap();
+    assert_eq!(io.git_requests, [Path::new(ROOT)]);
+    assert!(
+        screen(&conversation)
+            .rest
+            .find("I edited the project.")
+            .is_some()
+    );
+
+    if let Some(event) = final_event {
+        send_event.send(event).unwrap();
+    }
+    release_result(
+        worker,
+        worker_task,
+        Ok(Output {
+            status: Default::default(),
+            stdout: Vec::new(),
+            stderr: b"worker ended before reporting a result".to_vec(),
+        }),
+    )
+    .await;
+    advance_exchange(
+        &mut conversation.view,
+        &mut conversation.session,
+        &mut conversation.active,
+        &mut io,
+    )
+    .await
+    .unwrap();
+
+    conversation.session.finish_git_refresh().await;
+    let pending = screen(&conversation);
+    assert!(pending.rest.find(completion_label).is_some());
+    assert_eq!(pending.rest.row_text(pending.bar_row), INITIAL_BAR);
+
+    release_result(git, git_task, updated_git).await;
+    conversation.session.finish_git_refresh().await;
+    let updated = screen(&conversation);
+    assert_eq!(updated.rest.row_text(updated.bar_row), updated_bar);
+    assert_eq!(io.git_requests, [Path::new(ROOT), Path::new(ROOT)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn git_status_after_exchange_shows_the_new_branch_and_counts_after_success() {
+    exchange_refreshes_git(
+        Some(done(json!({"final_summary": "I edited the project."}))),
+        "Ready for your next message.",
+        Some(GitStatus {
+            branch: "feature/success".into(),
+            changed: 5,
+            untracked: 6,
+            ahead: 7,
+            behind: 8,
+        }),
+        " 🤖 test-model  🧠 low  📁 project  🌿 feature/success ●5 …6 ↑7 ↓8",
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn git_status_after_exchange_shows_the_new_branch_and_counts_after_stop() {
+    exchange_refreshes_git(
+        None,
+        "Stopped. You can follow up",
+        Some(GitStatus {
+            branch: "feature/stopped".into(),
+            changed: 2,
+            untracked: 1,
+            ahead: 0,
+            behind: 5,
+        }),
+        " 🤖 test-model  🧠 low  📁 project  🌿 feature/stopped ●2 …1 ↓5",
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn git_status_after_exchange_omits_the_segment_when_status_is_unavailable() {
+    exchange_refreshes_git(
+        Some(done(json!({"final_summary": "I edited the project."}))),
+        "Ready for your next message.",
+        None,
+        " 🤖 test-model  🧠 low  📁 project",
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------- thinking

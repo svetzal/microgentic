@@ -103,7 +103,7 @@ impl Session {
         self.request_guidance_refresh(&mut SystemCommandIo);
     }
 
-    fn request_guidance_refresh(&mut self, io: &mut impl CommandIo) {
+    pub(super) fn request_guidance_refresh(&mut self, io: &mut impl CommandIo) {
         if self.guidance_refresh.is_none() {
             let (root, user_file, budget) = self.guidance_inputs();
             self.guidance_refresh = io.start_guidance_refresh(root, user_file, budget);
@@ -135,7 +135,7 @@ impl Session {
         self.request_git_refresh(&mut SystemCommandIo);
     }
 
-    fn request_git_refresh(&mut self, io: &mut impl CommandIo) {
+    pub(super) fn request_git_refresh(&mut self, io: &mut impl CommandIo) {
         if self.git_refresh.is_none() {
             self.git_refresh = io.start_git_refresh(self.root.clone());
         }
@@ -530,7 +530,8 @@ pub(super) mod tests {
         conversation: Option<(PathBuf, Value)>,
         writes: Vec<(PathBuf, Value)>,
         save_error: Option<&'static str>,
-        git_requests: Vec<PathBuf>,
+        pub(in crate::tui) git_requests: Vec<PathBuf>,
+        pub(in crate::tui) git_result: Option<JoinHandle<Option<GitStatus>>>,
         guidance_requests: Vec<(PathBuf, Option<PathBuf>, usize)>,
     }
 
@@ -549,7 +550,7 @@ pub(super) mod tests {
 
         fn start_git_refresh(&mut self, root: PathBuf) -> Option<JoinHandle<Option<GitStatus>>> {
             self.git_requests.push(root);
-            None
+            self.git_result.take()
         }
 
         fn start_guidance_refresh(

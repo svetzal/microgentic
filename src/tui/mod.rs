@@ -866,42 +866,7 @@ async fn run_session(
                     break;
                 }
             }
-            if let Some(run) = &mut active {
-                while let Ok(event) = run.events.try_recv() {
-                    apply_event(&mut view, run, event);
-                }
-            }
-            if active.as_ref().is_some_and(|run| run.result.is_finished()) {
-                let run = active.take().expect("completed run exists");
-                match run.result.await.context("waiting for agent run")? {
-                    Ok(output) if output.status.success() && run.terminal_reported => {
-                        view.status = ready_for_next();
-                    }
-                    Ok(output) => {
-                        if !run.terminal_reported {
-                            view.history.start_line();
-                            view.history.push(Role::Error, &format!(
-                                "[Request stopped; any unfinished reply is incomplete]\nRun error: {}\n",
-                                String::from_utf8_lossy(&output.stderr)
-                            ));
-                        }
-                        view.status = stopped();
-                    }
-                    Err(error) => {
-                        view.history.start_line();
-                        view.history.push(Role::Error, &format!("Run error: {error}\n"));
-                        view.status = Status::new(Phase::Stopped, "Run could not start.");
-                    }
-                }
-                // Calls that never reported a result must not spin on, and
-                // thinking cut off by the run's end must not stay expanded.
-                view.history.end_thinking(Ending::Stopped);
-                view.history.stop_running();
-                session.refresh_git();
-                session.refresh_guidance();
-                session.refresh_summary();
-                view.scroll = 0;
-            }
+            advance_exchange(&mut view, &mut session, &mut active, &mut SystemCommandIo).await?;
             if let Some(run) = &active {
                 view.status = Status::new(
                     Phase::Working,
@@ -916,7 +881,10 @@ async fn run_session(
                     ),
                 );
             }
-            if shell_run.as_ref().is_some_and(|run| run.result.is_finished()) {
+            if shell_run
+                .as_ref()
+                .is_some_and(|run| run.result.is_finished())
+            {
                 shell::finish(&mut view, &mut shell_run, &mut session).await;
             }
             finish_model_listing(&mut view, &mut session).await;
@@ -951,7 +919,14 @@ async fn run_session(
             );
             if last_draw.as_ref() != Some(&signature) {
                 let size = terminal::size()?;
-                draw(&paint(&view, &session, frame.unwrap_or(0), launch, size, palette)?)?;
+                draw(&paint(
+                    &view,
+                    &session,
+                    frame.unwrap_or(0),
+                    launch,
+                    size,
+                    palette,
+                )?)?;
                 last_draw = Some(signature);
             }
             // The loop sleeps here. A run or an animation needs frequent
@@ -1003,6 +978,52 @@ async fn run_session(
         let _ = run.result.await;
     }
     outcome
+}
+
+async fn advance_exchange(
+    view: &mut View,
+    session: &mut Session,
+    active: &mut Option<ActiveRun>,
+    io: &mut impl CommandIo,
+) -> Result<()> {
+    if let Some(run) = active {
+        while let Ok(event) = run.events.try_recv() {
+            apply_event(view, run, event);
+        }
+    }
+    if active.as_ref().is_some_and(|run| run.result.is_finished()) {
+        let run = active.take().expect("completed run exists");
+        match run.result.await.context("waiting for agent run")? {
+            Ok(output) if output.status.success() && run.terminal_reported => {
+                view.status = ready_for_next();
+            }
+            Ok(output) => {
+                if !run.terminal_reported {
+                    view.history.start_line();
+                    view.history.push(Role::Error, &format!(
+                        "[Request stopped; any unfinished reply is incomplete]\nRun error: {}\n",
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+                view.status = stopped();
+            }
+            Err(error) => {
+                view.history.start_line();
+                view.history
+                    .push(Role::Error, &format!("Run error: {error}\n"));
+                view.status = Status::new(Phase::Stopped, "Run could not start.");
+            }
+        }
+        // Calls that never reported a result must not spin on, and
+        // thinking cut off by the run's end must not stay expanded.
+        view.history.end_thinking(Ending::Stopped);
+        view.history.stop_running();
+        session.request_git_refresh(io);
+        session.request_guidance_refresh(io);
+        session.refresh_summary();
+        view.scroll = 0;
+    }
+    Ok(())
 }
 
 fn create_session(root: &std::path::Path) -> Result<PathBuf> {
