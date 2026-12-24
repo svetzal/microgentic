@@ -1,5 +1,6 @@
 //! Worker request recovery, operator admission, and credential-safe persistence.
 //! The Mojentic engine owns retries; this module never replays an agent or a tool.
+use crate::project_io::{CommandRequest, ProjectIo, RunIo};
 #[cfg(test)]
 use crate::test_clock::timeout as recovery_timeout;
 use crate::{sha256::sha256_hex, trace::TraceRecorder};
@@ -24,10 +25,6 @@ use std::{
 };
 #[cfg(not(test))]
 use tokio::time::timeout as recovery_timeout;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-};
 
 // The CLI uses a multi-thread runtime. Embedded current-thread callers still work:
 // a synchronous Mojentic observer cannot await disk I/O on that runtime.
@@ -84,6 +81,11 @@ impl Default for RecoverySettings {
 }
 impl RecoverySettings {
     pub fn validate(&self, tool_root: &std::path::Path) -> Result<()> {
+        self.validate_in(&RunIo::current(), tool_root)
+    }
+
+    pub(crate) fn validate_in(&self, io: &RunIo, tool_root: &std::path::Path) -> Result<()> {
+        let files = io.files();
         if self.recovery_max_attempts == 0 {
             bail!("recovery-max-attempts must be positive");
         }
@@ -104,10 +106,10 @@ impl RecoverySettings {
         {
             bail!("invalid recovery delay or budget");
         }
-        let root = tool_root.canonicalize()?;
+        let root = files.canonicalize(tool_root)?;
         if let Some(command) = &self.recovery_admission_command {
-            let command = command.canonicalize()?;
-            if !command.is_file() || command.starts_with(&root) {
+            let command = files.canonicalize(command)?;
+            if !files.is_file(&command) || command.starts_with(&root) {
                 bail!("admission executable must be outside the model tool root");
             }
         }
@@ -116,15 +118,15 @@ impl RecoverySettings {
             let absolute = if dir.is_absolute() {
                 dir.clone()
             } else {
-                std::env::current_dir()?.join(dir)
+                (io.working_dir)()?.join(dir)
             };
             let mut ancestor = absolute.as_path();
-            while !ancestor.exists() {
+            while !files.exists(ancestor) {
                 ancestor = ancestor.parent().ok_or_else(|| {
                     anyhow::anyhow!("capture directory needs an existing ancestor")
                 })?;
             }
-            let mut resolved = ancestor.canonicalize()?;
+            let mut resolved = files.canonicalize(ancestor)?;
             for component in absolute.strip_prefix(ancestor)?.components() {
                 match component {
                     std::path::Component::ParentDir => {
@@ -148,11 +150,15 @@ tokio::task_local! {
     pub(crate) static TEST_CREDENTIALS: Vec<String>;
 }
 
+/// Tests never read credentials from the environment: a test that needs some
+/// scopes them.
+#[cfg(test)]
 pub(crate) fn credentials() -> Vec<String> {
-    #[cfg(test)]
-    if let Ok(credentials) = TEST_CREDENTIALS.try_with(Clone::clone) {
-        return credentials;
-    }
+    TEST_CREDENTIALS.try_with(Clone::clone).unwrap_or_default()
+}
+
+#[cfg(not(test))]
+pub(crate) fn credentials() -> Vec<String> {
     [
         "OMLX_API_KEY",
         "OPENAI_API_KEY",
@@ -469,14 +475,16 @@ struct EvidenceState {
     active_logical_requests: BTreeSet<String>,
 }
 pub(crate) struct Evidence {
+    io: ProjectIo,
     state: Mutex<EvidenceState>,
     secrets: Vec<String>,
     capture: Option<PathBuf>,
     terminal: tokio::sync::Notify,
 }
 impl Evidence {
-    fn new(capture: Option<PathBuf>) -> Self {
+    fn new(io: ProjectIo, capture: Option<PathBuf>) -> Self {
         Self {
+            io,
             state: Mutex::new(EvidenceState::default()),
             secrets: credentials(),
             capture,
@@ -503,7 +511,8 @@ impl Evidence {
         let Some(record) = state.records.get(key) else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir)?;
+        let files = &self.io.files;
+        files.create_dir_all(dir)?;
         let (request, rq_redacted) = if record.request_redacted {
             (b"[credential-contaminated request withheld]".to_vec(), true)
         } else {
@@ -517,8 +526,8 @@ impl Evidence {
         } else {
             filtered_bytes(&record.response, &self.secrets)
         };
-        std::fs::write(dir.join(format!("{key}.request.body")), request)?;
-        std::fs::write(dir.join(format!("{key}.response.body")), response)?;
+        files.write(&dir.join(format!("{key}.request.body")), &request)?;
+        files.write(&dir.join(format!("{key}.response.body")), &response)?;
         let mut metadata = json!({
             "attempt_id": key,
             "request_sha256": record.digest,
@@ -532,13 +541,13 @@ impl Evidence {
             metadata["credential_redacted"] = json!(true);
             metadata["exact"] = json!(false);
         }
-        std::fs::write(
-            dir.join(format!("{key}.json")),
-            serde_json::to_vec_pretty(&metadata)?,
+        files.write(
+            &dir.join(format!("{key}.json")),
+            &serde_json::to_vec_pretty(&metadata)?,
         )?;
         let pending = dir.join(format!("{key}.pending.json"));
-        if pending.exists() {
-            std::fs::remove_file(pending)?;
+        if files.exists(&pending) {
+            files.remove_file(&pending)?;
         }
         Ok(())
     }
@@ -761,9 +770,9 @@ impl WireObserver for Evidence {
         if let Some(dir) = &self.capture {
             // Mojentic's observer is synchronous; yield the runtime thread for disk I/O.
             capture_io(|| -> std::io::Result<()> {
-                std::fs::create_dir_all(dir)?;
-                std::fs::write(
-                    dir.join(format!("{key}.pending.json")),
+                self.io.files.create_dir_all(dir)?;
+                self.io.files.write(
+                    &dir.join(format!("{key}.pending.json")),
                     b"{\"exact\":false,\"pending\":true}",
                 )
             })?;
@@ -774,6 +783,9 @@ impl WireObserver for Evidence {
         Ok(())
     }
 }
+/// The longest proof an admission command may print.
+const MAX_ADMISSION_PROOF_BYTES: u64 = 16_384;
+
 struct OperatorAdmission {
     command: PathBuf,
     evidence: Arc<Evidence>,
@@ -800,31 +812,14 @@ impl Admission for OperatorAdmission {
             return AdmissionDecision::Reject;
         }
         let proof = async {
-            let mut child = Command::new(&self.command)
-                .kill_on_drop(true)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
-            let mut stdin = child.stdin.take()?;
-            stdin
-                .write_all(&serde_json::to_vec(&input).ok()?)
-                .await
-                .ok()?;
-            stdin.shutdown().await.ok()?;
-            drop(stdin);
-            let mut stdout = child.stdout.take()?;
-            let mut bytes = Vec::new();
-            (&mut stdout)
-                .take(16_385)
-                .read_to_end(&mut bytes)
-                .await
-                .ok()?;
-            if bytes.len() > 16_384 || !child.wait().await.ok()?.success() {
+            let mut request = CommandRequest::new(&self.command, &[]);
+            request.stdin = Some(serde_json::to_vec(&input).ok()?);
+            request.stdout_limit = Some(MAX_ADMISSION_PROOF_BYTES);
+            let output = self.evidence.io.commands.run(request).await.ok()?;
+            if !output.status.success() {
                 return None;
             }
-            serde_json::from_slice::<Value>(&bytes).ok()
+            serde_json::from_slice::<Value>(&output.stdout).ok()
         };
         // Dropping either timeout or Mojentic's cancellable admission future kills our child.
         let Ok(Some(mut proof)) = recovery_timeout(Duration::from_secs(5), proof).await else {
@@ -870,7 +865,7 @@ pub(crate) fn worker_policy(
     }
     if let Some(command) = &settings.recovery_admission_command {
         policy.admission = Some(Arc::new(OperatorAdmission {
-            command: command.canonicalize()?,
+            command: evidence.io.files.canonicalize(command)?,
             evidence: evidence.clone(),
         }));
     }
@@ -1018,8 +1013,11 @@ impl<G: RecoveryCompletion> WorkerGateway<G> {
     }
 }
 
-pub(crate) fn evidence(settings: &RecoverySettings) -> Arc<Evidence> {
-    Arc::new(Evidence::new(settings.recovery_capture_dir.clone()))
+pub(crate) fn evidence(io: &ProjectIo, settings: &RecoverySettings) -> Arc<Evidence> {
+    Arc::new(Evidence::new(
+        io.clone(),
+        settings.recovery_capture_dir.clone(),
+    ))
 }
 
 // Preserve stream order by holding the queue from its earliest unsafe prefix.

@@ -8,15 +8,14 @@ use super::{
     declared_checks, harness_path, requested_num_ctx, turn_policy::exhausted_outcome,
     worker_message_with_acceptance_ledger, worker_message_with_declared_probes, workspace_snapshot,
 };
-use crate::acceptance_interactions::{
-    DEFAULT_MAX_INTERACTION_SCENARIOS, plan_acceptance_interactions_with_gateway,
-};
+use crate::acceptance_interactions::{DEFAULT_MAX_INTERACTION_SCENARIOS, plan_interactions_in};
 use crate::acceptance_ledger::AcceptanceLedgerSpec;
-use crate::acceptance_plan::{DEFAULT_MAX_PLAN_ITEMS, plan_acceptance_with_gateway};
+use crate::acceptance_plan::{DEFAULT_MAX_PLAN_ITEMS, plan_acceptance_in};
 use crate::contract::{Probe, ResolvedRunContract, SuppliedContract};
 use crate::guidance::NestedGuidance;
 use crate::initial_context::InitialContextPacket;
 use crate::profile::DomainProfile;
+use crate::project_io::{ProjectFiles, RunIo};
 use crate::tools::{FileFingerprint, ToolScope, ToolSurface, tools_for_profile};
 use crate::trace::TraceRecorder;
 use anyhow::{Context, Result};
@@ -56,6 +55,7 @@ pub(super) struct PlannedAcceptance {
 
 /// Everything a run's turns use and its summary reports.
 pub(super) struct PreparedRun {
+    pub(super) io: RunIo,
     pub(super) config: AgentRunConfig,
     pub(super) completion_config: CompletionConfig,
     /// Reply like the conversation, without DONE or FAIL tokens.
@@ -74,12 +74,18 @@ pub(super) struct PreparedRun {
     harness_source_state: crate::provenance::HarnessSourceState,
 }
 
+/// Where a run works: its project directory and the way to reach it.
+pub(super) struct Workplace {
+    pub(super) io: RunIo,
+    pub(super) tool_root: PathBuf,
+}
+
 /// Set a run up to the point of its first turn. Returns it with the
 /// messages that turn starts from.
 pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
+    Workplace { io, tool_root }: Workplace,
     config: AgentRunConfig,
     gateway: &G,
-    tool_root: PathBuf,
     recovery_evidence: Option<Arc<crate::recovery::Evidence>>,
     conversation: Option<Arc<crate::conversation::ConversationRun>>,
     cancellation: CancellationToken,
@@ -94,7 +100,7 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
     completion_config.reasoning_profile = config.reasoning_profile.clone();
     completion_config.preserve_reasoning = config.preserve_reasoning;
     completion_config.validate_reasoning()?;
-    let input = load_run_input(&config, &tool_root).await?;
+    let input = load_run_input(&io, &config, &tool_root).await?;
 
     // Everyday runs reply like the conversation without keeping its session.
     let conversational = config.conversational || conversation.is_some();
@@ -119,6 +125,7 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
         agent.check_budget(accounting_window_tokens)?;
     }
     let trace = TraceRecorder::create_for_conversation(
+        io.files(),
         &input.trace_dir,
         conversation.clone(),
         conversational,
@@ -136,10 +143,17 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
     if let Some(evidence) = &recovery_evidence {
         evidence.bind(trace.clone());
     }
-    let baseline = capture_baseline(&input, &trace).await;
-    let harness_source_state = crate::provenance::capture();
-    let tool_surface = ToolSurface::from_environment()?;
-    trace_run_started(&config, &input, tool_surface, &harness_source_state, &trace)?;
+    let baseline = capture_baseline(&io, &input, &trace).await;
+    let harness_source_state = (io.harness_source_state)();
+    let tool_surface = ToolSurface::from_variable(io.variable)?;
+    trace_run_started(
+        &config,
+        &input,
+        (io.working_dir)().ok(),
+        tool_surface,
+        &harness_source_state,
+        &trace,
+    )?;
     if let Some(window) = &context_window {
         trace.event("context.window.resolved", window)?;
     }
@@ -154,15 +168,24 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
     let initial_context = fail_run_on_error(
         &trace,
         "initial_context",
-        load_initial_context(&config, &input, conversational, profile, gateway, &trace).await,
+        load_initial_context(
+            io.files(),
+            &config,
+            &input,
+            conversational,
+            profile,
+            gateway,
+            &trace,
+        )
+        .await,
     )?;
     let acceptance = fail_run_on_error(
         &trace,
         "acceptance_ledger",
-        plan_acceptance(&config, &input, gateway, &trace).await,
+        plan_acceptance(io.files(), &config, &input, gateway, &trace).await,
     )?;
 
-    let scope = project_scope(&input, &trace)?.with_cancellation(cancellation.clone());
+    let scope = project_scope(&io, &input, &trace)?.with_cancellation(cancellation.clone());
     scope.configure_tool_surface(tool_surface);
     scope.configure_probes(input.contract.probes.clone())?;
     if let Some(plan) = &acceptance {
@@ -178,6 +201,7 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
             shared_gateway.context("start_task needs a gateway the subagent can share")?;
         tools.push(Box::new(crate::start_task::StartTaskTool::new(
             crate::start_task::Subagent {
+                io: io.clone(),
                 coordinator: config.clone(),
                 context_window: context_window.clone(),
                 gateway,
@@ -213,6 +237,7 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
             residency_settings.guidance_fraction,
         );
         discover_guidance(
+            &io,
             &config,
             &input.tool_root,
             budget_tokens,
@@ -264,6 +289,7 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
     trace.conversation_checkpoint(&messages);
 
     let run = PreparedRun {
+        io,
         config,
         completion_config,
         conversational,
@@ -286,16 +312,19 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
 /// prompt or LLM effect (GENERALIZATION_PLAN.md Slice 2). The legacy coding
 /// adapter wraps shell-fence scraping, so `requested_validation_commands`
 /// carries its ordered, deduped command strings.
-async fn load_run_input(config: &AgentRunConfig, tool_root: &Path) -> Result<RunInput> {
-    let experiment_dir = config
-        .experiment_dir
-        .canonicalize()
+async fn load_run_input(io: &RunIo, config: &AgentRunConfig, tool_root: &Path) -> Result<RunInput> {
+    let files = io.files();
+    let experiment_dir = files
+        .canonicalize(&config.experiment_dir)
         .with_context(|| format!("canonicalizing {}", config.experiment_dir.display()))?;
     let goal_file = canonicalize_goal(
+        files,
         &experiment_dir,
         config.contract_file.as_ref().unwrap_or(&config.goal_file),
     )?;
-    let goal = tokio::fs::read_to_string(&goal_file)
+    let goal = io
+        .project
+        .read_to_string(&goal_file)
         .await
         .with_context(|| format!("reading goal file {}", goal_file.display()))?;
     let source = if config.contract_file.is_some() {
@@ -324,8 +353,8 @@ async fn load_run_input(config: &AgentRunConfig, tool_root: &Path) -> Result<Run
         .filter(|probe| !probe.command.is_empty())
         .map(|probe| probe.command.clone())
         .collect();
-    let tool_root = tool_root
-        .canonicalize()
+    let tool_root = files
+        .canonicalize(tool_root)
         .with_context(|| format!("canonicalizing tool root {}", tool_root.display()))?;
     let trace_dir = config
         .trace_dir
@@ -367,13 +396,15 @@ fn report_retained_conversation(
 }
 
 /// Record the stash and workspace before the run touches either.
-async fn capture_baseline(input: &RunInput, trace: &Arc<TraceRecorder>) -> RunBaseline {
+async fn capture_baseline(io: &RunIo, input: &RunInput, trace: &Arc<TraceRecorder>) -> RunBaseline {
+    let commands = io.project.commands.as_ref();
+    let harness_path = |path: &Path| harness_path(io.files(), path);
     let RunInput {
         tool_root,
         trace_dir,
         ..
     } = input;
-    let stash = crate::stash::capture(tool_root).await;
+    let stash = crate::stash::capture_in(commands, tool_root).await;
     // Files the harness itself writes during the run are left out. A trace
     // directory that holds the whole project (`--trace-dir .`) cannot be
     // skipped as a whole, so its trace file and planning output are.
@@ -389,8 +420,8 @@ async fn capture_baseline(input: &RunInput, trace: &Arc<TraceRecorder>) -> RunBa
     harness_files.push(harness_path(
         &input.experiment_dir.join("model-throughput.jsonl"),
     ));
-    let edited_before_run = crate::run_report::edited_before_run(tool_root).await;
-    let workspace = match project_scope(input, trace) {
+    let edited_before_run = crate::run_report::edited_before_run(commands, tool_root).await;
+    let workspace = match project_scope(io, input, trace) {
         Ok(scope) => workspace_snapshot(scope, harness_files.clone()).await,
         Err(error) => Err(format!("{error:#}")),
     };
@@ -403,12 +434,13 @@ async fn capture_baseline(input: &RunInput, trace: &Arc<TraceRecorder>) -> RunBa
 }
 
 /// Tool access to the project as the contract allows it.
-fn project_scope(input: &RunInput, trace: &Arc<TraceRecorder>) -> Result<ToolScope> {
+fn project_scope(io: &RunIo, input: &RunInput, trace: &Arc<TraceRecorder>) -> Result<ToolScope> {
     let rules = |scope: &crate::contract::Scope| match scope {
         crate::contract::Scope::Unrestricted => Vec::new(),
         crate::contract::Scope::Rules(rules) => rules.clone(),
     };
-    ToolScope::new_profiled(
+    ToolScope::new_profiled_in(
+        io.project.clone(),
         input.tool_root.clone(),
         Arc::clone(trace),
         input.contract.profile.clone(),
@@ -420,6 +452,7 @@ fn project_scope(input: &RunInput, trace: &Arc<TraceRecorder>) -> Result<ToolSco
 fn trace_run_started(
     config: &AgentRunConfig,
     input: &RunInput,
+    process_cwd: Option<PathBuf>,
     tool_surface: ToolSurface,
     harness_source_state: &crate::provenance::HarnessSourceState,
     trace: &TraceRecorder,
@@ -429,7 +462,7 @@ fn trace_run_started(
         serde_json::json!({
             "experiment_dir": input.experiment_dir,
             "tool_root": input.tool_root,
-            "process_cwd": std::env::current_dir().ok(),
+            "process_cwd": process_cwd,
             "goal_file": input.goal_file,
             "model": config.model,
             "max_iterations": config.max_iterations,
@@ -527,6 +560,7 @@ fn advisor_model(config: &AgentRunConfig) -> &str {
 }
 
 async fn load_initial_context<G: LlmGateway + ?Sized>(
+    files: &dyn ProjectFiles,
     config: &AgentRunConfig,
     input: &RunInput,
     conversational: bool,
@@ -536,8 +570,9 @@ async fn load_initial_context<G: LlmGateway + ?Sized>(
 ) -> Result<InitialContextPacket> {
     let catalog = match &config.initial_context_catalog_file {
         Some(catalog_file) => {
-            let catalog_file = canonicalize_goal(&input.experiment_dir, catalog_file)?;
-            Some(crate::initial_context::InitialContextCatalog::from_path(
+            let catalog_file = canonicalize_goal(files, &input.experiment_dir, catalog_file)?;
+            Some(crate::initial_context::InitialContextCatalog::read_from(
+                files,
                 &catalog_file,
             )?)
         }
@@ -561,6 +596,7 @@ async fn load_initial_context<G: LlmGateway + ?Sized>(
 
 /// Ask the advisor for the acceptance ledger, when the run keeps one.
 async fn plan_acceptance<G: LlmGateway + ?Sized>(
+    files: &dyn ProjectFiles,
     config: &AgentRunConfig,
     input: &RunInput,
     gateway: &G,
@@ -570,7 +606,8 @@ async fn plan_acceptance<G: LlmGateway + ?Sized>(
         return Ok(None);
     }
     let advisor_model = advisor_model(config);
-    let plan_summary = plan_acceptance_with_gateway(
+    let plan_summary = plan_acceptance_in(
+        files,
         gateway,
         advisor_model,
         &input.contract.guidance,
@@ -579,7 +616,8 @@ async fn plan_acceptance<G: LlmGateway + ?Sized>(
         ACCEPTANCE_LEDGER_ADVISORY_OUTPUT_TOKENS,
     )
     .await?;
-    let interaction_summary = plan_acceptance_interactions_with_gateway(
+    let interaction_summary = plan_interactions_in(
+        files,
         gateway,
         advisor_model,
         &input.contract.guidance,
@@ -621,19 +659,23 @@ struct ProjectGuidance {
 }
 
 fn discover_guidance(
+    io: &RunIo,
     config: &AgentRunConfig,
     tool_root: &Path,
     budget_tokens: usize,
     conversation: Option<&crate::conversation::ConversationRun>,
     trace: &TraceRecorder,
 ) -> Result<ProjectGuidance> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let discovery = crate::guidance::discover(&crate::guidance::Sources {
-        project: tool_root,
-        home: home.as_deref(),
-        user_file: config.user_guidance_file.as_deref(),
-        budget_tokens,
-    });
+    let home = (io.variable)("HOME").map(PathBuf::from);
+    let discovery = crate::guidance::discover_in(
+        io.files(),
+        &crate::guidance::Sources {
+            project: tool_root,
+            home: home.as_deref(),
+            user_file: config.user_guidance_file.as_deref(),
+            budget_tokens,
+        },
+    );
     trace.event(
         "context.guidance.discovered",
         crate::guidance::trace_payload(&discovery),
@@ -774,6 +816,7 @@ pub(super) fn is_repair_tool(name: &str) -> bool {
 /// Compare the project with its baseline and report how the run ended.
 pub(super) async fn finish_run(run: PreparedRun, end: LoopEnd) -> Result<AgentRunSummary> {
     let PreparedRun {
+        io,
         config,
         input,
         baseline,
@@ -807,7 +850,8 @@ pub(super) async fn finish_run(run: PreparedRun, end: LoopEnd) -> Result<AgentRu
     }
     let outcome = outcome
         .unwrap_or_else(|| exhausted_outcome(withheld, config.max_iterations, &final_summary));
-    let stash_final = crate::stash::capture(&input.tool_root).await;
+    let stash_final =
+        crate::stash::capture_in(io.project.commands.as_ref(), &input.tool_root).await;
     trace.event(
         "agent.git_stash.exit",
         serde_json::json!({
@@ -819,8 +863,8 @@ pub(super) async fn finish_run(run: PreparedRun, end: LoopEnd) -> Result<AgentRu
     let mut harness_files = baseline.harness_files;
     if let Some(plan) = &acceptance {
         harness_files.extend([
-            harness_path(&plan.plan_trace_file),
-            harness_path(&plan.interaction_trace_file),
+            harness_path(io.files(), &plan.plan_trace_file),
+            harness_path(io.files(), &plan.interaction_trace_file),
         ]);
     }
     let workspace_final = match &baseline.workspace {

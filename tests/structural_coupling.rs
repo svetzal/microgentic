@@ -56,6 +56,7 @@ const EFFECT_FREE_SOURCES: &[(&str, &str)] = sources![
 /// The agent's own files are in [`AGENT_SOURCES`].
 const CORE_SOURCES: &[(&str, &str)] = sources![
     "src/acceptance_plan.rs",
+    "src/project_io.rs",
     "src/tools.rs",
     "src/contract.rs",
     "src/cli.rs",

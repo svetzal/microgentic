@@ -51,32 +51,43 @@ impl Experiment {
         let base = workspace.base.clone();
         let root = workspace.project.clone();
         // Project guidance must never reach benchmark or contract runs.
-        std::fs::write(
-            root.join("AGENTS.md"),
-            format!("{SENTINEL}: benchmark runs must never see this.\n"),
-        )
-        .expect("project guidance");
+        workspace
+            .files
+            .write(
+                root.join("AGENTS.md"),
+                format!("{SENTINEL}: benchmark runs must never see this.\n"),
+            )
+            .expect("project guidance");
         let contract = base.join("contract.json");
-        std::fs::write(
-            &contract,
-            json!({
-                "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
-                "guidance": PROMPT,
-                "read_scope": ["./**"],
-                "write_scope": ["./**"],
-                "probes": [],
-            })
-            .to_string(),
-        )
-        .expect("contract");
+        workspace
+            .files
+            .write(
+                &contract,
+                json!({
+                    "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
+                    "guidance": PROMPT,
+                    "read_scope": ["./**"],
+                    "write_scope": ["./**"],
+                    "probes": [],
+                })
+                .to_string(),
+            )
+            .expect("contract");
         let config = workspace.config.clone();
-        std::fs::write(
-            &config,
-            "invalid personal config: must never be read by benchmarks",
-        )
-        .expect("personal config");
-        std::fs::write(base.join("task.md"), PROMPT).expect("goal");
-        std::fs::write(base.join("expected.txt"), "expected artifact\n")
+        workspace
+            .files
+            .write(
+                &config,
+                "invalid personal config: must never be read by benchmarks",
+            )
+            .expect("personal config");
+        workspace
+            .files
+            .write(base.join("task.md"), PROMPT)
+            .expect("goal");
+        workspace
+            .files
+            .write(base.join("expected.txt"), "expected artifact\n")
             .expect("expected artifact");
         Self {
             workspace,
@@ -214,7 +225,10 @@ fn capture(
     let summary: Value = serde_json::from_str(&stdout(&output))
         .unwrap_or_else(|error| panic!("{label}: the summary is not JSON: {error}"));
     assert!(
-        !experiment.workspace.state.exists(),
+        !experiment
+            .workspace
+            .files
+            .exists(&experiment.workspace.state),
         "{label}: isolated run created personal state"
     );
     let trace_files: Vec<PathBuf> = if case == Case::Sequential {
@@ -239,7 +253,7 @@ fn capture(
     );
     let records: Vec<Value> = trace_files
         .iter()
-        .flat_map(|file| trace_records(file))
+        .flat_map(|file| experiment.workspace.trace_records(file))
         .collect();
     let of_kind = |kind: &str| -> Vec<Value> {
         records

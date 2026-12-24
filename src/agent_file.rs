@@ -12,6 +12,7 @@
 //!
 //! The body enters the system context whole or not at all. A body larger
 //! than its budget stops the run before it starts; it is never truncated.
+use crate::project_io::{ProjectFiles, RunIo};
 use crate::sha256::sha256_hex;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -86,12 +87,21 @@ pub fn search_dirs(config_dir: Option<&Path>, home: Option<&Path>) -> Vec<PathBu
 /// name is an error naming every directory searched and the agents found
 /// there.
 pub fn resolve(value: &str, cwd: &Path, search: &[PathBuf]) -> Result<PathBuf> {
+    resolve_in(RunIo::current().files(), value, cwd, search)
+}
+
+pub(crate) fn resolve_in(
+    files: &dyn ProjectFiles,
+    value: &str,
+    cwd: &Path,
+    search: &[PathBuf],
+) -> Result<PathBuf> {
     if value.trim().is_empty() {
         bail!("--agent needs an agent name or a path to an agent file");
     }
     if is_path(value) {
         let path = cwd.join(value);
-        if !path.is_file() {
+        if !files.is_file(&path) {
             bail!("agent file {} does not exist", path.display());
         }
         return Ok(path);
@@ -99,13 +109,13 @@ pub fn resolve(value: &str, cwd: &Path, search: &[PathBuf]) -> Result<PathBuf> {
     if let Some(found) = search
         .iter()
         .map(|dir| dir.join(format!("{value}.md")))
-        .find(|path| path.is_file())
+        .find(|path| files.is_file(path))
     {
         return Ok(found);
     }
     let mut message = format!("no agent named {value:?}; looked for {value}.md in:");
     for dir in search {
-        let names = available_names(dir);
+        let names = available_names(files, dir);
         let found = if names.is_empty() {
             "no agents found".to_owned()
         } else {
@@ -119,14 +129,15 @@ pub fn resolve(value: &str, cwd: &Path, search: &[PathBuf]) -> Result<PathBuf> {
 
 /// Agent names available in a directory: the stems of its `.md` files,
 /// sorted.
-fn available_names(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn available_names(files: &dyn ProjectFiles, dir: &Path) -> Vec<String> {
+    let Ok(entries) = files.list(dir) else {
         return Vec::new();
     };
     let mut names: Vec<String> = entries
+        .into_iter()
         .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "md"))
+        .map(|entry| entry.path)
+        .filter(|path| files.is_file(path) && path.extension().is_some_and(|ext| ext == "md"))
         .filter_map(|path| path.file_stem()?.to_str().map(str::to_owned))
         .collect();
     names.sort();
@@ -135,11 +146,16 @@ fn available_names(dir: &Path) -> Vec<String> {
 
 /// Read and parse an agent file.
 pub fn load(path: &Path) -> Result<AgentFile> {
+    load_in(RunIo::current().files(), path)
+}
+
+pub(crate) fn load_in(files: &dyn ProjectFiles, path: &Path) -> Result<AgentFile> {
     let path = std::path::absolute(path)
         .with_context(|| format!("resolving agent file {}", path.display()))?;
-    let bytes = std::fs::metadata(&path)
+    let bytes = files
+        .metadata(&path)
         .with_context(|| format!("reading agent file {}", path.display()))?
-        .len();
+        .len;
     if bytes > MAX_READ_BYTES {
         bail!(
             "agent file {} is larger than {} KiB; use a leaner agent file",
@@ -147,8 +163,9 @@ pub fn load(path: &Path) -> Result<AgentFile> {
             MAX_READ_BYTES / 1024
         );
     }
-    let content =
-        std::fs::read(&path).with_context(|| format!("reading agent file {}", path.display()))?;
+    let content = files
+        .read(&path)
+        .with_context(|| format!("reading agent file {}", path.display()))?;
     decode(path, bytes, content)
 }
 
@@ -332,18 +349,13 @@ impl AgentFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_io::memory::MemoryProject;
 
     const CRAFTSPERSON: &str = "---\nname: rust-craftsperson\ndescription: Use this agent when writing Rust.\n  It spans lines.\ntools: Read, Edit\nmodel: opus\ncolor: orange\n---\n\n## Core Identity\n\nYou are a careful Rust engineer.\n";
 
-    fn dir() -> (tempfile::TempDir, PathBuf) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        (temp, root)
-    }
-
-    fn write(path: &Path, text: &str) -> PathBuf {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
+    fn write(project: &MemoryProject, path: &Path, text: &str) -> PathBuf {
+        project.create_dir_all(path.parent().unwrap()).unwrap();
+        project.write(path, text).unwrap();
         path.to_path_buf()
     }
 
@@ -372,27 +384,35 @@ mod tests {
 
     #[test]
     fn names_resolve_in_search_order() {
-        let (_temp, root) = dir();
+        let project = MemoryProject::new();
+        let root = project.path();
         let config = root.join("config/agents");
         let claude = root.join("home/.claude/agents");
         let both = [config.clone(), claude.clone()];
-        let in_claude = write(&claude.join("reviewer.md"), "Review.");
-        assert_eq!(resolve("reviewer", &root, &both).unwrap(), in_claude);
-        let in_config = write(&config.join("reviewer.md"), "Review here.");
-        assert_eq!(resolve("reviewer", &root, &both).unwrap(), in_config);
+        let in_claude = write(&project, &claude.join("reviewer.md"), "Review.");
+        assert_eq!(
+            resolve_in(&project, "reviewer", root, &both).unwrap(),
+            in_claude
+        );
+        let in_config = write(&project, &config.join("reviewer.md"), "Review here.");
+        assert_eq!(
+            resolve_in(&project, "reviewer", root, &both).unwrap(),
+            in_config
+        );
     }
 
     #[test]
     fn paths_resolve_against_the_working_directory_and_are_never_searched() {
-        let (_temp, root) = dir();
+        let project = MemoryProject::new();
+        let root = project.path();
         let search = [root.join("agents")];
-        write(&root.join("agents/reviewer.md"), "Review.");
-        let local = write(&root.join("work/local.md"), "Local.");
+        write(&project, &root.join("agents/reviewer.md"), "Review.");
+        let local = write(&project, &root.join("work/local.md"), "Local.");
         assert_eq!(
-            resolve("local.md", &root.join("work"), &search).unwrap(),
+            resolve_in(&project, "local.md", &root.join("work"), &search).unwrap(),
             local
         );
-        let error = resolve("./reviewer.md", &root.join("work"), &search)
+        let error = resolve_in(&project, "./reviewer.md", &root.join("work"), &search)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -406,13 +426,14 @@ mod tests {
 
     #[test]
     fn an_unknown_name_lists_each_directory_and_its_agents() {
-        let (_temp, root) = dir();
+        let project = MemoryProject::new();
+        let root = project.path();
         let config = root.join("config/agents");
         let claude = root.join("home/.claude/agents");
-        write(&claude.join("writer.md"), "Write.");
-        write(&claude.join("reviewer.md"), "Review.");
-        write(&claude.join("notes.txt"), "Not an agent.");
-        let error = resolve("rust", &root, &[config.clone(), claude.clone()])
+        write(&project, &claude.join("writer.md"), "Write.");
+        write(&project, &claude.join("reviewer.md"), "Review.");
+        write(&project, &claude.join("notes.txt"), "Not an agent.");
+        let error = resolve_in(&project, "rust", root, &[config.clone(), claude.clone()])
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -478,9 +499,10 @@ mod tests {
 
     #[test]
     fn load_reads_the_file_identity() {
-        let (_temp, root) = dir();
-        let path = write(&root.join("rust-craftsperson.md"), CRAFTSPERSON);
-        let agent = load(&path).unwrap();
+        let project = MemoryProject::new();
+        let root = project.path();
+        let path = write(&project, &root.join("rust-craftsperson.md"), CRAFTSPERSON);
+        let agent = load_in(&project, &path).unwrap();
         assert_eq!(agent.path, path);
         assert_eq!(agent.name, "rust-craftsperson");
         assert_eq!(agent.bytes, CRAFTSPERSON.len() as u64);
@@ -493,11 +515,12 @@ mod tests {
 
     #[test]
     fn load_refuses_binary_files_with_their_path() {
-        let (_temp, root) = dir();
+        let project = MemoryProject::new();
+        let root = project.path();
         let path = root.join("binary.md");
-        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        project.write(&path, [0xff, 0xfe, 0x00]).unwrap();
         assert_eq!(
-            load(&path).unwrap_err().to_string(),
+            load_in(&project, &path).unwrap_err().to_string(),
             format!("agent file {} is not UTF-8 text", path.display())
         );
     }

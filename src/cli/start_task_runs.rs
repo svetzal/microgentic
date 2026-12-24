@@ -149,7 +149,7 @@ fn delegate(wire: Wire) {
     let child_trace = path(&result["trace_file"]);
     let coordinator_trace = path(&summary["trace_file"]);
     assert_ne!(child_trace, coordinator_trace);
-    let started = trace_payloads(
+    let started = workspace.trace_payloads(
         &coordinator_trace,
         crate::runtime_events::SUBAGENT_TASK_STARTED,
     );
@@ -161,7 +161,7 @@ fn delegate(wire: Wire) {
     assert_eq!(started["guidance"], BRIEF);
     let contract_file = path(&started["contract_file"]);
     assert!(child_trace.starts_with(path(&started["trace_dir"])));
-    let finished = trace_payloads(
+    let finished = workspace.trace_payloads(
         &coordinator_trace,
         crate::runtime_events::SUBAGENT_TASK_FINISHED,
     );
@@ -171,11 +171,11 @@ fn delegate(wire: Wire) {
     );
     // The contract and the subagent's trace stay out of the project.
     for file in [&contract_file, &child_trace] {
-        assert!(file.is_file(), "{}", file.display());
+        assert!(workspace.files.is_file(file), "{}", file.display());
         assert!(!file.starts_with(&workspace.project), "{}", file.display());
     }
     let contract: Value =
-        serde_json::from_str(&std::fs::read_to_string(&contract_file).unwrap()).unwrap();
+        serde_json::from_str(&workspace.files.read_to_string(&contract_file).unwrap()).unwrap();
     assert_eq!(
         contract,
         json!({
@@ -183,9 +183,9 @@ fn delegate(wire: Wire) {
             "probes": [{"id": "grep-q-hi-hello-txt", "command": "grep -q hi hello.txt"}],
         })
     );
-    let delivered = trace_payloads(&child_trace, "agent.contract.probes.delivered");
+    let delivered = workspace.trace_payloads(&child_trace, "agent.contract.probes.delivered");
     assert_eq!(delivered[0]["probe_ids"], json!(["grep-q-hi-hello-txt"]));
-    let resolved = trace_payloads(&child_trace, "agent.contract.resolved");
+    let resolved = workspace.trace_payloads(&child_trace, "agent.contract.resolved");
     assert_eq!(resolved[0]["adapter_kind"], "explicit");
 }
 
@@ -232,17 +232,23 @@ fn a_masking_or_empty_check_is_rejected_before_anything_starts() {
         "Tool error: check 1 is empty; give a shell command such as \"make test\" or \"pytest\", or leave it out"
     );
     let trace = path(&summary["trace_file"]);
-    assert!(trace_payloads(&trace, crate::runtime_events::SUBAGENT_TASK_STARTED).is_empty());
-    assert!(!workspace.project.join("hello.txt").exists());
+    assert!(
+        workspace
+            .trace_payloads(&trace, crate::runtime_events::SUBAGENT_TASK_STARTED)
+            .is_empty()
+    );
+    assert!(!workspace.files.exists(workspace.project.join("hello.txt")));
 }
 
 fn contract(workspace: &Workspace) -> String {
     let contract = workspace.base.join("contract.json");
-    std::fs::write(
-        &contract,
-        json!({"guidance": "Finish.", "probes": []}).to_string(),
-    )
-    .expect("writing the contract");
+    workspace
+        .files
+        .write(
+            &contract,
+            json!({"guidance": "Finish.", "probes": []}).to_string(),
+        )
+        .expect("writing the contract");
     contract.display().to_string()
 }
 
@@ -296,7 +302,10 @@ fn start_task_is_offered_only_to_everyday_run() {
     assert!(!offers_start_task(&request), "{:?}", tool_names(&request));
 
     let session = workspace.base.join("session").join("conversation.json");
-    std::fs::create_dir_all(session.parent().unwrap()).expect("session directory");
+    workspace
+        .files
+        .create_dir_all(session.parent().unwrap())
+        .expect("session directory");
     let session = session.display().to_string();
     let worker = [
         &[

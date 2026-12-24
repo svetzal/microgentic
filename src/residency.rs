@@ -771,15 +771,9 @@ mod tests {
         }
     }
 
-    fn trace() -> (tempfile::TempDir, TraceRecorder) {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(temp.path()).unwrap();
-        (temp, trace)
-    }
-
     fn events(trace: &TraceRecorder, kind: &str) -> Vec<Value> {
-        std::fs::read_to_string(trace.path())
-            .unwrap()
+        trace
+            .recorded_jsonl()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter(|event| event["kind"] == kind)
@@ -812,7 +806,7 @@ mod tests {
 
     #[test]
     fn every_kind_of_item_gets_a_residency_record() {
-        let (_temp, trace) = trace();
+        let trace = TraceRecorder::in_memory();
         let residency = residency(Some(262_144));
         residency.activate_guidance(&trace, &discovery()).unwrap();
         let nested = crate::guidance::nested_message(&nested_file());
@@ -935,7 +929,7 @@ mod tests {
 
     #[test]
     fn nested_guidance_is_referenced_by_paths_inside_it_or_by_naming_it() {
-        let (_temp, trace) = trace();
+        let trace = TraceRecorder::in_memory();
         let residency = residency(None);
         let inside = HashMap::from([("path".to_string(), json!("sub/deep/file.rs"))]);
         let outside = HashMap::from([("path".to_string(), json!("subway/file.rs"))]);
@@ -1017,7 +1011,7 @@ mod tests {
 
     #[test]
     fn standing_context_is_measured_against_the_combined_limit() {
-        let (_temp, trace) = trace();
+        let trace = TraceRecorder::in_memory();
         let system = format!("Base.{SECTION_HEADING}{}", "g".repeat(32_000));
         for (tokens, limit, over) in [(Some(262_144), 39_321, false), (None, 4_800, true)] {
             let residency = residency(tokens);

@@ -59,7 +59,15 @@ pub struct InitialContextCatalog {
 
 impl InitialContextCatalog {
     pub fn from_path(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
+        Self::read_from(crate::project_io::RunIo::current().files(), path)
+    }
+
+    pub(crate) fn read_from(
+        files: &dyn crate::project_io::ProjectFiles,
+        path: &Path,
+    ) -> Result<Self> {
+        let text = files
+            .read_to_string(path)
             .with_context(|| format!("reading initial context catalog {}", path.display()))?;
         let catalog: Self = serde_json::from_str(&text)
             .with_context(|| format!("parsing initial context catalog {}", path.display()))?;

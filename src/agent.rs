@@ -4,7 +4,9 @@ mod stream_policy;
 mod turn_policy;
 
 use self::progress::{ProgressSource, SystemProgress};
-use self::run_setup::{PreparedRun, finish_run, is_action_only_tool, is_repair_tool, prepare_run};
+use self::run_setup::{
+    PreparedRun, Workplace, finish_run, is_action_only_tool, is_repair_tool, prepare_run,
+};
 use self::stream_policy::{
     ACTION_BOUNDARY_INTENT_HIT_LIMIT, CallProgress, ModelProgressState,
     NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER, REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT, StreamDecision,
@@ -18,6 +20,7 @@ use self::turn_policy::{
 use crate::acceptance_ledger::{AcceptanceLedgerSnapshot, AcceptanceLedgerSpec};
 use crate::openai_compatible::{Dialect, OpenAiCompatibleGateway};
 use crate::outcome::{HardStopCause, RunOutcome, WithheldGate};
+use crate::project_io::{CommandRequest, ProjectCommands, ProjectFiles, RunIo};
 use crate::sha256::sha256_hex;
 use crate::tools::{
     FileFingerprint, SuccessfulValidationSnapshot, ToolPolicySnapshot, ToolScope,
@@ -39,7 +42,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
-use tokio::process::Command;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
@@ -385,13 +387,17 @@ async fn run_agent_entry(
     config: AgentRunConfig,
     conversation: Option<Arc<crate::conversation::ConversationRun>>,
 ) -> Result<AgentRunSummary> {
+    let run_io = RunIo::current();
     #[cfg(test)]
     if let Ok(io) = crate::outcome_test_io::ACTIVE.try_with(Arc::clone) {
         let shared: Arc<dyn LlmGateway> = io.clone();
         return run_agent_with_gateway_inner(
+            Workplace {
+                io: run_io,
+                tool_root: io.tool_root.clone(),
+            },
             config,
             io.as_ref(),
-            io.tool_root.clone(),
             None,
             conversation,
             CancellationToken::new(),
@@ -399,15 +405,16 @@ async fn run_agent_entry(
         )
         .await;
     }
-    let tool_root = PathBuf::from(".")
-        .canonicalize()
+    let tool_root = run_io
+        .files()
+        .canonicalize(Path::new("."))
         .context("canonicalizing harness cwd")?;
     #[cfg(test)]
     let tool_root = crate::recovery_test_io::ACTIVE
         .try_with(|io| io.tool_root.clone())
         .unwrap_or(tool_root);
-    config.recovery.validate(&tool_root)?;
-    let evidence = crate::recovery::evidence(&config.recovery);
+    config.recovery.validate_in(&run_io, &tool_root)?;
+    let evidence = crate::recovery::evidence(&run_io.project, &config.recovery);
     let call = mojentic::llm::recovery::RecoveryCall::default();
     let cancellation = call.cancellation.clone();
     #[cfg(test)]
@@ -497,9 +504,12 @@ async fn run_agent_entry(
     // provider through the same recovery and cancellation.
     let gateway: Arc<dyn LlmGateway> = Arc::from(gateway);
     let result = run_agent_with_gateway_inner(
+        Workplace {
+            io: run_io,
+            tool_root,
+        },
         config,
         gateway.as_ref(),
-        tool_root,
         Some(evidence.clone()),
         conversation,
         cancellation,
@@ -553,14 +563,15 @@ fn requested_num_ctx(completion_config: &CompletionConfig) -> usize {
 
 #[cfg(test)]
 async fn run_agent_with_gateway<G: LlmGateway + ?Sized>(
+    io: RunIo,
     config: AgentRunConfig,
     gateway: &G,
     tool_root: PathBuf,
 ) -> Result<AgentRunSummary> {
     run_agent_with_gateway_inner(
+        Workplace { io, tool_root },
         config,
         gateway,
-        tool_root,
         None,
         None,
         CancellationToken::new(),
@@ -574,6 +585,7 @@ async fn run_agent_with_gateway<G: LlmGateway + ?Sized>(
 /// cancellation. It installs no signal handler of its own and never moves
 /// the process working directory.
 pub(crate) fn run_subagent<'a>(
+    io: RunIo,
     config: AgentRunConfig,
     gateway: &'a dyn LlmGateway,
     tool_root: PathBuf,
@@ -581,9 +593,9 @@ pub(crate) fn run_subagent<'a>(
     cancellation: CancellationToken,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AgentRunSummary>> + Send + 'a>> {
     Box::pin(run_agent_with_gateway_inner(
+        Workplace { io, tool_root },
         config,
         gateway,
-        tool_root,
         recovery_evidence,
         None,
         cancellation,
@@ -594,18 +606,18 @@ pub(crate) fn run_subagent<'a>(
 /// `shared_gateway` is the same gateway as `gateway`, as a handle a
 /// `start_task` subagent can keep; runs without one cannot offer it.
 async fn run_agent_with_gateway_inner<G: LlmGateway + ?Sized>(
+    place: Workplace,
     config: AgentRunConfig,
     gateway: &G,
-    tool_root: PathBuf,
     recovery_evidence: Option<Arc<crate::recovery::Evidence>>,
     conversation: Option<Arc<crate::conversation::ConversationRun>>,
     cancellation: CancellationToken,
     shared_gateway: Option<Arc<dyn LlmGateway>>,
 ) -> Result<AgentRunSummary> {
     let (run, messages) = prepare_run(
+        place,
         config,
         gateway,
-        tool_root,
         recovery_evidence,
         conversation,
         cancellation,
@@ -725,6 +737,7 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
             gateway,
             progress: SystemProgress {
                 provider: config.provider,
+                io: run.io.clone(),
                 throughput_registry_path: run.input.experiment_dir.join("model-throughput.jsonl"),
             },
             limits: StreamLimits {
@@ -898,7 +911,9 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
         })
         .await;
         if let Err(error) = &result {
-            let current = crate::stash::capture(&input.tool_root).await;
+            let current =
+                crate::stash::capture_in(self.run.io.project.commands.as_ref(), &input.tool_root)
+                    .await;
             let _ = trace.event(
                 "agent.git_stash.exit",
                 serde_json::json!({
@@ -1366,7 +1381,11 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
         self.final_summary.clone_from(&finished.response);
         let comparison =
             if needs_stash_check(&finished.response, *conversational, policy.total_tool_calls) {
-                let current = crate::stash::capture(&input.tool_root).await;
+                let current = crate::stash::capture_in(
+                    self.run.io.project.commands.as_ref(),
+                    &input.tool_root,
+                )
+                .await;
                 let comparison = crate::stash::compare(&baseline.stash, &current);
                 trace.event(
                     "agent.git_stash.completion_check",
@@ -1659,9 +1678,10 @@ fn declared_checks(
 
 /// A path the harness writes, canonical where it exists (or where its
 /// directory does), so a project snapshot can skip it.
-fn harness_path(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| {
-        match (path.parent().map(Path::canonicalize), path.file_name()) {
+fn harness_path(files: &dyn ProjectFiles, path: &Path) -> PathBuf {
+    files.canonicalize(path).unwrap_or_else(|_| {
+        let parent = path.parent().map(|parent| files.canonicalize(parent));
+        match (parent, path.file_name()) {
             (Some(Ok(parent)), Some(name)) => parent.join(name),
             _ => path.to_path_buf(),
         }
@@ -2202,14 +2222,18 @@ fn repair_depth_failure_summary(decision: &RepairDepthDecision) -> String {
     }
 }
 
-fn canonicalize_goal(experiment_dir: &Path, goal_file: &Path) -> Result<PathBuf> {
+fn canonicalize_goal(
+    files: &dyn ProjectFiles,
+    experiment_dir: &Path,
+    goal_file: &Path,
+) -> Result<PathBuf> {
     let candidate = if goal_file.is_absolute() {
         goal_file.to_path_buf()
     } else {
         experiment_dir.join(goal_file)
     };
-    let canonical = candidate
-        .canonicalize()
+    let canonical = files
+        .canonicalize(&candidate)
         .with_context(|| format!("canonicalizing goal file {}", candidate.display()))?;
     if !canonical.starts_with(experiment_dir) {
         anyhow::bail!("goal file must be inside experiment dir");
@@ -5002,19 +5026,23 @@ fn is_failed_validation_tool_result(content: &str) -> bool {
         && content.contains("\"repair_required\"")
 }
 
-fn progress_status_interval() -> Duration {
-    std::env::var("HARNESS_PROGRESS_STATUS_INTERVAL_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
+/// The interval between checks of a quiet stream, given the value of
+/// `HARNESS_PROGRESS_STATUS_INTERVAL_SECONDS`.
+fn progress_status_interval(configured: Option<&std::ffi::OsStr>) -> Duration {
+    configured
+        .and_then(|value| value.to_str()?.parse::<u64>().ok())
         .filter(|seconds| *seconds > 0)
         .map(Duration::from_secs)
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_PROGRESS_STATUS_INTERVAL_SECONDS))
 }
 
-async fn sample_runner_activity(provider: Provider) -> RunnerActivitySample {
+async fn sample_runner_activity(
+    commands: &dyn ProjectCommands,
+    provider: Provider,
+) -> RunnerActivitySample {
     let mut sample = RunnerActivitySample {
         source: format!("{} process", provider.as_str()),
-        process_active: sample_process_active(provider).await,
+        process_active: sample_process_active(commands, provider).await,
         model_loaded: None,
         accelerator_resident: None,
         accelerator_label: None,
@@ -5023,16 +5051,16 @@ async fn sample_runner_activity(provider: Provider) -> RunnerActivitySample {
         error: None,
     };
     if sample.gpu_utilization_percent.is_none() {
-        if let Some(utilization) = sample_nvidia_gpu_utilization().await {
+        if let Some(utilization) = sample_nvidia_gpu_utilization(commands).await {
             sample.source.push_str("+nvidia-smi");
             sample.gpu_utilization_percent = Some(utilization);
-        } else if let Some(utilization) = sample_rocm_gpu_utilization().await {
+        } else if let Some(utilization) = sample_rocm_gpu_utilization(commands).await {
             sample.source.push_str("+rocm-smi");
             sample.gpu_utilization_percent = Some(utilization);
-        } else if let Some(utilization) = sample_macmon_gpu_utilization().await {
+        } else if let Some(utilization) = sample_macmon_gpu_utilization(commands).await {
             sample.source.push_str("+macmon");
             sample.gpu_utilization_percent = Some(utilization);
-        } else if let Some(utilization) = sample_powermetrics_gpu_utilization().await {
+        } else if let Some(utilization) = sample_powermetrics_gpu_utilization(commands).await {
             sample.source.push_str("+powermetrics");
             sample.gpu_utilization_percent = Some(utilization);
         }
@@ -5040,8 +5068,9 @@ async fn sample_runner_activity(provider: Provider) -> RunnerActivitySample {
     sample
 }
 
-async fn sample_process_active(provider: Provider) -> Option<bool> {
+async fn sample_process_active(commands: &dyn ProjectCommands, provider: Provider) -> Option<bool> {
     command_output(
+        commands,
         "pgrep",
         &[
             "-fl",
@@ -5058,8 +5087,9 @@ async fn sample_process_active(provider: Provider) -> Option<bool> {
     .map(|output| !output.trim().is_empty())
 }
 
-async fn sample_nvidia_gpu_utilization() -> Option<f64> {
+async fn sample_nvidia_gpu_utilization(commands: &dyn ProjectCommands) -> Option<f64> {
     command_output(
+        commands,
         "nvidia-smi",
         &[
             "--query-gpu=utilization.gpu",
@@ -5071,18 +5101,19 @@ async fn sample_nvidia_gpu_utilization() -> Option<f64> {
     .and_then(|output| parse_max_number(&output))
 }
 
-async fn sample_rocm_gpu_utilization() -> Option<f64> {
-    command_output("rocm-smi", &["--showuse"])
+async fn sample_rocm_gpu_utilization(commands: &dyn ProjectCommands) -> Option<f64> {
+    command_output(commands, "rocm-smi", &["--showuse"])
         .await
         .ok()
         .and_then(|output| parse_first_percent_for_keyword(&output, "GPU"))
 }
 
-async fn sample_macmon_gpu_utilization() -> Option<f64> {
+async fn sample_macmon_gpu_utilization(commands: &dyn ProjectCommands) -> Option<f64> {
     if std::env::consts::OS != "macos" {
         return None;
     }
     command_output_with_timeout(
+        commands,
         "macmon",
         &["pipe", "-s", "1"],
         MACMON_SAMPLE_TIMEOUT_SECONDS,
@@ -5092,11 +5123,14 @@ async fn sample_macmon_gpu_utilization() -> Option<f64> {
     .and_then(|output| parse_macmon_gpu_utilization(&output))
 }
 
-async fn sample_powermetrics_gpu_utilization() -> Option<f64> {
-    if std::env::consts::OS != "macos" || command_output("id", &["-u"]).await.ok()?.trim() != "0" {
+async fn sample_powermetrics_gpu_utilization(commands: &dyn ProjectCommands) -> Option<f64> {
+    if std::env::consts::OS != "macos"
+        || command_output(commands, "id", &["-u"]).await.ok()?.trim() != "0"
+    {
         return None;
     }
     command_output(
+        commands,
         "powermetrics",
         &["--samplers", "gpu_power", "-n", "1", "-i", "1000"],
     )
@@ -5105,23 +5139,27 @@ async fn sample_powermetrics_gpu_utilization() -> Option<f64> {
     .and_then(|output| parse_first_percent_for_keyword(&output, "GPU"))
 }
 
-async fn command_output(program: &str, args: &[&str]) -> std::result::Result<String, String> {
-    command_output_with_timeout(program, args, RUNNER_SAMPLE_TIMEOUT_SECONDS).await
+async fn command_output(
+    commands: &dyn ProjectCommands,
+    program: &str,
+    args: &[&str],
+) -> std::result::Result<String, String> {
+    command_output_with_timeout(commands, program, args, RUNNER_SAMPLE_TIMEOUT_SECONDS).await
 }
 
 async fn command_output_with_timeout(
+    commands: &dyn ProjectCommands,
     program: &str,
     args: &[&str],
     timeout_seconds: u64,
 ) -> std::result::Result<String, String> {
-    let mut command = Command::new(program);
-    command.args(args).kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(timeout_seconds), command.output()).await {
+    let running = commands.run(CommandRequest::new(program, args));
+    match tokio::time::timeout(Duration::from_secs(timeout_seconds), running).await {
         Ok(Ok(output)) if output.status.success() => {
             Ok(String::from_utf8_lossy(&output.stdout).to_string())
         }
         Ok(Ok(output)) => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
-        Ok(Err(error)) => Err(error.to_string()),
+        Ok(Err(error)) => Err(error.into_io().to_string()),
         Err(_) => Err(format!("{program} timed out after {timeout_seconds}s")),
     }
 }
@@ -5202,20 +5240,21 @@ fn throughput_sample<G: LlmGateway + ?Sized>(
     })
 }
 
-fn append_throughput_sample(path: &Path, sample: &ThroughputSample) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("opening throughput registry {}", path.display()))?;
-    serde_json::to_writer(&mut file, sample)?;
-    use std::io::Write;
-    file.write_all(b"\n")?;
-    Ok(())
+fn append_throughput_sample(
+    files: &dyn ProjectFiles,
+    path: &Path,
+    sample: &ThroughputSample,
+) -> Result<()> {
+    let mut line = serde_json::to_vec(sample)?;
+    line.push(b'\n');
+    files
+        .append(path, &line)
+        .with_context(|| format!("opening throughput registry {}", path.display()))
 }
 
-fn read_throughput_samples(path: &Path) -> Vec<ThroughputSample> {
-    std::fs::read_to_string(path)
+fn read_throughput_samples(files: &dyn ProjectFiles, path: &Path) -> Vec<ThroughputSample> {
+    files
+        .read_to_string(path)
         .map(|content| parse_throughput_samples(&content))
         .unwrap_or_default()
 }
@@ -6123,6 +6162,7 @@ mod tests {
         ACTION_BOUNDARY_INTENT_HIT_GAP_TOKENS, STALLED_CONFIRMATION_CHECKS, classify_model_progress,
     };
     use super::*;
+    use crate::project_io::memory::{MemoryProject, Reply};
 
     #[test]
     fn declared_checks_follow_the_runtime_state_and_a_passed_probe_from_an_older_epoch_is_stale() {
@@ -6336,15 +6376,26 @@ mod tests {
         assert_eq!(default_repair_exit_thinking_tokens(), 0);
     }
 
+    fn unrestricted_scope(project: &MemoryProject) -> ToolScope {
+        ToolScope::new_profiled_in(
+            project.io(),
+            project.path().to_owned(),
+            Arc::new(TraceRecorder::in_memory()),
+            crate::profile::default_profile().profile_ref(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn sibling_line_range_calls_share_the_observed_coordinate_space() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let file = workspace.join("example.txt");
-        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
-        let trace = Arc::new(TraceRecorder::create(&temp.path().join("traces")).unwrap());
-        let scope = ToolScope::new(workspace, trace).unwrap();
+        let project = MemoryProject::new();
+        let file = project.path().join("example.txt");
+        project
+            .write(&file, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n")
+            .unwrap();
+        let scope = unrestricted_scope(&project);
         scope.configure_tool_surface(ToolSurface::LineRange);
         let tools = coding_tools(&scope);
         let calls = vec![
@@ -6375,7 +6426,7 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.values().all(|result| result.ok));
         assert_eq!(
-            std::fs::read_to_string(file).unwrap(),
+            project.read_to_string(file).unwrap(),
             "one\nTWO-A\nTWO-B\nthree\nfour\nfive\nSIX\nseven\n"
         );
         let policy = scope.policy_snapshot();
@@ -6385,13 +6436,12 @@ mod tests {
 
     #[tokio::test]
     async fn sibling_insert_and_replace_calls_share_the_observed_coordinate_space() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let file = workspace.join("example.txt");
-        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
-        let trace = Arc::new(TraceRecorder::create(&temp.path().join("traces")).unwrap());
-        let scope = ToolScope::new(workspace, trace).unwrap();
+        let project = MemoryProject::new();
+        let file = project.path().join("example.txt");
+        project
+            .write(&file, "one\ntwo\nthree\nfour\nfive\n")
+            .unwrap();
+        let scope = unrestricted_scope(&project);
         scope.configure_tool_surface(ToolSurface::LineRangeInsert);
         let tools = coding_tools(&scope);
         let calls = vec![
@@ -6422,7 +6472,7 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.values().all(|result| result.ok));
         assert_eq!(
-            std::fs::read_to_string(file).unwrap(),
+            project.read_to_string(file).unwrap(),
             "one\ntwo\nTWO-AND-A-HALF\nthree\nFOUR\nfive\n"
         );
         assert_eq!(scope.policy_snapshot().total_write_operations, 1);
@@ -6430,13 +6480,12 @@ mod tests {
 
     #[tokio::test]
     async fn sibling_unified_edits_share_the_observed_coordinate_space() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let file = workspace.join("example.txt");
-        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
-        let trace = Arc::new(TraceRecorder::create(&temp.path().join("traces")).unwrap());
-        let scope = ToolScope::new(workspace, trace).unwrap();
+        let project = MemoryProject::new();
+        let file = project.path().join("example.txt");
+        project
+            .write(&file, "one\ntwo\nthree\nfour\nfive\n")
+            .unwrap();
+        let scope = unrestricted_scope(&project);
         scope.configure_tool_surface(ToolSurface::UnifiedLineEdit);
         let tools = coding_tools(&scope);
         let calls = vec![
@@ -6468,7 +6517,7 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.values().all(|result| result.ok));
         assert_eq!(
-            std::fs::read_to_string(file).unwrap(),
+            project.read_to_string(file).unwrap(),
             "one\ntwo\nTWO-AND-A-HALF\nthree\nFOUR\nfive\n"
         );
         assert_eq!(scope.policy_snapshot().total_write_operations, 1);
@@ -6756,8 +6805,7 @@ mod tests {
 
     #[test]
     fn canonical_file_projection_retains_each_native_reasoning_turn_once() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(temp.path()).unwrap();
+        let trace = TraceRecorder::in_memory();
         let mut messages = Vec::new();
         for id in ["read-1", "read-2"] {
             let mut exchange = read_exchange(id, "src/main.rs", 1, 1, 1, "fn main() {}", false);
@@ -6790,8 +6838,7 @@ mod tests {
 
     #[test]
     fn coalesces_repeated_continuation_reads_into_one_file_observation() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let lines = (1..=200)
             .map(|line| format!("line-{line:03}-{}", "x".repeat(60)))
             .collect::<Vec<_>>();
@@ -6864,7 +6911,7 @@ mod tests {
             lines.join("\n")
         );
         assert!(messages.iter().map(message_chars).sum::<usize>() < original_chars);
-        let trace_content = std::fs::read_to_string(trace.path()).unwrap();
+        let trace_content = trace.recorded_jsonl();
         assert!(trace_content.contains("llm.context_assembly.file_observations_coalesced"));
         assert!(trace_content.contains("\"authoritative_provider_projection\":true"));
         assert!(content.contains("  1|line-001-"));
@@ -6873,8 +6920,7 @@ mod tests {
 
     #[test]
     fn first_read_becomes_an_authoritative_line_numbered_projection() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let lines = (1..=120)
             .map(|line| format!("content-{line:03}-{}", "x".repeat(60)))
             .collect::<Vec<_>>();
@@ -6912,8 +6958,7 @@ mod tests {
 
     #[test]
     fn mixed_tool_batch_projects_reads_and_preserves_other_tool_results() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let read_call = LlmToolCall {
             id: Some("mixed-read".to_string()),
             name: "read_file".to_string(),
@@ -6992,8 +7037,7 @@ mod tests {
 
     #[test]
     fn observational_shell_does_not_split_the_canonical_file_projection() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let lines = (1..=120)
             .map(|line| format!("line-{line:03}-{}", "x".repeat(40)))
             .collect::<Vec<_>>();
@@ -7078,8 +7122,7 @@ mod tests {
 
     #[test]
     fn constrained_projection_reports_missing_ranges_for_the_known_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let lines = (1..=600)
             .map(|line| format!("line-{line:03}-{}", "x".repeat(60)))
             .collect::<Vec<_>>();
@@ -7132,8 +7175,7 @@ mod tests {
 
     #[test]
     fn file_observation_coalescing_does_not_cross_mutation_boundaries() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let content = "unchanged line ".repeat(1_000);
         let mut messages = read_exchange("read-before", "src/main.rs", 1, 1, 1, &content, false);
         let write_call = LlmToolCall {
@@ -7183,8 +7225,7 @@ mod tests {
 
     #[test]
     fn confirmed_mutation_keeps_file_projection_versions_isolated() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let before = "before mutation ".repeat(200);
         let after = "after mutation ".repeat(200);
         let mut messages = read_exchange("read-before-1", "src/main.rs", 1, 1, 1, &before, false);
@@ -7271,8 +7312,7 @@ mod tests {
 
     #[test]
     fn file_observation_coalescing_rejects_conflicting_overlap() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let mut messages = read_exchange(
             "read-1",
             "src/main.rs",
@@ -7296,13 +7336,13 @@ mod tests {
         coalesce_retained_file_observations(&mut messages, &trace, 2, 4, 131_072).unwrap();
 
         assert_eq!(serde_json::to_string(&messages).unwrap(), original);
-        let trace_content = std::fs::read_to_string(trace.path()).unwrap();
+        let trace_content = trace.recorded_jsonl();
         assert!(trace_content.contains("file_observation_coalescing_skipped"));
         assert!(trace_content.contains("conflicting_content_or_total_lines"));
     }
 
     #[test]
-    #[ignore = "set HARNESS_FILE_OBSERVATION_REPLAY_TRACE to a preserved JSONL trace"]
+    #[ignore = "integration: set HARNESS_FILE_OBSERVATION_REPLAY_TRACE to a preserved JSONL trace"]
     fn replay_preserved_file_observations() {
         let trace_path = std::env::var("HARNESS_FILE_OBSERVATION_REPLAY_TRACE")
             .expect("HARNESS_FILE_OBSERVATION_REPLAY_TRACE is required");
@@ -7484,7 +7524,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "set HARNESS_FILE_OBSERVATION_REPLAY_TRACE to a preserved JSONL trace"]
+    #[ignore = "integration: set HARNESS_FILE_OBSERVATION_REPLAY_TRACE to a preserved JSONL trace"]
     fn replay_preserved_provider_request_as_one_file_projection() {
         let trace_path = std::env::var("HARNESS_FILE_OBSERVATION_REPLAY_TRACE")
             .expect("HARNESS_FILE_OBSERVATION_REPLAY_TRACE is required");
@@ -7522,8 +7562,7 @@ mod tests {
                     .is_some_and(|content| content.starts_with(FILE_OBSERVATION_PREFIX))
             })
             .count();
-        let temp = tempfile::tempdir().unwrap();
-        let replay_trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let replay_trace = TraceRecorder::in_memory();
 
         coalesce_retained_file_observations(
             &mut messages,
@@ -7571,8 +7610,7 @@ mod tests {
 
     #[test]
     fn compact_retained_tool_results_summarizes_old_large_payloads() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let mut messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
         for index in 0..=RETAIN_RAW_TOOL_RESULT_RECENT_COUNT {
             messages.push(LlmMessage {
@@ -7640,15 +7678,14 @@ mod tests {
                 .iter()
                 .any(|component| component.inclusion_reason == "retained_summarized_tool_result")
         );
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"llm.context_assembly.tool_result_compacted\""));
         assert!(content.contains("\"tool_name\":\"read_file\""));
     }
 
     #[test]
     fn full_transcript_policy_keeps_large_tool_results_raw() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let mut messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
         messages.push(LlmMessage {
             role: MessageRole::Tool,
@@ -7681,14 +7718,13 @@ mod tests {
                 .unwrap()
                 .starts_with(TOOL_RESULT_SUMMARY_PREFIX)
         );
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(!content.contains("llm.context_assembly.tool_result_compacted"));
     }
 
     #[test]
     fn validation_repair_packet_preserves_latest_failed_validation() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let mut messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
         messages.push(LlmMessage {
             role: MessageRole::Tool,
@@ -7763,8 +7799,7 @@ mod tests {
 
     #[test]
     fn summarized_repair_handoff_uses_repair_packet_compaction_only_under_red_pressure() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let failed_validation = serde_json::json!({
             "validation_probe": true,
             "success": false,
@@ -7829,7 +7864,7 @@ mod tests {
                 .and_then(|message| message.content.as_deref())
                 .is_some_and(|content| content.contains("\"validation_probe\":true"))
         );
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"llm.context_assembly.validation_repair_handoff\""));
         assert!(content.contains("\"effective_repair_handoff\":true"));
     }
@@ -7959,8 +7994,7 @@ mod tests {
 
     #[test]
     fn progress_status_records_automatic_interrupt() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let projection = ModelProgressProjection {
             conservative_tokens_per_second: 1.0,
             sample_count: 0,
@@ -7983,7 +8017,7 @@ mod tests {
         })
         .unwrap();
 
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"progress_state\":\"Stalled\""));
         assert!(content.contains("\"automatic_interrupt\":true"));
         assert!(content.contains("\"projected_allowance_exceeded\":true"));
@@ -8911,12 +8945,11 @@ mod tests {
 
     #[test]
     fn run_failed_trace_records_transport_error_context() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(&temp.path().join("traces")).unwrap();
+        let trace = TraceRecorder::in_memory();
         let config = AgentRunConfig {
             recovery: Default::default(),
             provider: Provider::Omlx,
-            experiment_dir: temp.path().join("experiment"),
+            experiment_dir: PathBuf::from("/experiment"),
             trace_dir: None,
             goal_file: PathBuf::from("task.md"),
             contract_file: None,
@@ -8957,12 +8990,12 @@ mod tests {
             Some(1),
             &error,
             &config,
-            &temp.path().join("workspace"),
-            &temp.path().join("experiment/task.md"),
+            Path::new("/workspace"),
+            Path::new("/experiment/task.md"),
         )
         .unwrap();
 
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         assert!(content.contains("\"kind\":\"run.failed\""));
         assert!(content.contains("agent.stream"));
         assert!(content.contains("unexpected EOF during chunk size line"));
@@ -8984,11 +9017,11 @@ mod tests {
             Some(2),
             &stop,
             &config,
-            &temp.path().join("workspace"),
-            &temp.path().join("experiment/task.md"),
+            Path::new("/workspace"),
+            Path::new("/experiment/task.md"),
         )
         .unwrap();
-        let content = std::fs::read_to_string(trace.path()).unwrap();
+        let content = trace.recorded_jsonl();
         let record: serde_json::Value =
             serde_json::from_str(content.lines().last().unwrap()).unwrap();
         assert_eq!(
@@ -9004,7 +9037,10 @@ mod tests {
     #[tokio::test]
     async fn fixture_retains_tool_only_turn_context_across_outer_turns() {
         let fixture = AgentFixture::new("Map the workspace and finish.");
-        std::fs::write(fixture.workspace.join("src.txt"), "hello").unwrap();
+        fixture
+            .project
+            .write(fixture.workspace.join("src.txt"), "hello")
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk("list_tree", HashMap::new())],
             vec![],
@@ -9014,7 +9050,7 @@ mod tests {
         let summary = fixture.run(&gateway, 3).await;
 
         assert_eq!(summary.final_summary, "DONE");
-        let trace = std::fs::read_to_string(&summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(&summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.turn.tool_only_response\""));
         let turn_two_ledgers = trace_payloads(&trace, "llm.context_assembly.ledger")
             .into_iter()
@@ -9028,7 +9064,7 @@ mod tests {
     #[tokio::test]
     async fn fixture_writes_traces_outside_the_tool_visible_root_when_configured() {
         let fixture = AgentFixture::new("Stop explicitly.");
-        let external_traces = fixture._temp.path().join("external-traces");
+        let external_traces = fixture.project.path().join("external-traces");
         let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Content(
             "FAIL intentionally stopped".to_string(),
         )]]);
@@ -9038,8 +9074,8 @@ mod tests {
             .await;
 
         assert!(summary.trace_file.starts_with(&external_traces));
-        assert!(!fixture.experiment.join("traces").exists());
-        assert!(summary.trace_file.is_file());
+        assert!(!fixture.project.exists(fixture.experiment.join("traces")));
+        assert!(fixture.project.is_file(&summary.trace_file));
     }
 
     #[tokio::test]
@@ -9069,7 +9105,7 @@ mod tests {
             config.context_window_tokens = configured;
             config.context_window = known.clone();
             let summary = fixture.run_with_config(&gateway, config).await;
-            let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+            let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
             let request = trace_payloads(&trace, "llm.provider_request.assembled").remove(0);
             let ledger = trace_payloads(&trace, "llm.context_assembly.ledger").remove(0);
             // The policy window and band stay on the configured value.
@@ -9126,7 +9162,7 @@ mod tests {
                 StreamChunk::Metrics(timed),
             ]]);
             let summary = fixture.run(&gateway, 1).await;
-            let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+            let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
             let response = trace_payloads(&trace, "llm.context_assembly.response").remove(0);
             assert_eq!(response["first_token_kind"], kind);
             assert_eq!(response["time_to_first_token_ms"], 120);
@@ -9139,7 +9175,7 @@ mod tests {
         let fixture = AgentFixture::new("Finish.");
         let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Content("DONE".to_string())]]);
         let summary = fixture.run(&gateway, 1).await;
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         let response = trace_payloads(&trace, "llm.context_assembly.response").remove(0);
         assert!(response["first_token_kind"].is_null(), "{response}");
         assert!(response["time_to_first_token_ms"].is_null(), "{response}");
@@ -9162,7 +9198,7 @@ mod tests {
             summary.final_summary,
             "turn 3 produced 3 consecutive empty responses with no tool calls or final text"
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.turn.empty_response_escalated\""));
         assert!(trace.contains("\"kind\":\"agent.turn.empty_response_hard_failed\""));
         assert!(trace.contains("\"consecutive_empty_responses\":3"));
@@ -9191,7 +9227,7 @@ mod tests {
         let summary = fixture.run(&gateway, 2).await;
 
         assert_eq!(summary.final_summary, "DONE");
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"llm.stream.thinking\""));
         assert!(trace.contains("\"kind\":\"agent.turn.thinking_only_response\""));
         assert!(trace.contains("\"thinking_chars_this_turn\":49"));
@@ -9227,7 +9263,7 @@ mod tests {
             summary.final_summary,
             "turn 2 produced 2 consecutive hidden-only no-action responses without source mutation, validation probe, or final text"
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.turn.hidden_only_no_action\""));
         assert!(trace.contains("\"kind\":\"agent.turn.hidden_only_no_action_escalated\""));
         assert!(trace.contains("\"kind\":\"agent.turn.hidden_only_no_action_hard_failed\""));
@@ -9265,7 +9301,7 @@ mod tests {
         assert_eq!(gateway.reasoning_efforts(), vec![None, None]);
         assert_eq!(gateway.tool_counts(), vec![5, 5]);
 
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.reasoning_checkpoint.captured\""));
         assert!(trace.contains("\"kind\":\"agent.reasoning_checkpoint.delivered\""));
         assert!(trace.contains("\"tool_surface_narrowed_next_turn\":false"));
@@ -9293,10 +9329,10 @@ mod tests {
 
         let summary = fixture.run_with_constrained_action_only(&gateway, 2).await;
 
-        assert!(!fixture.workspace.join("src/lib.rs").exists());
+        assert!(!fixture.project.exists(fixture.workspace.join("src/lib.rs")));
         assert_eq!(gateway.reasoning_efforts(), vec![None, None, None]);
         assert_eq!(gateway.tool_counts(), vec![5, 5, 5]);
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         let provider_requests = trace_payloads(
             &trace,
             crate::runtime_events::LLM_PROVIDER_REQUEST_ASSEMBLED,
@@ -9313,7 +9349,10 @@ mod tests {
     #[tokio::test]
     async fn progress_frame_counts_do_not_inflate_final_tool_call_batch() {
         let fixture = AgentFixture::new("Inspect one file, then finish.");
-        std::fs::write(fixture.workspace.join("one.txt"), "one\n").unwrap();
+        fixture
+            .project
+            .write(fixture.workspace.join("one.txt"), "one\n")
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![
                 StreamChunk::Progress(stream_progress(1, 0, 1, 1)),
@@ -9329,7 +9368,7 @@ mod tests {
         let summary = fixture.run(&gateway, 2).await;
 
         assert_eq!(summary.final_summary, "DONE");
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         let normalized = trace_payloads(&trace, "llm.response.tool_call.normalized");
         assert_eq!(normalized.len(), 1);
         assert_eq!(normalized[0]["response_index"], json!(0));
@@ -9346,7 +9385,10 @@ mod tests {
     async fn normalized_response_trace_preserves_each_batched_call_identity() {
         let fixture = AgentFixture::new("Inspect the scoped files, then finish.");
         for name in ["one.txt", "two.txt", "three.txt"] {
-            std::fs::write(fixture.workspace.join(name), format!("{name}\n")).unwrap();
+            fixture
+                .project
+                .write(fixture.workspace.join(name), format!("{name}\n"))
+                .unwrap();
         }
         let calls = ["one.txt", "two.txt", "three.txt"]
             .into_iter()
@@ -9365,7 +9407,7 @@ mod tests {
         let summary = fixture.run(&gateway, 2).await;
 
         assert_eq!(summary.final_summary, "DONE");
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         let normalized = trace_payloads(&trace, "llm.response.tool_call.normalized");
         assert_eq!(normalized.len(), 3);
         for (index, path) in ["one.txt", "two.txt", "three.txt"].into_iter().enumerate() {
@@ -9409,7 +9451,7 @@ mod tests {
 
         let summary = fixture.run(&gateway, 2).await;
 
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         let normalized = trace_payloads(&trace, "llm.response.tool_call.normalized");
         assert_eq!(normalized.len(), 1);
         assert_eq!(normalized[0]["arguments_complete"], json!(false));
@@ -9426,7 +9468,11 @@ mod tests {
             normalized[0]["arguments_sha256"].as_str().unwrap().len(),
             64
         );
-        assert!(fixture.workspace.join("artifact.txt").is_file());
+        assert!(
+            fixture
+                .project
+                .is_file(fixture.workspace.join("artifact.txt"))
+        );
     }
 
     #[tokio::test]
@@ -9448,7 +9494,7 @@ mod tests {
             summary.final_summary,
             "turn 2 produced 2 consecutive action-boundary interrupts without required source progress or fresh validation"
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.action_boundary.no_action\""));
         assert!(trace.contains("\"kind\":\"agent.action_boundary.prompted\""));
         assert!(trace.contains("\"kind\":\"agent.action_boundary.hard_failed\""));
@@ -9461,7 +9507,7 @@ mod tests {
         let fixture = AgentFixture::new(
             "Validate, write a README, and finish.\n\n```sh\n./cargo test\n```\n",
         );
-        fixture.write_fake_cargo(0, "ok");
+        fixture.fake_cargo(0, "ok");
         let gateway = ScriptedGateway::new(vec![
             vec![StreamChunk::ToolCalls(vec![
                 tool_call(
@@ -9482,7 +9528,7 @@ mod tests {
         let summary = fixture.run(&gateway, 3).await;
 
         assert_eq!(summary.final_summary, "Validation passed.\nDONE");
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"command\":\"./cargo test\""));
         assert!(trace.contains("\"validation_probe\":true"));
         assert!(!trace.contains("\"kind\":\"agent.validation.required_after_edit\""));
@@ -9494,13 +9540,18 @@ mod tests {
         let fixture = AgentFixture::new(
             "Edit existing source, validate, and finish.\n\n```sh\n./cargo test\n```\n",
         );
-        fixture.write_fake_cargo(0, "ok");
-        std::fs::create_dir_all(fixture.workspace.join("src")).unwrap();
-        std::fs::write(
-            fixture.workspace.join("src/lib.rs"),
-            "pub fn answer() -> u32 {\n    1\n}\n",
-        )
-        .unwrap();
+        fixture.fake_cargo(0, "ok");
+        fixture
+            .project
+            .create_dir_all(fixture.workspace.join("src"))
+            .unwrap();
+        fixture
+            .project
+            .write(
+                fixture.workspace.join("src/lib.rs"),
+                "pub fn answer() -> u32 {\n    1\n}\n",
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "edit_file",
@@ -9529,10 +9580,13 @@ mod tests {
 
         assert_eq!(summary.final_summary, "DONE");
         assert_eq!(
-            std::fs::read_to_string(fixture.workspace.join("src/lib.rs")).unwrap(),
+            fixture
+                .project
+                .read_to_string(fixture.workspace.join("src/lib.rs"))
+                .unwrap(),
             "pub fn answer() -> u32 {\n    42\n}\n"
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"tool.edit_file\""));
         assert!(trace.contains("\"kind\":\"agent.stage.first_source_mutation\""));
         assert!(trace.contains("\"action\":\"write_intent\""));
@@ -9543,13 +9597,18 @@ mod tests {
         let fixture = AgentFixture::new(
             "Edit existing source, validate, and finish.\n\n```sh\n./cargo test\n```\n",
         );
-        fixture.write_fake_cargo(0, "ok");
-        std::fs::create_dir_all(fixture.workspace.join("src")).unwrap();
-        std::fs::write(
-            fixture.workspace.join("src/lib.rs"),
-            "pub fn answer() -> u32 {\n    1\n}\n",
-        )
-        .unwrap();
+        fixture.fake_cargo(0, "ok");
+        fixture
+            .project
+            .create_dir_all(fixture.workspace.join("src"))
+            .unwrap();
+        fixture
+            .project
+            .write(
+                fixture.workspace.join("src/lib.rs"),
+                "pub fn answer() -> u32 {\n    1\n}\n",
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "edit_file",
@@ -9585,7 +9644,7 @@ mod tests {
         assert!(tool_counts[0] > 0, "{tool_counts:?}");
         assert!(tool_counts[1] > 0, "{tool_counts:?}");
         assert_eq!(tool_counts[2], 0, "{tool_counts:?}");
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.validation.success_terminal_prompted\""));
         assert!(trace.contains("\"scope\":\"in_turn\""));
     }
@@ -9595,13 +9654,18 @@ mod tests {
         let fixture = AgentFixture::new(
             "Edit existing source.\n\nRun:\n\n```sh\n./cargo test focused_summary\n```\n",
         );
-        fixture.write_fake_cargo(0, "ok");
-        std::fs::create_dir_all(fixture.workspace.join("src")).unwrap();
-        std::fs::write(
-            fixture.workspace.join("src/lib.rs"),
-            "pub fn answer() -> u32 {\n    1\n}\n",
-        )
-        .unwrap();
+        fixture.fake_cargo(0, "ok");
+        fixture
+            .project
+            .create_dir_all(fixture.workspace.join("src"))
+            .unwrap();
+        fixture
+            .project
+            .write(
+                fixture.workspace.join("src/lib.rs"),
+                "pub fn answer() -> u32 {\n    1\n}\n",
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "edit_file",
@@ -9642,7 +9706,7 @@ mod tests {
         assert!(tool_counts[1] > 0, "{tool_counts:?}");
         assert!(tool_counts[2] > 0, "{tool_counts:?}");
         assert_eq!(tool_counts[3], 0, "{tool_counts:?}");
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         let prompts = trace_payloads(&trace, "agent.validation.success_terminal_prompted");
         assert_eq!(prompts.len(), 1, "{prompts:?}");
         assert_eq!(
@@ -9659,13 +9723,18 @@ mod tests {
         let fixture = AgentFixture::new(
             "Edit existing source.\n\nRun:\n\n```sh\n./cargo build\n./cargo test\n```\n",
         );
-        fixture.write_fake_cargo(0, "ok");
-        std::fs::create_dir_all(fixture.workspace.join("src")).unwrap();
-        std::fs::write(
-            fixture.workspace.join("src/lib.rs"),
-            "pub fn answer() -> u32 {\n    1\n}\n",
-        )
-        .unwrap();
+        fixture.fake_cargo(0, "ok");
+        fixture
+            .project
+            .create_dir_all(fixture.workspace.join("src"))
+            .unwrap();
+        fixture
+            .project
+            .write(
+                fixture.workspace.join("src/lib.rs"),
+                "pub fn answer() -> u32 {\n    1\n}\n",
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "edit_file",
@@ -9698,7 +9767,7 @@ mod tests {
         let summary = fixture.run(&gateway, 3).await;
 
         assert_eq!(summary.final_summary, "DONE");
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.validation.done_rejected\""));
         assert!(trace.contains("./cargo test"));
         let prompts = trace_payloads(&trace, "agent.validation.success_terminal_prompted");
@@ -9718,7 +9787,7 @@ mod tests {
     async fn fixture_hard_stops_repeated_validation_repair_no_action() {
         let fixture =
             AgentFixture::new("Run validation and repair failures.\n\n```sh\n./cargo test\n```\n");
-        fixture.write_fake_cargo(1, "unit failed");
+        fixture.fake_cargo(1, "unit failed");
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "execute_probe",
@@ -9737,7 +9806,7 @@ mod tests {
             summary.final_summary,
             "turn 3 made no validation-repair edit or probe after validation failure"
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.validation.repair_required\""));
         assert!(trace.contains("\"kind\":\"agent.validation.repair_no_action\""));
         assert!(trace.contains("\"kind\":\"agent.validation.repair_escalated\""));
@@ -9750,7 +9819,7 @@ mod tests {
         let fixture = AgentFixture::new(
             "Run validation and repair no-content failures.\n\n```sh\n./cargo test\n```\n",
         );
-        fixture.write_fake_cargo(1, "compile failed");
+        fixture.fake_cargo(1, "compile failed");
         let first_interrupt_frames = (0..REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT)
             .map(|index| StreamChunk::Progress(stream_progress(index, 0, 0, 0)))
             .collect::<Vec<_>>();
@@ -9775,7 +9844,7 @@ mod tests {
             summary.final_summary,
             "turn 3 validation repair produced no content or tool call after repeated interrupts"
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.validation.repair_no_content_interrupted\""));
         assert!(trace.contains("\"kind\":\"agent.validation.repair_no_action\""));
         assert!(trace.contains("\"reason\":\"no_content_interrupted\""));
@@ -9788,7 +9857,7 @@ mod tests {
         let fixture = AgentFixture::new(
             "Run validation, repair source, and probe again.\n\n```sh\n./cargo test\n```\n",
         );
-        fixture.write_fake_cargo(1, "test failed");
+        fixture.fake_cargo(1, "test failed");
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "execute_probe",
@@ -9812,7 +9881,7 @@ mod tests {
 
         let summary = fixture.run(&gateway, 3).await;
 
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.stage.first_validation_probe\""));
         assert!(trace.contains("\"kind\":\"agent.stage.first_source_mutation\""));
         assert!(trace.contains("\"kind\":\"agent.stage.first_post_validation_repair_action\""));
@@ -9822,7 +9891,10 @@ mod tests {
     #[tokio::test]
     async fn fixture_records_pending_validation_when_max_iterations_exhausted() {
         let fixture = AgentFixture::new("Edit source once and stop.\n\n```sh\n./cargo test\n```\n");
-        std::fs::create_dir_all(fixture.workspace.join("src")).unwrap();
+        fixture
+            .project
+            .create_dir_all(fixture.workspace.join("src"))
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "write_file",
@@ -9840,7 +9912,7 @@ mod tests {
         let summary = fixture.run(&gateway, 1).await;
 
         assert_eq!(summary.final_summary, "I changed the source.");
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.validation.required_after_edit\""));
         assert!(
             trace.contains("\"kind\":\"agent.validation.required_after_edit_at_max_iterations\"")
@@ -9851,15 +9923,17 @@ mod tests {
     #[tokio::test]
     async fn empty_probe_contract_does_not_invent_validation_authority() {
         let fixture = AgentFixture::new("unused legacy task");
-        std::fs::write(
-            fixture.experiment.join("contract.json"),
-            serde_json::to_string_pretty(&json!({
-                "guidance": "Write the requested source and finish.",
-                "probes": []
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        fixture
+            .project
+            .write(
+                fixture.experiment.join("contract.json"),
+                serde_json::to_string_pretty(&json!({
+                    "guidance": "Write the requested source and finish.",
+                    "probes": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "write_file",
@@ -9877,7 +9951,7 @@ mod tests {
         let summary = fixture.run_contract(&gateway, 2).await;
 
         assert_eq!(summary.final_summary, "DONE");
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"agent.stage.first_source_mutation\""));
         assert!(!trace.contains("\"kind\":\"agent.validation.required_after_edit\""));
         assert!(!trace.contains("\"kind\":\"agent.validation_probe.observed\""));
@@ -9887,33 +9961,35 @@ mod tests {
     async fn fixture_runs_explicit_file_assertion_without_a_shell_probe() {
         let expected = "# Project Aurora\n\n- Owner: Mia Chen\n- Status: Blocked\n- Blocker: Vendor API credentials\n- Next step: Contact vendor by Friday\n";
         let fixture = AgentFixture::new("unused legacy task");
-        std::fs::write(
+        fixture.project.write(
             fixture.workspace.join("input.txt"),
             "Project Aurora status\nowner: Mia Chen\nstatus: blocked\nblocker: vendor API credentials\nnext: contact vendor by Friday\n",
         )
         .unwrap();
-        std::fs::write(
-            fixture.experiment.join("contract.json"),
-            serde_json::to_string_pretty(&json!({
-                "profile": {
-                    "id": "text_transform",
-                    "version": "text_transform_profile.v1"
-                },
-                "guidance": "Create the exact brief from input.txt.",
-                "read_scope": ["input.txt", "brief.md"],
-                "write_scope": ["brief.md"],
-                "probes": [{
-                    "id": "brief-exact",
-                    "assertion": {
-                        "kind": "file_text_equals",
-                        "path": "brief.md",
-                        "expected": expected
-                    }
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        fixture
+            .project
+            .write(
+                fixture.experiment.join("contract.json"),
+                serde_json::to_string_pretty(&json!({
+                    "profile": {
+                        "id": "text_transform",
+                        "version": "text_transform_profile.v1"
+                    },
+                    "guidance": "Create the exact brief from input.txt.",
+                    "read_scope": ["input.txt", "brief.md"],
+                    "write_scope": ["brief.md"],
+                    "probes": [{
+                        "id": "brief-exact",
+                        "assertion": {
+                            "kind": "file_text_equals",
+                            "path": "brief.md",
+                            "expected": expected
+                        }
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "write_file",
@@ -9933,15 +10009,19 @@ mod tests {
 
         assert_eq!(summary.final_summary, "DONE");
         assert_eq!(
-            std::fs::read_to_string(fixture.workspace.join("brief.md")).unwrap(),
+            fixture
+                .project
+                .read_to_string(fixture.workspace.join("brief.md"))
+                .unwrap(),
             expected
         );
-        let trace = std::fs::read_to_string(&summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(&summary.trace_file).unwrap();
         assert!(trace.contains("\"assertion_kind\":\"file_text_equals\""));
         assert!(trace.contains("\"probe_id\":\"brief-exact\""));
         assert!(trace.contains("\"kind\":\"agent.terminal.done_observed\""));
         assert!(!trace.contains("\"kind\":\"tool.shell_command\""));
-        let analysis = crate::trace_analysis::analyze_trace(&summary.trace_file).unwrap();
+        let analysis =
+            crate::trace_analysis::analyze_trace_text(&summary.trace_file, &trace).unwrap();
         assert!(analysis.validation_probe_reached.is_some());
         assert!(analysis.validation_probe_passed.is_some());
     }
@@ -9950,24 +10030,27 @@ mod tests {
     async fn fixture_keeps_registered_command_probe_bytes_out_of_provider_requests() {
         let fixture = AgentFixture::new("unused legacy task");
         let private_command = "test -f output.txt # PRIVATE_REGISTERED_COMMAND_BYTES";
-        std::fs::write(
-            fixture.experiment.join("contract.json"),
-            serde_json::to_string_pretty(&json!({
-                "profile": {
-                    "id": "terminal_work",
-                    "version": "terminal_work_profile.v1"
-                },
-                "guidance": "Create output.txt, then execute the declared probe by ID.",
-                "read_scope": ["./**"],
-                "write_scope": ["./**"],
-                "probes": [{
-                    "id": "output-present",
-                    "command": private_command
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        fixture.file_check(private_command, "output.txt");
+        fixture
+            .project
+            .write(
+                fixture.experiment.join("contract.json"),
+                serde_json::to_string_pretty(&json!({
+                    "profile": {
+                        "id": "terminal_work",
+                        "version": "terminal_work_profile.v1"
+                    },
+                    "guidance": "Create output.txt, then execute the declared probe by ID.",
+                    "read_scope": ["./**"],
+                    "write_scope": ["./**"],
+                    "probes": [{
+                        "id": "output-present",
+                        "command": private_command
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "write_file",
@@ -9984,7 +10067,7 @@ mod tests {
         ]);
 
         let summary = fixture.run_contract(&gateway, 3).await;
-        let trace = std::fs::read_to_string(&summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(&summary.trace_file).unwrap();
         let provider_requests = trace_payloads(
             &trace,
             crate::runtime_events::LLM_PROVIDER_REQUEST_ASSEMBLED,
@@ -10014,24 +10097,27 @@ mod tests {
     async fn fixture_keeps_failed_command_probe_bytes_out_of_repair_escalation() {
         let fixture = AgentFixture::new("unused legacy task");
         let private_command = "test -f never-created.txt # PRIVATE_REPAIR_COMMAND_BYTES";
-        std::fs::write(
-            fixture.experiment.join("contract.json"),
-            serde_json::to_string_pretty(&json!({
-                "profile": {
-                    "id": "terminal_work",
-                    "version": "terminal_work_profile.v1"
-                },
-                "guidance": "Execute the declared probe by ID.",
-                "read_scope": ["./**"],
-                "write_scope": ["./**"],
-                "probes": [{
-                    "id": "repair-confidential",
-                    "command": private_command
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        fixture.file_check(private_command, "never-created.txt");
+        fixture
+            .project
+            .write(
+                fixture.experiment.join("contract.json"),
+                serde_json::to_string_pretty(&json!({
+                    "profile": {
+                        "id": "terminal_work",
+                        "version": "terminal_work_profile.v1"
+                    },
+                    "guidance": "Execute the declared probe by ID.",
+                    "read_scope": ["./**"],
+                    "write_scope": ["./**"],
+                    "probes": [{
+                        "id": "repair-confidential",
+                        "command": private_command
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "execute_probe",
@@ -10042,7 +10128,7 @@ mod tests {
         ]);
 
         let summary = fixture.run_contract(&gateway, 3).await;
-        let trace = std::fs::read_to_string(&summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(&summary.trace_file).unwrap();
         let provider_requests = trace_payloads(
             &trace,
             crate::runtime_events::LLM_PROVIDER_REQUEST_ASSEMBLED,
@@ -10069,25 +10155,29 @@ mod tests {
     #[tokio::test]
     async fn constrained_handoff_owns_the_first_request_after_failed_declared_probe() {
         let fixture = AgentFixture::new("unused legacy task");
+        fixture.file_check("test -f never-created.txt", "never-created.txt");
         let private_command = "test -f never-created.txt # PRIVATE_HANDOFF_COMMAND_BYTES";
-        std::fs::write(
-            fixture.experiment.join("contract.json"),
-            serde_json::to_string_pretty(&json!({
-                "profile": {
-                    "id": "terminal_work",
-                    "version": "terminal_work_profile.v1"
-                },
-                "guidance": "Execute the declared probe by ID and repair its failure.",
-                "read_scope": ["./**"],
-                "write_scope": ["./**"],
-                "probes": [{
-                    "id": "repair-handoff",
-                    "command": private_command
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        fixture.file_check(private_command, "never-created.txt");
+        fixture
+            .project
+            .write(
+                fixture.experiment.join("contract.json"),
+                serde_json::to_string_pretty(&json!({
+                    "profile": {
+                        "id": "terminal_work",
+                        "version": "terminal_work_profile.v1"
+                    },
+                    "guidance": "Execute the declared probe by ID and repair its failure.",
+                    "read_scope": ["./**"],
+                    "write_scope": ["./**"],
+                    "probes": [{
+                        "id": "repair-handoff",
+                        "command": private_command
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![StreamChunk::Content(
                 "I will continue from the current state.".to_string(),
@@ -10109,7 +10199,7 @@ mod tests {
         let summary = fixture
             .run_contract_with_policy(&gateway, 4, RepairHandoffPolicy::Constrained)
             .await;
-        let trace = std::fs::read_to_string(&summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(&summary.trace_file).unwrap();
         let provider_requests = trace_payloads(
             &trace,
             crate::runtime_events::LLM_PROVIDER_REQUEST_ASSEMBLED,
@@ -10160,24 +10250,27 @@ mod tests {
     #[tokio::test]
     async fn constrained_action_only_disables_reasoning_after_bounded_repair_no_action() {
         let fixture = AgentFixture::new("unused legacy task");
-        std::fs::write(
-            fixture.experiment.join("contract.json"),
-            serde_json::to_string_pretty(&json!({
-                "profile": {
-                    "id": "terminal_work",
-                    "version": "terminal_work_profile.v1"
-                },
-                "guidance": "Execute the declared probe and repair its failure.",
-                "read_scope": ["./**"],
-                "write_scope": ["./**"],
-                "probes": [{
-                    "id": "action-only-repair",
-                    "command": "test -f never-created.txt"
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        fixture.file_check("test -f never-created.txt", "never-created.txt");
+        fixture
+            .project
+            .write(
+                fixture.experiment.join("contract.json"),
+                serde_json::to_string_pretty(&json!({
+                    "profile": {
+                        "id": "terminal_work",
+                        "version": "terminal_work_profile.v1"
+                    },
+                    "guidance": "Execute the declared probe and repair its failure.",
+                    "read_scope": ["./**"],
+                    "write_scope": ["./**"],
+                    "probes": [{
+                        "id": "action-only-repair",
+                        "command": "test -f never-created.txt"
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "execute_probe",
@@ -10199,7 +10292,7 @@ mod tests {
                 1,
             )
             .await;
-        let trace = std::fs::read_to_string(&summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(&summary.trace_file).unwrap();
         let provider_requests = trace_payloads(
             &trace,
             crate::runtime_events::LLM_PROVIDER_REQUEST_ASSEMBLED,
@@ -10231,47 +10324,49 @@ mod tests {
     #[tokio::test]
     async fn fixture_assembles_required_selected_and_excluded_initial_context() {
         let fixture = AgentFixture::new("Create a release note with the required format.");
-        std::fs::write(
-            fixture.experiment.join("context-catalog.json"),
-            serde_json::to_string_pretty(&json!({
-                "schema_version": "initial_context_catalog.v2",
-                "max_selected": 1,
-                "max_total_guidance_chars": 3000,
-                "max_advisory_chars": 10000,
-                "min_confidence": 0.7,
-                "records": [
-                    {
-                        "id": "release-safety",
-                        "disposition": "required",
-                        "description": "Mandatory release safety rule",
-                        "content": "Never claim validation that was not observed.",
-                        "source": "release-safety.md"
-                    },
-                    {
-                        "id": "release-format",
-                        "disposition": "selectable",
-                        "description": "Exact release-note layout",
-                        "content": "Use a title followed by exactly two bullet points.",
-                        "source": "release-format.md"
-                    },
-                    {
-                        "id": "database-migrations",
-                        "disposition": "selectable",
-                        "description": "Database migration policy",
-                        "content": "Never rewrite an applied migration.",
-                        "source": "database.md"
-                    },
-                    {
-                        "id": "private-roadmap",
-                        "disposition": "excluded",
-                        "description": "Material prohibited from this task",
-                        "source": "private-roadmap.md"
-                    }
-                ]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        fixture
+            .project
+            .write(
+                fixture.experiment.join("context-catalog.json"),
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": "initial_context_catalog.v2",
+                    "max_selected": 1,
+                    "max_total_guidance_chars": 3000,
+                    "max_advisory_chars": 10000,
+                    "min_confidence": 0.7,
+                    "records": [
+                        {
+                            "id": "release-safety",
+                            "disposition": "required",
+                            "description": "Mandatory release safety rule",
+                            "content": "Never claim validation that was not observed.",
+                            "source": "release-safety.md"
+                        },
+                        {
+                            "id": "release-format",
+                            "disposition": "selectable",
+                            "description": "Exact release-note layout",
+                            "content": "Use a title followed by exactly two bullet points.",
+                            "source": "release-format.md"
+                        },
+                        {
+                            "id": "database-migrations",
+                            "disposition": "selectable",
+                            "description": "Database migration policy",
+                            "content": "Never rewrite an applied migration.",
+                            "source": "database.md"
+                        },
+                        {
+                            "id": "private-roadmap",
+                            "disposition": "excluded",
+                            "description": "Material prohibited from this task",
+                            "source": "private-roadmap.md"
+                        }
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         let gateway = ScriptedGateway::with_json(
             vec![vec![StreamChunk::Content(
                 "FAIL fixture stops after context inspection".to_string(),
@@ -10314,7 +10409,7 @@ mod tests {
         assert!(advisory_packet.contains("database-migrations"));
         assert!(!advisory_packet.contains("release-safety"));
         assert!(!advisory_packet.contains("private-roadmap"));
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"semantic_advisory.requested\""));
         assert!(trace.contains("\"kind\":\"initial_context.policy.evaluated\""));
         assert!(trace.contains("\"kind\":\"initial_context.assembled\""));
@@ -10343,7 +10438,7 @@ mod tests {
                 .unwrap_or_default()
                 .contains("Produce the requested outcome.")
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"initial_context.assembled\""));
         assert!(trace.contains("\"catalog_enabled\":false"));
         assert!(!trace.contains("\"kind\":\"semantic_advisory.requested\""));
@@ -10419,7 +10514,7 @@ mod tests {
                 .unwrap_or_default()
                 .contains("submit_acceptance_evidence")
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"acceptance_ledger.delivered\""));
         assert!(trace.contains("\"kind\":\"acceptance_ledger.done_rejected\""));
         assert!(trace.contains("\"kind\":\"tool.submit_acceptance_evidence\""));
@@ -10429,31 +10524,33 @@ mod tests {
     #[tokio::test]
     async fn fixture_required_only_catalog_skips_advisory_and_excludes_content() {
         let fixture = AgentFixture::new("Produce the requested outcome.");
-        std::fs::write(
-            fixture.experiment.join("context-catalog.json"),
-            serde_json::to_string_pretty(&json!({
-                "schema_version": "initial_context_catalog.v2",
-                "max_selected": 0,
-                "max_total_guidance_chars": 2000,
-                "max_advisory_chars": 1000,
-                "min_confidence": 0.7,
-                "records": [
-                    {
-                        "id": "mandatory-policy",
-                        "disposition": "required",
-                        "description": "Mandatory task policy",
-                        "content": "State only observed facts."
-                    },
-                    {
-                        "id": "prohibited-context",
-                        "disposition": "excluded",
-                        "description": "Must never enter model context"
-                    }
-                ]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        fixture
+            .project
+            .write(
+                fixture.experiment.join("context-catalog.json"),
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": "initial_context_catalog.v2",
+                    "max_selected": 0,
+                    "max_total_guidance_chars": 2000,
+                    "max_advisory_chars": 1000,
+                    "min_confidence": 0.7,
+                    "records": [
+                        {
+                            "id": "mandatory-policy",
+                            "disposition": "required",
+                            "description": "Mandatory task policy",
+                            "content": "State only observed facts."
+                        },
+                        {
+                            "id": "prohibited-context",
+                            "disposition": "excluded",
+                            "description": "Must never enter model context"
+                        }
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Content(
             "FAIL fixture stops after packet inspection".to_string(),
         )]]);
@@ -10476,66 +10573,31 @@ mod tests {
             .unwrap_or_default();
         assert!(worker_packet.contains("State only observed facts."));
         assert!(!worker_packet.contains("prohibited-context"));
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("\"kind\":\"initial_context.advisory.skipped\""));
-    }
-
-    fn git_stash_fixture(root: &std::path::Path) {
-        for args in [
-            vec!["init"],
-            vec!["config", "user.email", "fixture@example.invalid"],
-            vec!["config", "user.name", "Fixture"],
-        ] {
-            assert!(
-                std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(root)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            );
-        }
-        std::fs::write(root.join("tracked.txt"), "seed").unwrap();
-        for args in [vec!["add", "tracked.txt"], vec!["commit", "-m", "seed"]] {
-            assert!(
-                std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(root)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            );
-        }
     }
 
     #[tokio::test]
     async fn stash_entry_existing_stash_is_delivered_and_does_not_reject_done() {
         let fixture = AgentFixture::new("Finish without changing existing stashes.");
-        git_stash_fixture(&fixture.workspace);
-        std::fs::write(fixture.workspace.join("tracked.txt"), "prior").unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .args(["stash", "push"])
-                .current_dir(&fixture.workspace)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        let baseline = crate::stash::capture(&fixture.workspace).await;
+        fixture.git_repository();
+        fixture
+            .project
+            .write(fixture.workspace.join("tracked.txt"), "prior")
+            .unwrap();
+        fixture.project.commands.git_stash_push();
+        let baseline = fixture.stashes().await;
         let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Content("DONE".into())]]);
         let summary = fixture.run(&gateway, 1).await;
         assert_eq!(summary.final_summary, "DONE");
-        assert_eq!(baseline, crate::stash::capture(&fixture.workspace).await);
+        assert_eq!(baseline, fixture.stashes().await);
         assert!(gateway.stream_messages()[0].iter().any(|m| {
             m.content
                 .as_deref()
                 .unwrap_or("")
                 .contains("Git stash inventory at entry")
         }));
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(!trace.contains("agent.git_stash.done_rejected"));
         assert!(trace.contains("agent.git_stash.exit"));
     }
@@ -10543,7 +10605,15 @@ mod tests {
     #[tokio::test]
     async fn stash_created_by_agent_tool_rejects_done_and_survives_fail() {
         let fixture = AgentFixture::new("Exercise a stash without discarding it.");
-        git_stash_fixture(&fixture.workspace);
+        fixture.git_repository();
+        fixture
+            .project
+            .commands
+            .on("printf new > tracked.txt && git stash push", |shell| {
+                shell.write("tracked.txt", "new");
+                shell.git_stash_push();
+                Reply::exit(0)
+            });
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "shell_command",
@@ -10558,9 +10628,9 @@ mod tests {
         let summary = fixture.run(&gateway, 2).await;
         assert_eq!(summary.final_summary, "FAIL unresolved stash");
         assert!(
-            matches!(crate::stash::capture(&fixture.workspace).await, crate::stash::Inventory::Captured { object_ids, .. } if object_ids.len() == 1)
+            matches!(fixture.stashes().await, crate::stash::Inventory::Captured { object_ids, .. } if object_ids.len() == 1)
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("agent.git_stash.done_rejected"));
         assert!(gateway.stream_messages().last().unwrap().iter().any(|m| {
             m.content
@@ -10573,7 +10643,15 @@ mod tests {
     #[tokio::test]
     async fn stash_rejection_at_last_turn_never_reports_done() {
         let fixture = AgentFixture::new("Exercise completion at the budget boundary.");
-        git_stash_fixture(&fixture.workspace);
+        fixture.git_repository();
+        fixture
+            .project
+            .commands
+            .on("printf new > tracked.txt && git stash push", |shell| {
+                shell.write("tracked.txt", "new");
+                shell.git_stash_push();
+                Reply::exit(0)
+            });
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "shell_command",
@@ -10589,7 +10667,7 @@ mod tests {
             summary.final_summary,
             "FAIL unresolved Git stash state at completion"
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("agent.git_stash.done_rejected"));
         assert!(!trace.contains("\"final_summary\":\"DONE\""));
     }
@@ -10597,17 +10675,16 @@ mod tests {
     #[tokio::test]
     async fn removing_an_entry_stash_rejects_done_without_restoring_it() {
         let fixture = AgentFixture::new("Detect removal of work that predates entry.");
-        git_stash_fixture(&fixture.workspace);
-        std::fs::write(fixture.workspace.join("tracked.txt"), "prior").unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .args(["stash", "push"])
-                .current_dir(&fixture.workspace)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        fixture.git_repository();
+        fixture
+            .project
+            .write(fixture.workspace.join("tracked.txt"), "prior")
+            .unwrap();
+        fixture.project.commands.git_stash_push();
+        fixture.project.commands.on("git stash drop", |shell| {
+            shell.git_stash_drop();
+            Reply::exit(0)
+        });
         let gateway = ScriptedGateway::new(vec![
             vec![tool_call_chunk(
                 "shell_command",
@@ -10619,45 +10696,64 @@ mod tests {
         let summary = fixture.run(&gateway, 2).await;
         assert_eq!(summary.final_summary, "FAIL prior stash was removed");
         assert!(
-            matches!(crate::stash::capture(&fixture.workspace).await, crate::stash::Inventory::Captured { object_ids, .. } if object_ids.is_empty())
+            matches!(fixture.stashes().await, crate::stash::Inventory::Captured { object_ids, .. } if object_ids.is_empty())
         );
-        let trace = std::fs::read_to_string(summary.trace_file).unwrap();
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
         assert!(trace.contains("removed_baseline_object_ids"));
         assert!(trace.contains("agent.git_stash.done_rejected"));
     }
 
     struct AgentFixture {
-        _temp: tempfile::TempDir,
+        project: MemoryProject,
         experiment: PathBuf,
         workspace: PathBuf,
     }
 
     impl AgentFixture {
         fn new(task: &str) -> Self {
-            let temp = tempfile::tempdir().unwrap();
-            let experiment = temp.path().join("experiment");
-            let workspace = temp.path().join("workspace");
-            std::fs::create_dir_all(&experiment).unwrap();
-            std::fs::create_dir_all(&workspace).unwrap();
-            std::fs::write(experiment.join("task.md"), task).unwrap();
+            let project = MemoryProject::new();
+            let experiment = project.path().join("experiment");
+            let workspace = project.path().join("workspace");
+            project.create_dir_all(&experiment).unwrap();
+            project.create_dir_all(&workspace).unwrap();
+            project.write(experiment.join("task.md"), task).unwrap();
             Self {
-                _temp: temp,
+                project,
                 experiment,
                 workspace,
             }
         }
 
-        fn write_fake_cargo(&self, status: i32, output: &str) {
-            let script = format!("#!/bin/sh\necho {output:?}\nexit {status}\n");
-            let path = self.workspace.join("cargo");
-            std::fs::write(&path, script).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-                permissions.set_mode(0o755);
-                std::fs::set_permissions(&path, permissions).unwrap();
+        /// Every `./cargo` command prints `output` and exits with `status`.
+        fn fake_cargo(&self, status: i32, output: &'static str) {
+            for command in [
+                "./cargo test",
+                "./cargo test focused_summary",
+                "./cargo build",
+            ] {
+                self.project.commands.on(command, move |_| {
+                    Reply::exit(status).stdout(format!("{output}\n"))
+                });
             }
+        }
+
+        /// `command` succeeds when `file` exists in the workspace.
+        fn file_check(&self, command: &str, file: &'static str) {
+            self.project.commands.on(command, move |shell| {
+                Reply::exit(i32::from(shell.read(file).is_none()))
+            });
+        }
+
+        /// Make the workspace a Git repository with one committed file.
+        fn git_repository(&self) {
+            self.project
+                .write(self.workspace.join("tracked.txt"), "seed")
+                .unwrap();
+            self.project.commands.git_init(&self.workspace);
+        }
+
+        async fn stashes(&self) -> crate::stash::Inventory {
+            crate::stash::capture_in(&self.project.commands, &self.workspace).await
         }
 
         async fn run(&self, gateway: &ScriptedGateway, max_iterations: usize) -> AgentRunSummary {
@@ -10670,6 +10766,7 @@ mod tests {
             max_iterations: usize,
         ) -> AgentRunSummary {
             run_agent_with_gateway(
+                self.project.run_io(),
                 AgentRunConfig {
                     recovery: Default::default(),
                     provider: Provider::Omlx,
@@ -10720,6 +10817,7 @@ mod tests {
             reasoning_checkpoint_tokens: usize,
         ) -> AgentRunSummary {
             run_agent_with_gateway(
+                self.project.run_io(),
                 AgentRunConfig {
                     recovery: Default::default(),
                     provider: Provider::Omlx,
@@ -10819,9 +10917,14 @@ mod tests {
             gateway: &ScriptedGateway,
             config: AgentRunConfig,
         ) -> AgentRunSummary {
-            run_agent_with_gateway(config, gateway, self.workspace.clone())
-                .await
-                .unwrap()
+            run_agent_with_gateway(
+                self.project.run_io(),
+                config,
+                gateway,
+                self.workspace.clone(),
+            )
+            .await
+            .unwrap()
         }
 
         async fn run_contract(
@@ -10856,6 +10959,7 @@ mod tests {
             repair_exit_thinking_tokens: usize,
         ) -> AgentRunSummary {
             run_agent_with_gateway(
+                self.project.run_io(),
                 AgentRunConfig {
                     recovery: Default::default(),
                     provider: Provider::Omlx,
@@ -10905,6 +11009,7 @@ mod tests {
             max_iterations: usize,
         ) -> AgentRunSummary {
             run_agent_with_gateway(
+                self.project.run_io(),
                 AgentRunConfig {
                     recovery: Default::default(),
                     provider: Provider::Omlx,
@@ -10954,6 +11059,7 @@ mod tests {
             max_iterations: usize,
         ) -> AgentRunSummary {
             run_agent_with_gateway(
+                self.project.run_io(),
                 AgentRunConfig {
                     recovery: Default::default(),
                     provider: Provider::Omlx,
@@ -10999,6 +11105,7 @@ mod tests {
 
         async fn run_with_initial_context(&self, gateway: &ScriptedGateway) -> AgentRunSummary {
             run_agent_with_gateway(
+                self.project.run_io(),
                 AgentRunConfig {
                     recovery: Default::default(),
                     provider: Provider::Omlx,
@@ -11726,8 +11833,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_explicit_contract_errors_before_any_gateway_effect() {
         let invalid_json =
-            std::fs::read_to_string("fixtures/contracts/invalid/duplicate_probe_id.json")
-                .expect("reading invalid contract fixture");
+            include_str!("../fixtures/contracts/invalid/duplicate_probe_id.json").to_owned();
         let source = crate::contract::ContractSource::Explicit {
             source_path: Some("fixtures/contracts/invalid/duplicate_probe_id.json".to_string()),
             json_text: invalid_json,

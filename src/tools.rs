@@ -3,6 +3,10 @@ use crate::acceptance_ledger::{
 };
 use crate::contract::{FileAssertion, Probe};
 use crate::profile::{DomainProfile, ProfileRef, ToolCapability};
+use crate::project_io::{
+    CommandFailure, CommandRequest, DirectoryEntry, FileInfo, PIPEFAIL_PREAMBLE, ProjectFiles,
+    ProjectIo,
+};
 use crate::run_report::{MAX_SNAPSHOT_FILES, ObservedCommand};
 use crate::runtime::{
     MutationSource, RuntimeDecision, RuntimeEvent, RuntimePolicy, RuntimeState,
@@ -12,21 +16,18 @@ use crate::sha256::sha256_hex;
 #[cfg(test)]
 use crate::test_clock::timeout;
 use crate::trace::TraceRecorder;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use mojentic::llm::tools::{FunctionDescriptor, LlmTool, ToolDescriptor, ToolRunCtx};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsStr;
-use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::BufRead;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::time::Duration;
 #[cfg(not(test))]
 use tokio::time::timeout;
@@ -81,7 +82,15 @@ impl ToolSurface {
     }
 
     pub fn from_environment() -> Result<Self> {
-        let Some(value) = std::env::var_os(EXPERIMENTAL_TOOL_SURFACE_ENV) else {
+        Self::from_variable(|name| std::env::var_os(name))
+    }
+
+    /// The surface the experiment variable asks for, given a way to look a
+    /// variable up.
+    pub(crate) fn from_variable(
+        variable: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Self> {
+        let Some(value) = variable(EXPERIMENTAL_TOOL_SURFACE_ENV) else {
             return Ok(Self::Control);
         };
         let value = value.to_string_lossy();
@@ -146,6 +155,7 @@ pub struct ToolScope {
     trace: Arc<TraceRecorder>,
     runtime: Arc<Mutex<RuntimeState>>,
     measurements: Arc<Mutex<ToolMeasurements>>,
+    io: ProjectIo,
     access: Arc<AccessPolicy>,
     profile: ProfileRef,
     probes: Arc<Mutex<BTreeMap<String, Probe>>>,
@@ -291,6 +301,7 @@ struct PathRule {
 impl ToolScope {
     pub fn new(root: PathBuf, trace: Arc<TraceRecorder>) -> Result<Self> {
         Self::new_with_policy(
+            ProjectIo::real(),
             root,
             trace,
             AccessPolicy::default(),
@@ -305,6 +316,7 @@ impl ToolScope {
         write_allow: Vec<String>,
     ) -> Result<Self> {
         Self::new_with_policy(
+            ProjectIo::real(),
             root,
             trace,
             AccessPolicy {
@@ -322,8 +334,28 @@ impl ToolScope {
         read_allow: Vec<String>,
         write_allow: Vec<String>,
     ) -> Result<Self> {
+        Self::new_profiled_in(
+            ProjectIo::real(),
+            root,
+            trace,
+            profile,
+            read_allow,
+            write_allow,
+        )
+    }
+
+    /// [`Self::new_profiled`] on the given files and commands.
+    pub(crate) fn new_profiled_in(
+        io: ProjectIo,
+        root: PathBuf,
+        trace: Arc<TraceRecorder>,
+        profile: ProfileRef,
+        read_allow: Vec<String>,
+        write_allow: Vec<String>,
+    ) -> Result<Self> {
         crate::profile::profile_by_ref(&profile)?;
         Self::new_with_policy(
+            io,
             root,
             trace,
             AccessPolicy {
@@ -335,16 +367,19 @@ impl ToolScope {
     }
 
     fn new_with_policy(
+        io: ProjectIo,
         root: PathBuf,
         trace: Arc<TraceRecorder>,
         access: AccessPolicy,
         profile: ProfileRef,
     ) -> Result<Self> {
-        let root = root
-            .canonicalize()
+        let root = io
+            .files
+            .canonicalize(&root)
             .with_context(|| format!("canonicalizing tool root {}", root.display()))?;
         Ok(Self {
             root: Arc::new(root),
+            io,
             trace,
             runtime: Arc::new(Mutex::new(RuntimeState::default())),
             measurements: Arc::new(Mutex::new(ToolMeasurements::default())),
@@ -377,6 +412,10 @@ impl ToolScope {
             .tool_surface
             .lock()
             .expect("tool surface mutex poisoned")
+    }
+
+    fn files(&self) -> &dyn ProjectFiles {
+        self.io.files.as_ref()
     }
 
     fn profile(&self) -> &'static dyn DomainProfile {
@@ -414,8 +453,9 @@ impl ToolScope {
         }
         let path = Path::new(trimmed);
         if path.is_absolute() {
-            let canonical = path
-                .canonicalize()
+            let canonical = self
+                .files()
+                .canonicalize(path)
                 .with_context(|| format!("canonicalizing scoped path {}", path.display()))?;
             if !canonical.starts_with(&*self.root) {
                 bail!("path escapes the tool scope: {}", canonical.display());
@@ -426,12 +466,12 @@ impl ToolScope {
     }
 
     fn check_read(&self, path: &Path) -> Result<()> {
-        self.check_not_ignored("read", path, path.is_dir())?;
+        self.check_not_ignored("read", path, self.files().is_dir(path))?;
         self.check_access("read", path, &self.access.read_allow)
     }
 
     fn check_write(&self, path: &Path) -> Result<()> {
-        self.check_not_ignored("write", path, path.is_dir())?;
+        self.check_not_ignored("write", path, self.files().is_dir(path))?;
         self.check_access("write", path, &self.access.write_allow)
     }
 
@@ -456,7 +496,7 @@ impl ToolScope {
     }
 
     fn workspace_ignore(&self) -> Result<WorkspaceIgnore> {
-        WorkspaceIgnore::load(&self.root)
+        WorkspaceIgnore::load(self.files(), &self.root)
     }
 
     fn check_access(&self, operation: &str, path: &Path, rules: &[PathRule]) -> Result<()> {
@@ -479,7 +519,7 @@ impl ToolScope {
     fn is_read_visible(&self, path: &Path) -> bool {
         if self
             .workspace_ignore()
-            .and_then(|policy| policy.is_ignored(self, path, path.is_dir()))
+            .and_then(|policy| policy.is_ignored(self, path, self.files().is_dir(path)))
             .unwrap_or(true)
         {
             return false;
@@ -519,13 +559,14 @@ impl ToolScope {
             Some(value) if !value.trim().is_empty() => self.resolve_scoped_path_input(value)?,
             _ => (*self.root).clone(),
         };
-        let canonical = dir
-            .canonicalize()
+        let canonical = self
+            .files()
+            .canonicalize(&dir)
             .with_context(|| format!("canonicalizing directory {}", dir.display()))?;
         if !canonical.starts_with(&*self.root) {
             bail!("directory escapes the tool scope: {}", canonical.display());
         }
-        if !canonical.is_dir() {
+        if !self.files().is_dir(&canonical) {
             bail!("not a directory: {}", canonical.display());
         }
         Ok(canonical)
@@ -547,7 +588,7 @@ impl ToolScope {
             .iter()
             .filter(|rule| rule.recursive)
             .map(|rule| self.root.join(&rule.path))
-            .find(|path| path.is_dir())
+            .find(|path| self.files().is_dir(path))
     }
 
     fn relative_display(&self, path: &Path) -> String {
@@ -1143,13 +1184,14 @@ impl ToolScope {
     }
 
     fn reject_symlink_escape_before_effect(&self, target: &Path) -> Result<()> {
-        let existing = if target.exists() {
+        let existing = if self.files().exists(target) {
             target
         } else {
             target.parent().context("assertion path has no parent")?
         };
-        let canonical = existing
-            .canonicalize()
+        let canonical = self
+            .files()
+            .canonicalize(existing)
             .with_context(|| format!("canonicalizing assertion path {}", existing.display()))?;
         if !canonical.starts_with(&*self.root) {
             bail!("assertion path escapes the tool scope through a symlink");
@@ -1194,14 +1236,17 @@ impl ToolScope {
         let unresolved = self.resolve_existing_or_new(&path)?;
         let result =
             async {
-                let canonical = unresolved
-                    .canonicalize()
+                let canonical = self
+                    .files()
+                    .canonicalize(&unresolved)
                     .with_context(|| format!("resolving asserted file {path:?}"))?;
                 if !canonical.starts_with(&*self.root) {
                     bail!("asserted file escapes the tool scope through a symlink");
                 }
                 self.check_read(&canonical)?;
-                let bytes = tokio::fs::read(&canonical)
+                let bytes = self
+                    .io
+                    .read(&canonical)
                     .await
                     .with_context(|| format!("reading asserted file {path:?}"))?;
                 let actual = String::from_utf8(bytes)
@@ -1693,14 +1738,19 @@ impl ReadFileTool {
         // rules keep references out of discovery and Git, not out of this read.
         self.scope
             .check_access("read", &path, &self.scope.access.read_allow)?;
-        let canonical = path
-            .canonicalize()
+        let canonical = self
+            .scope
+            .files()
+            .canonicalize(&path)
             .with_context(|| format!("canonicalizing read path {}", path.display()))?;
         self.scope
             .check_access("read", &canonical, &self.scope.access.read_allow)?;
         self.scope.relative_path(&canonical)?;
         self.scope.note_read_target(&canonical);
-        let content = tokio::fs::read_to_string(&canonical)
+        let content = self
+            .scope
+            .io
+            .read_to_string(&canonical)
             .await
             .with_context(|| format!("reading {}", path.display()))?;
         let lines = select_lines(&content, line_start, line_end);
@@ -1816,6 +1866,18 @@ struct TreeCollectContext<'a> {
     ignore: WorkspaceIgnore,
 }
 
+/// A directory's children in path order.
+fn sorted_children(files: &dyn ProjectFiles, dir: &Path) -> Result<Vec<DirectoryEntry>> {
+    let mut children = files
+        .list(dir)
+        .with_context(|| format!("reading directory {}", dir.display()))?
+        .into_iter()
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("collecting directory {}", dir.display()))?;
+    children.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(children)
+}
+
 fn collect_tree(
     context: &mut TreeCollectContext<'_>,
     dir: &Path,
@@ -1827,24 +1889,19 @@ fn collect_tree(
         *truncated = true;
         return Ok(());
     }
-    let mut children = fs::read_dir(dir)
-        .with_context(|| format!("reading directory {}", dir.display()))?
-        .collect::<std::io::Result<Vec<_>>>()
-        .with_context(|| format!("collecting directory {}", dir.display()))?;
-    children.sort_by_key(|entry| entry.path());
+    let children = sorted_children(context.scope.files(), dir)?;
     for child in children {
         if entries.len() >= context.max_entries {
             *truncated = true;
             return Ok(());
         }
-        let name = child.file_name();
-        let name = name.to_string_lossy();
+        let name = child.path.file_name().unwrap_or_default().to_string_lossy();
         if !context.include_hidden && name.starts_with('.') {
             continue;
         }
-        let path = child.path();
+        let path = child.path;
         let metadata = child
-            .metadata()
+            .info
             .with_context(|| format!("reading metadata {}", path.display()))?;
         if context
             .ignore
@@ -1866,7 +1923,7 @@ fn collect_tree(
             "path": context.scope.relative_display(&path),
             "kind": kind,
             "depth": depth,
-            "size_bytes": if metadata.is_file() { Some(metadata.len()) } else { None },
+            "size_bytes": if metadata.is_file() { Some(metadata.len) } else { None },
         }));
         if metadata.is_dir() && depth < context.max_depth {
             collect_tree(context, &path, depth + 1, entries, truncated)?;
@@ -1875,13 +1932,42 @@ fn collect_tree(
     Ok(())
 }
 
-fn load_gitignore(root: &Path) -> Result<Gitignore> {
+fn load_gitignore(files: &dyn ProjectFiles, root: &Path) -> Result<Gitignore> {
+    let path = root.join(".gitignore");
+    let content = if files.is_file(&path) {
+        files
+            .read(&path)
+            .map_err(|error| anyhow!("loading {0}: {0}: {error}", path.display()))?
+    } else {
+        Vec::new()
+    };
+    parse_gitignore(root, &path, &content)
+}
+
+/// Rules from the text of the ignore file at `path`, as
+/// `GitignoreBuilder::add` reads them from disk: a byte order mark is
+/// skipped, and every bad line is reported with its number.
+fn parse_gitignore(root: &Path, path: &Path, content: &[u8]) -> Result<Gitignore> {
     let mut builder = GitignoreBuilder::new(root);
-    let gitignore_path = root.join(".gitignore");
-    if gitignore_path.is_file()
-        && let Some(error) = builder.add(&gitignore_path)
-    {
-        bail!("loading {}: {error}", gitignore_path.display());
+    let mut problems = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        let added = line.map_err(|error| error.to_string()).and_then(|line| {
+            let line = if index == 0 {
+                line.trim_start_matches('\u{feff}')
+            } else {
+                &line
+            };
+            builder
+                .add_line(Some(path.to_path_buf()), line)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        });
+        if let Err(problem) = added {
+            problems.push(format!("{}: line {}: {problem}", path.display(), index + 1));
+        }
+    }
+    if !problems.is_empty() {
+        bail!("loading {}: {}", path.display(), problems.join("\n"));
     }
     builder
         .build()
@@ -1889,9 +1975,9 @@ fn load_gitignore(root: &Path) -> Result<Gitignore> {
 }
 
 impl WorkspaceIgnore {
-    fn load(root: &Path) -> Result<Self> {
+    fn load(files: &dyn ProjectFiles, root: &Path) -> Result<Self> {
         Ok(Self {
-            gitignore: load_gitignore(root)?,
+            gitignore: load_gitignore(files, root)?,
         })
     }
 
@@ -1953,13 +2039,9 @@ fn collect_snapshot(
     filter: &SnapshotFilter<'_>,
     snapshot: &mut BTreeMap<String, FileFingerprint>,
 ) -> Result<()> {
-    let mut children = fs::read_dir(dir)
-        .with_context(|| format!("reading directory {}", dir.display()))?
-        .collect::<std::io::Result<Vec<_>>>()
-        .with_context(|| format!("collecting directory {}", dir.display()))?;
-    children.sort_by_key(|entry| entry.path());
+    let children = sorted_children(scope.files(), dir)?;
     for child in children {
-        let path = child.path();
+        let path = child.path;
         if filter
             .excluded
             .iter()
@@ -1968,7 +2050,7 @@ fn collect_snapshot(
             continue;
         }
         let metadata = child
-            .metadata()
+            .info
             .with_context(|| format!("reading metadata {}", path.display()))?;
         if ignore.is_ignored(scope, &path, metadata.is_dir())? {
             continue;
@@ -1986,21 +2068,26 @@ fn collect_snapshot(
                 {
                     bail!("more than {max} files; changes not tracked");
                 }
-                snapshot.insert(relative, file_fingerprint(&path, &metadata)?);
+                snapshot.insert(relative, file_fingerprint(scope.files(), &path, &metadata)?);
             }
         }
     }
     Ok(())
 }
 
-fn file_fingerprint(path: &Path, metadata: &fs::Metadata) -> Result<FileFingerprint> {
+fn file_fingerprint(
+    files: &dyn ProjectFiles,
+    path: &Path,
+    metadata: &FileInfo,
+) -> Result<FileFingerprint> {
     let modified_nanos = metadata
-        .modified()
-        .ok()
+        .modified
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos());
-    let content_hash = if metadata.len() <= MAX_SHELL_MUTATION_HASH_BYTES {
-        let bytes = fs::read(path).with_context(|| format!("hashing {}", path.display()))?;
+    let content_hash = if metadata.len <= MAX_SHELL_MUTATION_HASH_BYTES {
+        let bytes = files
+            .read(path)
+            .with_context(|| format!("hashing {}", path.display()))?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
         Some(hasher.finish())
@@ -2008,7 +2095,7 @@ fn file_fingerprint(path: &Path, metadata: &fs::Metadata) -> Result<FileFingerpr
         None
     };
     Ok(FileFingerprint {
-        len: metadata.len(),
+        len: metadata.len,
         modified_nanos,
         content_hash,
     })
@@ -2080,7 +2167,7 @@ impl WriteFileTool {
         let content = required_str(args, "content")?;
         let path = self.scope.resolve_existing_or_new(path_arg)?;
         self.scope.check_write(&path)?;
-        let previous_content = match tokio::fs::read(&path).await {
+        let previous_content = match self.scope.io.read(&path).await {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
@@ -2094,11 +2181,15 @@ impl WriteFileTool {
         self.scope
             .note_patch_fallback_choice(std::slice::from_ref(&path), "write_file", None)?;
         if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
+            self.scope
+                .io
+                .create_dir_all(parent)
                 .await
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        tokio::fs::write(&path, content)
+        self.scope
+            .io
+            .write(&path, content)
             .await
             .with_context(|| format!("writing {}", path.display()))?;
         let mut result = json!({
@@ -2297,233 +2388,245 @@ impl EditFileTool {
         let edits = required_array(args, "edits")?;
         let path = self.scope.resolve_existing_or_new(path_arg)?;
         self.scope.check_write(&path)?;
-        if !path.is_file() {
+        if !self.scope.files().is_file(&path) {
             bail!(
                 "edit_file can only edit existing files; use write_file to create {}",
                 self.scope.relative_display(&path)
             );
         }
 
-        let mut content = tokio::fs::read_to_string(&path)
+        let original = self
+            .scope
+            .io
+            .read_to_string(&path)
             .await
             .with_context(|| format!("reading {}", path.display()))?;
-        let original_content = content.clone();
-        let bytes_before = content.len();
-        let mut applied = Vec::new();
-
-        for (index, edit) in edits.iter().enumerate() {
-            let object = edit
-                .as_object()
-                .with_context(|| format!("edits[{index}] must be an object"))?;
-            let kind = required_edit_str(object, index, "kind")?;
-            let before_edit_len = content.len();
-            let summary = match kind {
-                "replace_exact" => {
-                    let old = required_edit_str(object, index, "old")?;
-                    if old.is_empty() {
-                        bail!("edits[{index}].old must not be empty");
-                    }
-                    let new = required_edit_str(object, index, "new")?;
-                    let matches = content.match_indices(old).count();
-                    match matches {
-                        0 => bail!("edits[{index}] replace_exact found no match"),
-                        1 => {
-                            content = content.replacen(old, new, 1);
-                        }
-                        count => bail!(
-                            "edits[{index}] replace_exact is ambiguous: matched {count} times"
-                        ),
-                    }
-                    json!({
-                        "index": index,
-                        "kind": kind,
-                        "match_count": matches,
-                        "old_bytes": old.len(),
-                        "new_bytes": new.len(),
-                        "bytes_delta": content.len() as isize - before_edit_len as isize,
-                    })
-                }
-                "insert_before" | "insert_after" => {
-                    let anchor = required_edit_str(object, index, "anchor")?;
-                    if anchor.is_empty() {
-                        bail!("edits[{index}].anchor must not be empty");
-                    }
-                    let text = required_edit_str(object, index, "text")?;
-                    let matches = content.match_indices(anchor).count();
-                    match matches {
-                        0 => bail!("edits[{index}] {kind} found no anchor match"),
-                        1 => {
-                            let offset = content
-                                .find(anchor)
-                                .expect("exactly one match implies find succeeds");
-                            let insertion =
-                                line_aware_insertion(&content, offset, anchor.len(), kind, text);
-                            content.insert_str(insertion.offset, &insertion.text);
-                        }
-                        count => bail!("edits[{index}] {kind} is ambiguous: matched {count} times"),
-                    }
-                    json!({
-                        "index": index,
-                        "kind": kind,
-                        "match_count": matches,
-                        "anchor_bytes": anchor.len(),
-                        "inserted_bytes": text.len(),
-                        "normalized_inserted_bytes": content.len() - before_edit_len,
-                        "line_boundary_normalized": content.len() - before_edit_len != text.len(),
-                        "bytes_delta": content.len() as isize - before_edit_len as isize,
-                    })
-                }
-                "replace_lines" => {
-                    let new = required_edit_str(object, index, "new")?;
-                    let start_line = required_edit_u64(object, index, "start_line")?;
-                    let end_line = required_edit_u64(object, index, "end_line")?;
-                    let (start_index, end_index, selected) =
-                        selected_line_range(&content, start_line, end_line, index)?;
-                    verify_expected_context(object, index, &selected)?;
-                    let mut lines = split_lines_preserving_newlines(&content);
-                    lines.splice(start_index..end_index, [new.to_string()]);
-                    content = lines.concat();
-                    json!({
-                        "index": index,
-                        "kind": kind,
-                        "start_line": start_line,
-                        "end_line": end_line,
-                        "old_bytes": selected.len(),
-                        "new_bytes": new.len(),
-                        "bytes_delta": content.len() as isize - before_edit_len as isize,
-                    })
-                }
-                "replace_between" => {
-                    let start_anchor = required_edit_str(object, index, "start_anchor")?;
-                    if start_anchor.is_empty() {
-                        bail!("edits[{index}].start_anchor must not be empty");
-                    }
-                    let end_anchor = required_edit_str(object, index, "end_anchor")?;
-                    if end_anchor.is_empty() {
-                        bail!("edits[{index}].end_anchor must not be empty");
-                    }
-                    let new = required_edit_str(object, index, "new")?;
-                    let include_start = optional_edit_bool(object, "include_start").unwrap_or(true);
-                    let include_end = optional_edit_bool(object, "include_end").unwrap_or(false);
-                    let start_matches = content.match_indices(start_anchor).count();
-                    let end_matches = content.match_indices(end_anchor).count();
-                    if start_matches == 0 {
-                        bail!("edits[{index}] replace_between found no start_anchor match");
-                    }
-                    if start_matches > 1 {
-                        bail!(
-                            "edits[{index}] replace_between start_anchor is ambiguous: matched {start_matches} times"
-                        );
-                    }
-                    if end_matches == 0 {
-                        bail!("edits[{index}] replace_between found no end_anchor match");
-                    }
-                    if end_matches > 1 {
-                        bail!(
-                            "edits[{index}] replace_between end_anchor is ambiguous: matched {end_matches} times"
-                        );
-                    }
-                    let start_offset = content
-                        .find(start_anchor)
-                        .expect("exactly one start match implies find succeeds");
-                    let end_offset = content
-                        .find(end_anchor)
-                        .expect("exactly one end match implies find succeeds");
-                    let start_anchor_end = start_offset + start_anchor.len();
-                    let end_anchor_end = end_offset + end_anchor.len();
-                    if end_offset < start_anchor_end {
-                        bail!(
-                            "edits[{index}] replace_between end_anchor must occur after start_anchor"
-                        );
-                    }
-                    let replace_start = if include_start {
-                        start_offset
-                    } else {
-                        start_anchor_end
-                    };
-                    let replace_end = if include_end {
-                        end_anchor_end
-                    } else {
-                        end_offset
-                    };
-                    if replace_end < replace_start {
-                        bail!("edits[{index}] replace_between selected an inverted range");
-                    }
-                    let selected = content[replace_start..replace_end].to_string();
-                    verify_expected_context(object, index, &selected)?;
-                    let start_line = line_number_at_byte(&content, replace_start);
-                    let end_line = line_number_at_byte(&content, replace_end);
-                    let normalized = line_aware_replace_between_replacement(
-                        &content,
-                        replace_end,
-                        include_end,
-                        &selected,
-                        new,
-                    );
-                    content.replace_range(replace_start..replace_end, &normalized.text);
-                    let boundary_offset = replace_start + normalized.text.len();
-                    let boundary_preview = (!include_end)
-                        .then(|| boundary_preview_around_byte(&content, boundary_offset));
-                    json!({
-                        "index": index,
-                        "kind": kind,
-                        "start_anchor_bytes": start_anchor.len(),
-                        "end_anchor_bytes": end_anchor.len(),
-                        "include_start": include_start,
-                        "include_end": include_end,
-                        "start_line": start_line,
-                        "end_line": end_line,
-                        "old_bytes": selected.len(),
-                        "new_bytes": new.len(),
-                        "normalized_new_bytes": normalized.text.len(),
-                        "line_boundary_normalized": normalized.line_boundary_normalized,
-                        "boundary_preview": boundary_preview,
-                        "bytes_delta": content.len() as isize - before_edit_len as isize,
-                    })
-                }
-                "delete_lines" => {
-                    let start_line = required_edit_u64(object, index, "start_line")?;
-                    let end_line = required_edit_u64(object, index, "end_line")?;
-                    let (start_index, end_index, selected) =
-                        selected_line_range(&content, start_line, end_line, index)?;
-                    verify_expected_context(object, index, &selected)?;
-                    let mut lines = split_lines_preserving_newlines(&content);
-                    lines.drain(start_index..end_index);
-                    content = lines.concat();
-                    json!({
-                        "index": index,
-                        "kind": kind,
-                        "start_line": start_line,
-                        "end_line": end_line,
-                        "deleted_bytes": selected.len(),
-                        "bytes_delta": content.len() as isize - before_edit_len as isize,
-                    })
-                }
-                other => bail!("edits[{index}].kind is unsupported: {other}"),
-            };
-            applied.push(summary);
-        }
+        let (content, applied) = apply_text_edits(&original, edits)?;
 
         self.scope.note_write_intent(std::slice::from_ref(&path))?;
-        tokio::fs::write(&path, content.as_bytes())
+        self.scope
+            .io
+            .write(&path, content.as_bytes())
             .await
             .with_context(|| format!("writing {}", path.display()))?;
         let mut result = json!({
             "path": self.scope.relative_display(&path),
             "edit_count": applied.len(),
-            "bytes_before": bytes_before,
+            "bytes_before": original.len(),
             "bytes_after": content.len(),
             "edits_applied": applied,
         });
         if self.scope.tool_surface().mutation_receipts() {
             result["mutation_receipt"] = mutation_receipt(
-                Some(&original_content),
+                Some(&original),
                 &content,
                 self.scope.runtime_state_snapshot().mutation_epoch,
             );
         }
         Ok(result)
     }
+}
+
+/// Apply `edits` to `original` in order, each seeing the ones before it.
+/// Returns the edited text and a summary of each edit. Any edit that does not
+/// apply rejects them all.
+fn apply_text_edits(original: &str, edits: &[Value]) -> Result<(String, Vec<Value>)> {
+    let mut content = original.to_owned();
+    let mut applied = Vec::new();
+
+    for (index, edit) in edits.iter().enumerate() {
+        let object = edit
+            .as_object()
+            .with_context(|| format!("edits[{index}] must be an object"))?;
+        let kind = required_edit_str(object, index, "kind")?;
+        let before_edit_len = content.len();
+        let summary = match kind {
+            "replace_exact" => {
+                let old = required_edit_str(object, index, "old")?;
+                if old.is_empty() {
+                    bail!("edits[{index}].old must not be empty");
+                }
+                let new = required_edit_str(object, index, "new")?;
+                let matches = content.match_indices(old).count();
+                match matches {
+                    0 => bail!("edits[{index}] replace_exact found no match"),
+                    1 => {
+                        content = content.replacen(old, new, 1);
+                    }
+                    count => {
+                        bail!("edits[{index}] replace_exact is ambiguous: matched {count} times")
+                    }
+                }
+                json!({
+                    "index": index,
+                    "kind": kind,
+                    "match_count": matches,
+                    "old_bytes": old.len(),
+                    "new_bytes": new.len(),
+                    "bytes_delta": content.len() as isize - before_edit_len as isize,
+                })
+            }
+            "insert_before" | "insert_after" => {
+                let anchor = required_edit_str(object, index, "anchor")?;
+                if anchor.is_empty() {
+                    bail!("edits[{index}].anchor must not be empty");
+                }
+                let text = required_edit_str(object, index, "text")?;
+                let matches = content.match_indices(anchor).count();
+                match matches {
+                    0 => bail!("edits[{index}] {kind} found no anchor match"),
+                    1 => {
+                        let offset = content
+                            .find(anchor)
+                            .expect("exactly one match implies find succeeds");
+                        let insertion =
+                            line_aware_insertion(&content, offset, anchor.len(), kind, text);
+                        content.insert_str(insertion.offset, &insertion.text);
+                    }
+                    count => bail!("edits[{index}] {kind} is ambiguous: matched {count} times"),
+                }
+                json!({
+                    "index": index,
+                    "kind": kind,
+                    "match_count": matches,
+                    "anchor_bytes": anchor.len(),
+                    "inserted_bytes": text.len(),
+                    "normalized_inserted_bytes": content.len() - before_edit_len,
+                    "line_boundary_normalized": content.len() - before_edit_len != text.len(),
+                    "bytes_delta": content.len() as isize - before_edit_len as isize,
+                })
+            }
+            "replace_lines" => {
+                let new = required_edit_str(object, index, "new")?;
+                let start_line = required_edit_u64(object, index, "start_line")?;
+                let end_line = required_edit_u64(object, index, "end_line")?;
+                let (start_index, end_index, selected) =
+                    selected_line_range(&content, start_line, end_line, index)?;
+                verify_expected_context(object, index, &selected)?;
+                let mut lines = split_lines_preserving_newlines(&content);
+                lines.splice(start_index..end_index, [new.to_string()]);
+                content = lines.concat();
+                json!({
+                    "index": index,
+                    "kind": kind,
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "old_bytes": selected.len(),
+                    "new_bytes": new.len(),
+                    "bytes_delta": content.len() as isize - before_edit_len as isize,
+                })
+            }
+            "replace_between" => {
+                let start_anchor = required_edit_str(object, index, "start_anchor")?;
+                if start_anchor.is_empty() {
+                    bail!("edits[{index}].start_anchor must not be empty");
+                }
+                let end_anchor = required_edit_str(object, index, "end_anchor")?;
+                if end_anchor.is_empty() {
+                    bail!("edits[{index}].end_anchor must not be empty");
+                }
+                let new = required_edit_str(object, index, "new")?;
+                let include_start = optional_edit_bool(object, "include_start").unwrap_or(true);
+                let include_end = optional_edit_bool(object, "include_end").unwrap_or(false);
+                let start_matches = content.match_indices(start_anchor).count();
+                let end_matches = content.match_indices(end_anchor).count();
+                if start_matches == 0 {
+                    bail!("edits[{index}] replace_between found no start_anchor match");
+                }
+                if start_matches > 1 {
+                    bail!(
+                        "edits[{index}] replace_between start_anchor is ambiguous: matched {start_matches} times"
+                    );
+                }
+                if end_matches == 0 {
+                    bail!("edits[{index}] replace_between found no end_anchor match");
+                }
+                if end_matches > 1 {
+                    bail!(
+                        "edits[{index}] replace_between end_anchor is ambiguous: matched {end_matches} times"
+                    );
+                }
+                let start_offset = content
+                    .find(start_anchor)
+                    .expect("exactly one start match implies find succeeds");
+                let end_offset = content
+                    .find(end_anchor)
+                    .expect("exactly one end match implies find succeeds");
+                let start_anchor_end = start_offset + start_anchor.len();
+                let end_anchor_end = end_offset + end_anchor.len();
+                if end_offset < start_anchor_end {
+                    bail!(
+                        "edits[{index}] replace_between end_anchor must occur after start_anchor"
+                    );
+                }
+                let replace_start = if include_start {
+                    start_offset
+                } else {
+                    start_anchor_end
+                };
+                let replace_end = if include_end {
+                    end_anchor_end
+                } else {
+                    end_offset
+                };
+                if replace_end < replace_start {
+                    bail!("edits[{index}] replace_between selected an inverted range");
+                }
+                let selected = content[replace_start..replace_end].to_string();
+                verify_expected_context(object, index, &selected)?;
+                let start_line = line_number_at_byte(&content, replace_start);
+                let end_line = line_number_at_byte(&content, replace_end);
+                let normalized = line_aware_replace_between_replacement(
+                    &content,
+                    replace_end,
+                    include_end,
+                    &selected,
+                    new,
+                );
+                content.replace_range(replace_start..replace_end, &normalized.text);
+                let boundary_offset = replace_start + normalized.text.len();
+                let boundary_preview =
+                    (!include_end).then(|| boundary_preview_around_byte(&content, boundary_offset));
+                json!({
+                    "index": index,
+                    "kind": kind,
+                    "start_anchor_bytes": start_anchor.len(),
+                    "end_anchor_bytes": end_anchor.len(),
+                    "include_start": include_start,
+                    "include_end": include_end,
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "old_bytes": selected.len(),
+                    "new_bytes": new.len(),
+                    "normalized_new_bytes": normalized.text.len(),
+                    "line_boundary_normalized": normalized.line_boundary_normalized,
+                    "boundary_preview": boundary_preview,
+                    "bytes_delta": content.len() as isize - before_edit_len as isize,
+                })
+            }
+            "delete_lines" => {
+                let start_line = required_edit_u64(object, index, "start_line")?;
+                let end_line = required_edit_u64(object, index, "end_line")?;
+                let (start_index, end_index, selected) =
+                    selected_line_range(&content, start_line, end_line, index)?;
+                verify_expected_context(object, index, &selected)?;
+                let mut lines = split_lines_preserving_newlines(&content);
+                lines.drain(start_index..end_index);
+                content = lines.concat();
+                json!({
+                    "index": index,
+                    "kind": kind,
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "deleted_bytes": selected.len(),
+                    "bytes_delta": content.len() as isize - before_edit_len as isize,
+                })
+            }
+            other => bail!("edits[{index}].kind is unsupported: {other}"),
+        };
+        applied.push(summary);
+    }
+    Ok((content, applied))
 }
 
 #[derive(Debug, Clone)]
@@ -2771,14 +2874,11 @@ impl UnifiedLineEditTool {
         let (path, original, mut edits) =
             prepare_atomic_line_range_batch(&self.scope, &[call], 1).await?;
         let edit = edits.pop().context("prepared line edit was missing")?;
-        let mut lines = split_lines_preserving_newlines(&original);
-        lines.splice(
-            edit.start_index..edit.end_index,
-            [edit.normalized.text.clone()],
-        );
-        let content = lines.concat();
+        let content = splice_line_edits(&original, std::slice::from_ref(&edit));
         self.scope.note_write_intent(std::slice::from_ref(&path))?;
-        tokio::fs::write(&path, content.as_bytes())
+        self.scope
+            .io
+            .write(&path, content.as_bytes())
             .await
             .with_context(|| format!("writing {}", path.display()))?;
         Ok(line_mutation_result(
@@ -2799,16 +2899,20 @@ impl UnifiedLineEditTool {
             .context("missing required string argument \"content\"")?;
         let path = self.scope.resolve_existing_or_new(path_arg)?;
         self.scope.check_write(&path)?;
-        if path.exists() {
+        if self.scope.files().exists(&path) {
             bail!("create requires a new file; {path_arg:?} already exists");
         }
         if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
+            self.scope
+                .io
+                .create_dir_all(parent)
                 .await
                 .with_context(|| format!("creating parent directories for {}", path.display()))?;
         }
         self.scope.note_write_intent(std::slice::from_ref(&path))?;
-        tokio::fs::write(&path, content.as_bytes())
+        self.scope
+            .io
+            .write(&path, content.as_bytes())
             .await
             .with_context(|| format!("creating {}", path.display()))?;
         Ok(json!({
@@ -2886,14 +2990,11 @@ impl InsertFileLinesTool {
         let (path, original, mut edits) =
             prepare_atomic_line_range_batch(&self.scope, &[call], 1).await?;
         let edit = edits.pop().context("prepared insertion was missing")?;
-        let mut lines = split_lines_preserving_newlines(&original);
-        lines.splice(
-            edit.start_index..edit.end_index,
-            [edit.normalized.text.clone()],
-        );
-        let content = lines.concat();
+        let content = splice_line_edits(&original, std::slice::from_ref(&edit));
         self.scope.note_write_intent(std::slice::from_ref(&path))?;
-        tokio::fs::write(&path, content.as_bytes())
+        self.scope
+            .io
+            .write(&path, content.as_bytes())
             .await
             .with_context(|| format!("writing {}", path.display()))?;
         Ok(line_mutation_result(
@@ -2918,10 +3019,13 @@ impl ReplaceFileLinesTool {
             .context("missing required string argument \"replacement\"")?;
         let path = self.scope.resolve_existing_or_new(path_arg)?;
         self.scope.check_write(&path)?;
-        if !path.is_file() {
+        if !self.scope.files().is_file(&path) {
             bail!("replace_file_lines can only edit an existing file: {path_arg}");
         }
-        let original = tokio::fs::read_to_string(&path)
+        let original = self
+            .scope
+            .io
+            .read_to_string(&path)
             .await
             .with_context(|| format!("reading {}", path.display()))?;
         verify_optional_file_hash(args, &original)?;
@@ -2932,7 +3036,9 @@ impl ReplaceFileLinesTool {
         lines.splice(start_index..end_index, [normalized.text.clone()]);
         let content = lines.concat();
         self.scope.note_write_intent(std::slice::from_ref(&path))?;
-        tokio::fs::write(&path, content.as_bytes())
+        self.scope
+            .io
+            .write(&path, content.as_bytes())
             .await
             .with_context(|| format!("writing {}", path.display()))?;
         Ok(json!({
@@ -2966,20 +3072,13 @@ async fn run_atomic_line_range_batch(
         Err(error) => return atomic_line_range_batch_errors(scope, calls, &error.to_string()),
     };
     let original_sha256 = sha256_hex(original.as_bytes());
-    let mut ordered = edits.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|edit| std::cmp::Reverse(edit.start_index));
-    let mut lines = split_lines_preserving_newlines(&original);
-    for edit in &ordered {
-        lines.splice(
-            edit.start_index..edit.end_index,
-            [edit.normalized.text.clone()],
-        );
-    }
-    let content = lines.concat();
+    let content = splice_line_edits(&original, &edits);
     if let Err(error) = scope.note_write_intent(std::slice::from_ref(&path)) {
         return atomic_line_range_batch_errors(scope, calls, &error.to_string());
     }
-    if let Err(error) = tokio::fs::write(&path, content.as_bytes())
+    if let Err(error) = scope
+        .io
+        .write(&path, content.as_bytes())
         .await
         .with_context(|| format!("writing {}", path.display()))
     {
@@ -2988,8 +3087,8 @@ async fn run_atomic_line_range_batch(
     let mutation_epoch = scope.runtime_state_snapshot().mutation_epoch;
     let receipt = mutation_receipt(Some(&original), &content, mutation_epoch);
     let after_sha256 = sha256_hex(content.as_bytes());
-    let application_order = ordered
-        .iter()
+    let application_order = in_application_order(&edits)
+        .into_iter()
         .map(|edit| edit.call_index)
         .collect::<Vec<_>>();
     let batch_payload = json!({
@@ -3052,15 +3151,27 @@ async fn prepare_atomic_line_range_batch(
     }
     let path = scope.resolve_existing_or_new(path_arg)?;
     scope.check_write(&path)?;
-    if !path.is_file() {
+    if !scope.files().is_file(&path) {
         bail!("replace_file_lines can only edit an existing file: {path_arg}");
     }
-    let original = tokio::fs::read_to_string(&path)
+    let original = scope
+        .io
+        .read_to_string(&path)
         .await
         .with_context(|| format!("reading {}", path.display()))?;
+    let edits = plan_line_edits(&original, calls)?;
+    Ok((path, original, edits))
+}
+
+/// Resolve every call against the same original text. Any call that does not
+/// apply, or that overlaps another, rejects them all.
+fn plan_line_edits(
+    original: &str,
+    calls: &[AtomicLineRangeBatchCall],
+) -> Result<Vec<PreparedLineRangeEdit>> {
     let mut edits = Vec::with_capacity(calls.len());
     for call in calls {
-        verify_optional_file_hash(&call.arguments, &original)?;
+        verify_optional_file_hash(&call.arguments, original)?;
         match call.tool_name.as_str() {
             "replace_file_lines" => {
                 let start_line = required_u64(&call.arguments, "start_line")?;
@@ -3072,7 +3183,7 @@ async fn prepare_atomic_line_range_batch(
                     .context("missing required string argument \"replacement\"")?
                     .to_string();
                 let (start_index, end_index, selected) =
-                    selected_line_range(&original, start_line, end_line, call.call_index)?;
+                    selected_line_range(original, start_line, end_line, call.call_index)?;
                 edits.push(PreparedLineRangeEdit {
                     call_index: call.call_index,
                     tool_name: call.tool_name.clone(),
@@ -3100,7 +3211,7 @@ async fn prepare_atomic_line_range_batch(
                 if insertion.is_empty() {
                     bail!("insert_file_lines content must not be empty");
                 }
-                let lines = split_lines_preserving_newlines(&original);
+                let lines = split_lines_preserving_newlines(original);
                 let anchor_index = usize::try_from(anchor_line.saturating_sub(1))
                     .context("anchor_line does not fit this platform")?;
                 if anchor_index >= lines.len() {
@@ -3115,7 +3226,7 @@ async fn prepare_atomic_line_range_batch(
                     anchor_index + 1
                 };
                 let normalized =
-                    line_range_insertion(&original, &lines, insertion_index, &insertion);
+                    line_range_insertion(original, &lines, insertion_index, &insertion);
                 edits.push(PreparedLineRangeEdit {
                     call_index: call.call_index,
                     tool_name: call.tool_name.clone(),
@@ -3145,7 +3256,7 @@ async fn prepare_atomic_line_range_batch(
                             .context("missing required string argument \"content\"")?
                             .to_string();
                         let (start_index, end_index, selected) =
-                            selected_line_range(&original, start_line, end_line, call.call_index)?;
+                            selected_line_range(original, start_line, end_line, call.call_index)?;
                         edits.push(PreparedLineRangeEdit {
                             call_index: call.call_index,
                             tool_name: call.tool_name.clone(),
@@ -3169,7 +3280,7 @@ async fn prepare_atomic_line_range_batch(
                         if insertion.is_empty() {
                             bail!("edit_file insertion content must not be empty");
                         }
-                        let lines = split_lines_preserving_newlines(&original);
+                        let lines = split_lines_preserving_newlines(original);
                         let anchor_index = usize::try_from(anchor_line.saturating_sub(1))
                             .context("line does not fit this platform")?;
                         if anchor_index >= lines.len() {
@@ -3184,7 +3295,7 @@ async fn prepare_atomic_line_range_batch(
                             anchor_index + 1
                         };
                         let normalized =
-                            line_range_insertion(&original, &lines, insertion_index, &insertion);
+                            line_range_insertion(original, &lines, insertion_index, &insertion);
                         edits.push(PreparedLineRangeEdit {
                             call_index: call.call_index,
                             tool_name: call.tool_name.clone(),
@@ -3222,7 +3333,26 @@ async fn prepare_atomic_line_range_batch(
             );
         }
     }
-    Ok((path, original, edits))
+    Ok(edits)
+}
+
+/// Last line first, so an applied edit never moves one still to come.
+fn in_application_order(edits: &[PreparedLineRangeEdit]) -> Vec<&PreparedLineRangeEdit> {
+    let mut ordered = edits.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|edit| std::cmp::Reverse(edit.start_index));
+    ordered
+}
+
+/// Apply planned edits, whose line indices all refer to `original`.
+fn splice_line_edits(original: &str, edits: &[PreparedLineRangeEdit]) -> String {
+    let mut lines = split_lines_preserving_newlines(original);
+    for edit in in_application_order(edits) {
+        lines.splice(
+            edit.start_index..edit.end_index,
+            [edit.normalized.text.clone()],
+        );
+    }
+    lines.concat()
 }
 
 fn line_mutation_ranges_overlap(
@@ -3460,36 +3590,14 @@ impl ApplyChangeSetTool {
             if !seen.insert(path.clone()) {
                 bail!("changes[{index}] repeats path {path_arg:?}; combine edits for one file");
             }
-            let before = match tokio::fs::read_to_string(&path).await {
+            let before = match self.scope.io.read_to_string(&path).await {
                 Ok(content) => Some(content),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => {
                     return Err(error).with_context(|| format!("reading {}", path.display()));
                 }
             };
-            let after = match kind {
-                "create_file" => {
-                    if before.is_some() {
-                        bail!("changes[{index}] create_file target already exists: {path_arg}");
-                    }
-                    required_edit_str(object, index, "content")?.to_string()
-                }
-                "replace_lines" => {
-                    let content = before.as_deref().with_context(|| {
-                        format!("changes[{index}] replace_lines target does not exist: {path_arg}")
-                    })?;
-                    verify_optional_object_file_hash(object, index, content)?;
-                    let start_line = required_edit_u64(object, index, "start_line")?;
-                    let end_line = required_edit_u64(object, index, "end_line")?;
-                    let replacement = required_edit_str(object, index, "replacement")?;
-                    let (start_index, end_index, _) =
-                        selected_line_range(content, start_line, end_line, index)?;
-                    let mut lines = split_lines_preserving_newlines(content);
-                    lines.splice(start_index..end_index, [replacement.to_string()]);
-                    lines.concat()
-                }
-                other => bail!("changes[{index}].kind is unsupported: {other}"),
-            };
+            let after = planned_content(kind, object, index, path_arg, before.as_deref())?;
             prepared.push(PreparedChange {
                 path,
                 before,
@@ -3505,12 +3613,19 @@ impl ApplyChangeSetTool {
         let mut written = Vec::new();
         for change in &prepared {
             if let Some(parent) = change.path.parent() {
-                tokio::fs::create_dir_all(parent)
+                self.scope
+                    .io
+                    .create_dir_all(parent)
                     .await
                     .with_context(|| format!("creating {}", parent.display()))?;
             }
-            if let Err(error) = tokio::fs::write(&change.path, change.after.as_bytes()).await {
-                rollback_prepared_changes(&prepared, &written).await?;
+            if let Err(error) = self
+                .scope
+                .io
+                .write(&change.path, change.after.as_bytes())
+                .await
+            {
+                rollback_prepared_changes(&self.scope.io, &prepared, &written).await?;
                 return Err(error).with_context(|| format!("writing {}", change.path.display()));
             }
             written.push(change.path.clone());
@@ -3537,6 +3652,40 @@ impl ApplyChangeSetTool {
     }
 }
 
+/// The content one change leaves in its file, given what the file holds now
+/// (`None` when it does not exist).
+fn planned_content(
+    kind: &str,
+    object: &serde_json::Map<String, Value>,
+    index: usize,
+    path_arg: &str,
+    before: Option<&str>,
+) -> Result<String> {
+    match kind {
+        "create_file" => {
+            if before.is_some() {
+                bail!("changes[{index}] create_file target already exists: {path_arg}");
+            }
+            Ok(required_edit_str(object, index, "content")?.to_string())
+        }
+        "replace_lines" => {
+            let content = before.with_context(|| {
+                format!("changes[{index}] replace_lines target does not exist: {path_arg}")
+            })?;
+            verify_optional_object_file_hash(object, index, content)?;
+            let start_line = required_edit_u64(object, index, "start_line")?;
+            let end_line = required_edit_u64(object, index, "end_line")?;
+            let replacement = required_edit_str(object, index, "replacement")?;
+            let (start_index, end_index, _) =
+                selected_line_range(content, start_line, end_line, index)?;
+            let mut lines = split_lines_preserving_newlines(content);
+            lines.splice(start_index..end_index, [replacement.to_string()]);
+            Ok(lines.concat())
+        }
+        other => bail!("changes[{index}].kind is unsupported: {other}"),
+    }
+}
+
 fn verify_optional_object_file_hash(
     object: &serde_json::Map<String, Value>,
     index: usize,
@@ -3554,17 +3703,23 @@ fn verify_optional_object_file_hash(
     Ok(())
 }
 
-async fn rollback_prepared_changes(prepared: &[PreparedChange], written: &[PathBuf]) -> Result<()> {
+async fn rollback_prepared_changes(
+    io: &ProjectIo,
+    prepared: &[PreparedChange],
+    written: &[PathBuf],
+) -> Result<()> {
     for path in written.iter().rev() {
         let change = prepared
             .iter()
             .find(|change| &change.path == path)
             .expect("written paths come from prepared changes");
         match &change.before {
-            Some(content) => tokio::fs::write(path, content)
+            Some(content) => io
+                .write(path, content)
                 .await
                 .with_context(|| format!("rolling back {}", path.display()))?,
-            None => tokio::fs::remove_file(path)
+            None => io
+                .remove_file(path)
                 .await
                 .with_context(|| format!("rolling back {}", path.display()))?,
         }
@@ -3625,7 +3780,7 @@ impl PatchFileTool {
         let before = touched_paths
             .iter()
             .map(|path| {
-                let content = fs::read_to_string(path).ok();
+                let content = self.scope.files().read_to_string(path).ok();
                 (path.clone(), content)
             })
             .collect::<BTreeMap<_, _>>();
@@ -3637,19 +3792,22 @@ impl PatchFileTool {
         )?;
         let strip_level = patch_strip_level(patch);
         let artifacts = patch_artifact_paths(&self.scope, patch)?;
-        let pre_existing_artifacts = existing_paths(&artifacts);
+        let pre_existing_artifacts = existing_paths(self.scope.files(), &artifacts);
 
-        let dry_run = match run_patch_command(&self.scope.root, patch, strip_level, true).await {
-            Ok(output) => output,
-            Err(error) => {
-                let reason = error.to_string();
-                let fallbacks = self.scope.note_patch_failure(&touched_paths, &reason)?;
-                bail!(
-                    "{reason}; patch fallback recommended: {}",
-                    fallback_text(&fallbacks)
-                );
-            }
-        };
+        let dry_run =
+            match run_patch_command(&self.scope.io, &self.scope.root, patch, strip_level, true)
+                .await
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    let reason = error.to_string();
+                    let fallbacks = self.scope.note_patch_failure(&touched_paths, &reason)?;
+                    bail!(
+                        "{reason}; patch fallback recommended: {}",
+                        fallback_text(&fallbacks)
+                    );
+                }
+            };
         if !dry_run.status.success() {
             let reason = format!(
                 "patch dry-run failed with status {}: {}{}",
@@ -3664,20 +3822,27 @@ impl PatchFileTool {
             );
         }
 
-        let output = match run_patch_command(&self.scope.root, patch, strip_level, false).await {
-            Ok(output) => output,
-            Err(error) => {
-                cleanup_new_patch_artifacts(&artifacts, &pre_existing_artifacts)?;
-                let reason = error.to_string();
-                let fallbacks = self.scope.note_patch_failure(&touched_paths, &reason)?;
-                bail!(
-                    "{reason}; patch fallback recommended: {}",
-                    fallback_text(&fallbacks)
-                );
-            }
-        };
+        let output =
+            match run_patch_command(&self.scope.io, &self.scope.root, patch, strip_level, false)
+                .await
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    cleanup_new_patch_artifacts(
+                        self.scope.files(),
+                        &artifacts,
+                        &pre_existing_artifacts,
+                    )?;
+                    let reason = error.to_string();
+                    let fallbacks = self.scope.note_patch_failure(&touched_paths, &reason)?;
+                    bail!(
+                        "{reason}; patch fallback recommended: {}",
+                        fallback_text(&fallbacks)
+                    );
+                }
+            };
         if !output.status.success() {
-            cleanup_new_patch_artifacts(&artifacts, &pre_existing_artifacts)?;
+            cleanup_new_patch_artifacts(self.scope.files(), &artifacts, &pre_existing_artifacts)?;
             let reason = format!(
                 "patch failed with status {}: {}{}",
                 output.status,
@@ -3690,12 +3855,12 @@ impl PatchFileTool {
                 fallback_text(&fallbacks)
             );
         }
-        cleanup_new_patch_artifacts(&artifacts, &pre_existing_artifacts)?;
+        cleanup_new_patch_artifacts(self.scope.files(), &artifacts, &pre_existing_artifacts)?;
         let mutation_epoch = self.scope.runtime_state_snapshot().mutation_epoch;
         let receipts = touched_paths
             .iter()
             .filter_map(|path| {
-                fs::read_to_string(path).ok().map(|after| {
+                self.scope.files().read_to_string(path).ok().map(|after| {
                     json!({
                         "path": self.scope.relative_display(path),
                         "mutation_receipt": mutation_receipt(
@@ -3719,34 +3884,30 @@ impl PatchFileTool {
 }
 
 async fn run_patch_command(
+    io: &ProjectIo,
     root: &Path,
     patch: &str,
     strip_level: u8,
     dry_run: bool,
 ) -> Result<std::process::Output> {
-    let mut command = Command::new("patch");
-    command
-        .arg(format!("-p{strip_level}"))
-        .arg("-N")
-        .current_dir(root)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    let strip = format!("-p{strip_level}");
+    let mut args = vec![strip.as_str(), "-N"];
     if dry_run {
-        command.arg("--dry-run");
+        args.push("--dry-run");
     }
-    let mut child = command.spawn().context("spawning patch")?;
-    let mut stdin = child.stdin.take().context("opening patch stdin")?;
-    stdin.write_all(patch.as_bytes()).await?;
-    drop(stdin);
+    let mut request = CommandRequest::new("patch", &args).in_directory(root);
+    request.stdin = Some(patch.as_bytes().to_vec());
     timeout(
         Duration::from_secs(PATCH_TIMEOUT_SECS),
-        child.wait_with_output(),
+        io.commands.run(request),
     )
     .await
     .with_context(|| format!("patch timed out after {PATCH_TIMEOUT_SECS}s"))?
-    .context("running patch")
+    .map_err(|failure| match failure {
+        CommandFailure::Spawn(error) => anyhow::Error::new(error).context("spawning patch"),
+        CommandFailure::Input(error) => error.into(),
+        CommandFailure::Wait(error) => anyhow::Error::new(error).context("running patch"),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -3845,40 +4006,35 @@ impl ShellCommandTool {
                 None
             }
         };
-        let shell = select_shell_path(
-            std::env::var_os("SHELL").as_deref(),
-            &[Path::new("/bin/bash"), Path::new("/bin/sh")],
-        );
-        let shell_command = format!("(set -o pipefail) 2>/dev/null && set -o pipefail; {command}");
-        let mut shell_process = Command::new(shell);
-        shell_process
-            .arg("-c")
-            .arg(&shell_command)
-            .current_dir(&cwd)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        shell_process.process_group(0);
-        let child = shell_process
-            .spawn()
-            .with_context(|| format!("spawning command {command:?}"))?;
-        let child_pid = child.id();
+        let commands = &self.scope.io.commands;
+        let mut request = CommandRequest::new(
+            commands.shell(),
+            &["-c", &format!("{PIPEFAIL_PREAMBLE}{command}")],
+        )
+        .in_directory(&cwd);
+        request.process_group = true;
+        // Whichever of these ends the wait first drops the command, which
+        // kills it and what it started.
         let waited = tokio::select! {
-            result = timeout(Duration::from_secs(timeout_secs), child.wait_with_output()) => Some(result),
+            result = timeout(Duration::from_secs(timeout_secs), commands.run(request)) => Some(result),
             _ = self.scope.cancellation.cancelled() => None,
         };
         let output = match waited {
-            Some(Ok(result)) => result.with_context(|| format!("running command {command:?}"))?,
+            Some(Ok(result)) => result.map_err(|failure| {
+                let stage = match failure {
+                    CommandFailure::Spawn(_) => "spawning",
+                    CommandFailure::Input(_) | CommandFailure::Wait(_) => "running",
+                };
+                anyhow::Error::new(failure.into_io())
+                    .context(format!("{stage} command {command:?}"))
+            })?,
             Some(Err(_elapsed)) => {
-                end_process_group(child_pid);
                 if !validation_probe {
                     self.scope.note_observed_command(command, None);
                 }
                 bail!("command timed out after {timeout_secs}s");
             }
             None => {
-                end_process_group(child_pid);
                 if !validation_probe {
                     self.scope.note_observed_command(command, None);
                 }
@@ -3966,19 +4122,6 @@ impl ShellCommandTool {
             "repair_required": repair_required
         }))
     }
-}
-
-fn select_shell_path(configured: Option<&OsStr>, fallbacks: &[&Path]) -> PathBuf {
-    configured
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| {
-            fallbacks
-                .iter()
-                .find(|path| path.is_file())
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
 fn required_str<'a>(args: &'a HashMap<String, Value>, key: &str) -> Result<&'a str> {
@@ -4329,17 +4472,23 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(format!("{file_name}.{suffix}"))
 }
 
-fn existing_paths(paths: &[PathBuf]) -> HashSet<PathBuf> {
-    paths.iter().filter(|path| path.exists()).cloned().collect()
+fn existing_paths(files: &dyn ProjectFiles, paths: &[PathBuf]) -> HashSet<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| files.exists(path))
+        .cloned()
+        .collect()
 }
 
 fn cleanup_new_patch_artifacts(
+    files: &dyn ProjectFiles,
     artifacts: &[PathBuf],
     pre_existing_artifacts: &HashSet<PathBuf>,
 ) -> Result<()> {
     for artifact in artifacts {
-        if artifact.exists() && !pre_existing_artifacts.contains(artifact) {
-            fs::remove_file(artifact)
+        if files.exists(artifact) && !pre_existing_artifacts.contains(artifact) {
+            files
+                .remove_file(artifact)
                 .with_context(|| format!("removing patch artifact {}", artifact.display()))?;
         }
     }
@@ -4453,28 +4602,6 @@ impl PathRule {
     }
 }
 
-#[cfg(unix)]
-/// End what a shell command started once its wait has been dropped: the
-/// drop killed the shell, and its process group holds the rest.
-fn end_process_group(child_pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pid) = child_pid {
-        kill_process_group(pid);
-    }
-    #[cfg(not(unix))]
-    let _ = child_pid;
-}
-
-fn kill_process_group(pid: u32) {
-    if let Ok(process_group) = i32::try_from(pid) {
-        // SAFETY: the child was started in a new process group whose id is its
-        // pid. A negative target asks kill(2) to signal that group only.
-        unsafe {
-            libc::kill(-process_group, libc::SIGKILL);
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct CapturedOutput {
     content: String,
@@ -4506,47 +4633,68 @@ fn to_mojentic_error(error: anyhow::Error) -> mojentic::MojenticError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_io::memory::{MemoryProject, Reply};
 
-    fn scope(temp: &tempfile::TempDir) -> ToolScope {
-        let trace = Arc::new(TraceRecorder::create(&temp.path().join("traces")).unwrap());
-        ToolScope::new(temp.path().to_path_buf(), trace).unwrap()
-    }
-
-    fn restricted_scope(temp: &tempfile::TempDir) -> ToolScope {
-        let trace = Arc::new(TraceRecorder::create(&temp.path().join("traces")).unwrap());
-        ToolScope::new_restricted(
-            temp.path().to_path_buf(),
-            trace,
-            vec![
-                "task-model-first.md".to_string(),
-                "workspace/**".to_string(),
-            ],
-            vec!["workspace/**".to_string()],
+    fn scope_in(io: ProjectIo, root: &Path, read: &[&str], write: &[&str]) -> ToolScope {
+        ToolScope::new_profiled_in(
+            io,
+            root.to_path_buf(),
+            Arc::new(TraceRecorder::in_memory()),
+            crate::profile::default_profile().profile_ref(),
+            read.iter().map(|rule| rule.to_string()).collect(),
+            write.iter().map(|rule| rule.to_string()).collect(),
         )
         .unwrap()
     }
 
-    fn recursive_root_scope(temp: &tempfile::TempDir) -> ToolScope {
-        let trace = Arc::new(TraceRecorder::create(&temp.path().join("traces")).unwrap());
-        ToolScope::new_restricted(
-            temp.path().to_path_buf(),
-            trace,
-            vec!["./**".to_string()],
-            vec!["./**".to_string()],
-        )
-        .unwrap()
+    const RESTRICTED_READS: [&str; 2] = ["task-model-first.md", "workspace/**"];
+    const RESTRICTED_WRITES: [&str; 1] = ["workspace/**"];
+
+    fn scope(temp: &MemoryProject) -> ToolScope {
+        scope_in(temp.io(), temp.path(), &[], &[])
     }
 
-    fn text_scope(temp: &tempfile::TempDir) -> ToolScope {
-        let trace = Arc::new(TraceRecorder::create(&temp.path().join("traces")).unwrap());
-        ToolScope::new_profiled(
-            temp.path().to_path_buf(),
-            trace,
+    fn restricted_scope(temp: &MemoryProject) -> ToolScope {
+        scope_in(
+            temp.io(),
+            temp.path(),
+            &RESTRICTED_READS,
+            &RESTRICTED_WRITES,
+        )
+    }
+
+    fn recursive_root_scope(temp: &MemoryProject) -> ToolScope {
+        scope_in(temp.io(), temp.path(), &["./**"], &["./**"])
+    }
+
+    /// Scopes on real files and processes, for the integration tests.
+    fn disk_scope(temp: &tempfile::TempDir) -> ToolScope {
+        scope_in(ProjectIo::real(), temp.path(), &[], &[])
+    }
+
+    fn restricted_disk_scope(temp: &tempfile::TempDir) -> ToolScope {
+        scope_in(
+            ProjectIo::real(),
+            temp.path(),
+            &RESTRICTED_READS,
+            &RESTRICTED_WRITES,
+        )
+    }
+
+    fn text_scope_in(io: ProjectIo, root: &Path) -> ToolScope {
+        ToolScope::new_profiled_in(
+            io,
+            root.to_path_buf(),
+            Arc::new(TraceRecorder::in_memory()),
             crate::profile::text_transform::TextTransformProfile.profile_ref(),
             vec!["input.txt".into(), "brief.md".into()],
             vec!["brief.md".into()],
         )
         .unwrap()
+    }
+
+    fn text_scope(temp: &MemoryProject) -> ToolScope {
+        text_scope_in(temp.io(), temp.path())
     }
 
     fn exact_probe(expected: &str) -> Probe {
@@ -4569,21 +4717,21 @@ mod tests {
 
     #[test]
     fn rejects_parent_paths() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         assert!(scope.resolve_existing_or_new("../outside").is_err());
     }
 
     #[test]
     fn rejects_absolute_paths() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         assert!(scope.resolve_existing_or_new("/tmp/outside").is_err());
     }
 
     #[test]
     fn accepts_absolute_paths_inside_tool_root() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let inside = scope.root.join("nested/file.txt");
 
@@ -4597,7 +4745,7 @@ mod tests {
 
     #[test]
     fn configured_acceptance_ledger_adds_coverage_tool_and_tracks_mutation_epoch() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         scope
             .configure_acceptance_ledger(acceptance_spec())
@@ -4626,7 +4774,7 @@ mod tests {
 
     #[tokio::test]
     async fn recursive_root_scope_allows_structured_descendant_tools() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = recursive_root_scope(&temp);
         let absolute = scope.root.join("nested/run.py");
 
@@ -4673,12 +4821,12 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(std::fs::read_to_string(absolute).unwrap(), "print('new')\n");
+        assert_eq!(temp.read_to_string(absolute).unwrap(), "print('new')\n");
     }
 
     #[tokio::test]
     async fn write_file_reports_content_identity_without_exposing_content() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = recursive_root_scope(&temp);
         let write = WriteFileTool {
             scope: scope.clone(),
@@ -4714,7 +4862,7 @@ mod tests {
 
     #[test]
     fn profile_capabilities_select_text_tools_without_shell() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = text_scope(&temp);
         let profile = crate::profile::profile_by_ref(&scope.profile).unwrap();
         let names = tools_for_profile(&scope, profile)
@@ -4736,9 +4884,10 @@ mod tests {
 
     #[test]
     fn declared_probe_adds_execute_probe_to_terminal_profile_tools() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = Arc::new(TraceRecorder::create(&temp.path().join("traces")).unwrap());
-        let scope = ToolScope::new_profiled(
+        let temp = MemoryProject::new();
+        let trace = Arc::new(TraceRecorder::in_memory());
+        let scope = ToolScope::new_profiled_in(
+            temp.io(),
             temp.path().to_path_buf(),
             trace,
             crate::profile::terminal::TerminalWorkProfile.profile_ref(),
@@ -4764,14 +4913,14 @@ mod tests {
 
     #[tokio::test]
     async fn exact_file_assertion_fails_passes_and_tracks_freshness() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join("input.txt"), "seed\n").unwrap();
+        let temp = MemoryProject::new();
+        temp.write(temp.path().join("input.txt"), "seed\n").unwrap();
         let scope = text_scope(&temp);
         scope
             .configure_probes(vec![exact_probe("expected\n")])
             .unwrap();
 
-        std::fs::write(temp.path().join("brief.md"), "wrong\n").unwrap();
+        temp.write(temp.path().join("brief.md"), "wrong\n").unwrap();
         scope
             .note_write_intent(&[temp.path().join("brief.md")])
             .unwrap();
@@ -4785,7 +4934,8 @@ bytes[0..6] \"wrong\\n\""
         );
         assert!(!scope.runtime_state_snapshot().terminal_readiness);
 
-        std::fs::write(temp.path().join("brief.md"), "expected\n").unwrap();
+        temp.write(temp.path().join("brief.md"), "expected\n")
+            .unwrap();
         scope
             .note_write_intent(&[temp.path().join("brief.md")])
             .unwrap();
@@ -4804,7 +4954,7 @@ bytes[0..6] \"wrong\\n\""
         scope.execute_probe("brief-exact").await.unwrap();
         assert!(scope.runtime_state_snapshot().terminal_readiness);
 
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
         assert!(trace.contains(r#""probe_id":"brief-exact""#));
         assert!(trace.contains(r#""assertion_kind":"file_text_equals""#));
         assert!(trace.contains(r#""path":"brief.md""#));
@@ -4840,8 +4990,8 @@ bytes[0..5] \"cafe\\n\""
 
     #[test]
     fn denied_assertion_is_rejected_before_probe_effects() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join("input.txt"), "seed\n").unwrap();
+        let temp = MemoryProject::new();
+        temp.write(temp.path().join("input.txt"), "seed\n").unwrap();
         let scope = text_scope(&temp);
         let result =
             scope.configure_probes(vec![Probe::file_text_equals("outside", "outside.md", "x")]);
@@ -4858,6 +5008,7 @@ bytes[0..5] \"cafe\\n\""
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "integration: real symbolic links"]
     fn assertion_symlink_escape_is_rejected_before_probe_effects() {
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir().unwrap();
@@ -4869,14 +5020,14 @@ bytes[0..5] \"cafe\\n\""
             temp.path().join("brief.md"),
         )
         .unwrap();
-        let scope = text_scope(&temp);
+        let scope = text_scope_in(ProjectIo::real(), temp.path());
         assert!(scope.configure_probes(vec![exact_probe("x")]).is_err());
         assert_eq!(scope.runtime_state_snapshot().total_validation_probes, 0);
     }
 
     #[test]
     fn validates_patch_paths() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let patch =
             "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n";
@@ -4898,9 +5049,10 @@ bytes[0..5] \"cafe\\n\""
     }
 
     #[tokio::test]
+    #[ignore = "integration: the patch program"]
     async fn patch_tool_uses_system_patch_without_git_repo() {
         let temp = tempfile::tempdir().unwrap();
-        let scope = restricted_scope(&temp);
+        let scope = restricted_disk_scope(&temp);
         std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
         std::fs::write(temp.path().join("workspace/src/lib.rs"), "old\n").unwrap();
 
@@ -4921,28 +5073,36 @@ bytes[0..5] \"cafe\\n\""
 
     #[test]
     fn patch_cleanup_removes_only_new_artifacts() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let new_orig = temp.path().join("workspace/src/main.rs.orig");
         let existing_rej = temp.path().join("workspace/src/main.rs.rej");
-        std::fs::create_dir_all(existing_rej.parent().unwrap()).unwrap();
-        std::fs::write(&new_orig, "temporary backup\n").unwrap();
-        std::fs::write(&existing_rej, "pre-existing reject\n").unwrap();
+        temp.create_dir_all(existing_rej.parent().unwrap()).unwrap();
+        temp.write(&new_orig, "temporary backup\n").unwrap();
+        temp.write(&existing_rej, "pre-existing reject\n").unwrap();
 
         let artifacts = vec![new_orig.clone(), existing_rej.clone()];
         let pre_existing_artifacts = HashSet::from([existing_rej.clone()]);
-        cleanup_new_patch_artifacts(&artifacts, &pre_existing_artifacts).unwrap();
+        cleanup_new_patch_artifacts(&temp, &artifacts, &pre_existing_artifacts).unwrap();
 
-        assert!(!new_orig.exists());
-        assert!(existing_rej.exists());
+        assert!(!temp.exists(&new_orig));
+        assert!(temp.exists(&existing_rej));
     }
 
     #[tokio::test]
     async fn successful_patch_does_not_leave_patch_artifacts() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands.on("patch", |patch| {
+            if !patch.request.args.iter().any(|arg| arg == "--dry-run") {
+                patch.write("workspace/src/main.rs", "new\n");
+                patch.write("workspace/src/main.rs.orig", "old\n");
+            }
+            Reply::exit(0)
+        });
         let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
+        temp.create_dir_all(temp.path().join("workspace/src"))
+            .unwrap();
         let file = temp.path().join("workspace/src/main.rs");
-        std::fs::write(&file, "old\n").unwrap();
+        temp.write(&file, "old\n").unwrap();
 
         let tool = PatchFileTool { scope };
         let mut args = HashMap::new();
@@ -4955,18 +5115,19 @@ bytes[0..5] \"cafe\\n\""
 
         tool.patch(&args).await.unwrap();
 
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
-        assert!(!temp.path().join("workspace/src/main.rs.orig").exists());
-        assert!(!temp.path().join("workspace/src/main.rs.rej").exists());
+        assert_eq!(temp.read_to_string(&file).unwrap(), "new\n");
+        assert!(!temp.exists(temp.path().join("workspace/src/main.rs.orig")));
+        assert!(!temp.exists(temp.path().join("workspace/src/main.rs.rej")));
     }
 
     #[tokio::test]
     async fn patch_tool_dry_run_prevents_reject_artifacts() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
+        temp.create_dir_all(temp.path().join("workspace/src"))
+            .unwrap();
         let file = temp.path().join("workspace/src/main.rs");
-        std::fs::write(&file, "actual\n").unwrap();
+        temp.write(&file, "actual\n").unwrap();
 
         let tool = PatchFileTool { scope };
         let mut args = HashMap::new();
@@ -4978,18 +5139,22 @@ bytes[0..5] \"cafe\\n\""
         );
 
         assert!(tool.patch(&args).await.is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "actual\n");
-        assert!(!temp.path().join("workspace/src/main.rs.orig").exists());
-        assert!(!temp.path().join("workspace/src/main.rs.rej").exists());
+        assert_eq!(temp.read_to_string(&file).unwrap(), "actual\n");
+        assert!(!temp.exists(temp.path().join("workspace/src/main.rs.orig")));
+        assert!(!temp.exists(temp.path().join("workspace/src/main.rs.rej")));
     }
 
     #[tokio::test]
     async fn patch_dry_run_failure_records_fallback_guidance() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands.on("patch", |_| {
+            Reply::exit(1).stdout("1 out of 1 hunk FAILED\n")
+        });
         let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
+        temp.create_dir_all(temp.path().join("workspace/src"))
+            .unwrap();
         let file = temp.path().join("workspace/src/main.rs");
-        std::fs::write(&file, "actual\n").unwrap();
+        temp.write(&file, "actual\n").unwrap();
 
         let tool = PatchFileTool {
             scope: scope.clone(),
@@ -5024,11 +5189,13 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn edit_file_replace_exact_updates_unique_snippet() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
+        temp.create_dir_all(temp.path().join("workspace/src"))
+            .unwrap();
         let file = temp.path().join("workspace/src/lib.rs");
-        std::fs::write(&file, "pub fn value() -> i32 {\n    1\n}\n").unwrap();
+        temp.write(&file, "pub fn value() -> i32 {\n    1\n}\n")
+            .unwrap();
 
         let tool = EditFileTool {
             scope: scope.clone(),
@@ -5052,7 +5219,7 @@ bytes[0..5] \"cafe\\n\""
 
         assert_eq!(result["edit_count"], 1);
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
+            temp.read_to_string(&file).unwrap(),
             "pub fn value() -> i32 {\n    2\n}\n"
         );
         assert_eq!(scope.policy_snapshot().writes_since_shell_probe, 1);
@@ -5060,11 +5227,12 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn edit_file_rejects_ambiguous_exact_match_without_writing() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
+        temp.create_dir_all(temp.path().join("workspace/src"))
+            .unwrap();
         let file = temp.path().join("workspace/src/lib.rs");
-        std::fs::write(&file, "same\nsame\n").unwrap();
+        temp.write(&file, "same\nsame\n").unwrap();
 
         let tool = EditFileTool {
             scope: scope.clone(),
@@ -5088,319 +5256,196 @@ bytes[0..5] \"cafe\\n\""
             .to_string();
 
         assert!(error.contains("ambiguous"));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "same\nsame\n");
+        assert_eq!(temp.read_to_string(&file).unwrap(), "same\nsame\n");
         assert_eq!(scope.policy_snapshot().writes_since_shell_probe, 0);
     }
 
-    #[tokio::test]
-    async fn edit_file_replace_lines_checks_expected_context() {
-        let temp = tempfile::tempdir().unwrap();
-        let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        let file = temp.path().join("workspace/src/lib.rs");
-        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    fn text_edits(original: &str, edits: Value) -> (String, Vec<Value>) {
+        apply_text_edits(original, edits.as_array().unwrap()).unwrap()
+    }
 
-        let tool = EditFileTool { scope };
-        let error = tool
-            .edit(&HashMap::from([
-                ("path".to_string(), json!("workspace/src/lib.rs")),
-                (
-                    "edits".to_string(),
-                    json!([
-                        {
-                            "kind": "replace_lines",
-                            "start_line": 2,
-                            "end_line": 2,
-                            "expected": "missing",
-                            "new": "TWO\n"
-                        }
-                    ]),
-                ),
-            ]))
-            .await
+    fn rejected_edits(original: &str, edits: Value) -> String {
+        apply_text_edits(original, edits.as_array().unwrap())
             .unwrap_err()
-            .to_string();
+            .to_string()
+    }
 
+    #[test]
+    fn edit_file_replace_lines_checks_expected_context() {
+        let error = rejected_edits(
+            "one\ntwo\nthree\n",
+            json!([
+                {
+                    "kind": "replace_lines",
+                    "start_line": 2,
+                    "end_line": 2,
+                    "expected": "missing",
+                    "new": "TWO\n"
+                }
+            ]),
+        );
         assert!(error.contains("expected was not found"));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\nthree\n");
     }
 
-    #[tokio::test]
-    async fn edit_file_supports_line_and_anchor_operations() {
-        let temp = tempfile::tempdir().unwrap();
-        let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        let file = temp.path().join("workspace/src/lib.rs");
-        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
-
-        let tool = EditFileTool { scope };
-        tool.edit(&HashMap::from([
-            ("path".to_string(), json!("workspace/src/lib.rs")),
-            (
-                "edits".to_string(),
-                json!([
-                    {
-                        "kind": "replace_lines",
-                        "start_line": 2,
-                        "end_line": 2,
-                        "expected": "two",
-                        "new": "TWO\n"
-                    },
-                    {
-                        "kind": "insert_after",
-                        "anchor": "three\n",
-                        "text": "four\n"
-                    },
-                    {
-                        "kind": "delete_lines",
-                        "start_line": 1,
-                        "end_line": 1,
-                        "expected": "one"
-                    }
-                ]),
-            ),
-        ]))
-        .await
-        .unwrap();
-
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "TWO\nthree\nfour\n"
+    #[test]
+    fn edit_file_supports_line_and_anchor_operations() {
+        let (content, _) = text_edits(
+            "one\ntwo\nthree\n",
+            json!([
+                {
+                    "kind": "replace_lines",
+                    "start_line": 2,
+                    "end_line": 2,
+                    "expected": "two",
+                    "new": "TWO\n"
+                },
+                {
+                    "kind": "insert_after",
+                    "anchor": "three\n",
+                    "text": "four\n"
+                },
+                {
+                    "kind": "delete_lines",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "expected": "one"
+                }
+            ]),
         );
+
+        assert_eq!(content, "TWO\nthree\nfour\n");
     }
 
-    #[tokio::test]
-    async fn edit_file_insert_after_complete_line_anchor_starts_next_line() {
-        let temp = tempfile::tempdir().unwrap();
-        let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        let file = temp.path().join("workspace/src/lib.rs");
-        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
-
-        let tool = EditFileTool { scope };
-        let result = tool
-            .edit(&HashMap::from([
-                ("path".to_string(), json!("workspace/src/lib.rs")),
-                (
-                    "edits".to_string(),
-                    json!([
-                        {
-                            "kind": "insert_after",
-                            "anchor": "two",
-                            "text": "inserted"
-                        }
-                    ]),
-                ),
-            ]))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "one\ntwo\ninserted\nthree\n"
+    #[test]
+    fn edit_file_insert_after_complete_line_anchor_starts_next_line() {
+        let (content, applied) = text_edits(
+            "one\ntwo\nthree\n",
+            json!([
+                {
+                    "kind": "insert_after",
+                    "anchor": "two",
+                    "text": "inserted"
+                }
+            ]),
         );
-        assert_eq!(result["edits_applied"][0]["line_boundary_normalized"], true);
+
+        assert_eq!(content, "one\ntwo\ninserted\nthree\n");
+        assert_eq!(applied[0]["line_boundary_normalized"], true);
     }
 
-    #[tokio::test]
-    async fn edit_file_insert_after_indented_line_suffix_anchor_starts_next_line() {
-        let temp = tempfile::tempdir().unwrap();
-        let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        let file = temp.path().join("workspace/src/lib.rs");
-        std::fs::write(
-            &file,
+    #[test]
+    fn edit_file_insert_after_indented_line_suffix_anchor_starts_next_line() {
+        let (content, applied) = text_edits(
             "pub struct SimulationSummary {\n    pub invaders_remaining: usize,\n    pub steps: usize,\n}\n",
-        )
-        .unwrap();
-
-        let tool = EditFileTool { scope };
-        let result = tool
-            .edit(&HashMap::from([
-                ("path".to_string(), json!("workspace/src/lib.rs")),
-                (
-                    "edits".to_string(),
-                    json!([
-                        {
-                            "kind": "insert_after",
-                            "anchor": "pub invaders_remaining: usize,",
-                            "text": "    pub projectiles_remaining: usize,"
-                        }
-                    ]),
-                ),
-            ]))
-            .await
-            .unwrap();
+            json!([
+                {
+                    "kind": "insert_after",
+                    "anchor": "pub invaders_remaining: usize,",
+                    "text": "    pub projectiles_remaining: usize,"
+                }
+            ]),
+        );
 
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
+            content,
             "pub struct SimulationSummary {\n    pub invaders_remaining: usize,\n    pub projectiles_remaining: usize,\n    pub steps: usize,\n}\n"
         );
-        assert_eq!(result["edits_applied"][0]["line_boundary_normalized"], true);
+        assert_eq!(applied[0]["line_boundary_normalized"], true);
     }
 
-    #[tokio::test]
-    async fn edit_file_insert_before_complete_line_anchor_ends_inserted_line() {
-        let temp = tempfile::tempdir().unwrap();
-        let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        let file = temp.path().join("workspace/src/lib.rs");
-        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
-
-        let tool = EditFileTool { scope };
-        let result = tool
-            .edit(&HashMap::from([
-                ("path".to_string(), json!("workspace/src/lib.rs")),
-                (
-                    "edits".to_string(),
-                    json!([
-                        {
-                            "kind": "insert_before",
-                            "anchor": "two",
-                            "text": "inserted"
-                        }
-                    ]),
-                ),
-            ]))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "one\ninserted\ntwo\nthree\n"
+    #[test]
+    fn edit_file_insert_before_complete_line_anchor_ends_inserted_line() {
+        let (content, applied) = text_edits(
+            "one\ntwo\nthree\n",
+            json!([
+                {
+                    "kind": "insert_before",
+                    "anchor": "two",
+                    "text": "inserted"
+                }
+            ]),
         );
-        assert_eq!(result["edits_applied"][0]["line_boundary_normalized"], true);
+
+        assert_eq!(content, "one\ninserted\ntwo\nthree\n");
+        assert_eq!(applied[0]["line_boundary_normalized"], true);
     }
 
-    #[tokio::test]
-    async fn edit_file_insert_before_indented_line_suffix_anchor_uses_line_start() {
-        let temp = tempfile::tempdir().unwrap();
-        let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        let file = temp.path().join("workspace/src/lib.rs");
-        std::fs::write(&file, "one\n    two\nthree\n").unwrap();
-
-        let tool = EditFileTool { scope };
-        let result = tool
-            .edit(&HashMap::from([
-                ("path".to_string(), json!("workspace/src/lib.rs")),
-                (
-                    "edits".to_string(),
-                    json!([
-                        {
-                            "kind": "insert_before",
-                            "anchor": "two",
-                            "text": "inserted"
-                        }
-                    ]),
-                ),
-            ]))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "one\ninserted\n    two\nthree\n"
+    #[test]
+    fn edit_file_insert_before_indented_line_suffix_anchor_uses_line_start() {
+        let (content, applied) = text_edits(
+            "one\n    two\nthree\n",
+            json!([
+                {
+                    "kind": "insert_before",
+                    "anchor": "two",
+                    "text": "inserted"
+                }
+            ]),
         );
-        assert_eq!(result["edits_applied"][0]["line_boundary_normalized"], true);
+
+        assert_eq!(content, "one\ninserted\n    two\nthree\n");
+        assert_eq!(applied[0]["line_boundary_normalized"], true);
     }
 
-    #[tokio::test]
-    async fn edit_file_replace_between_preserves_excluded_end_anchor() {
-        let temp = tempfile::tempdir().unwrap();
-        let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        let file = temp.path().join("workspace/src/lib.rs");
-        std::fs::write(
-            &file,
+    #[test]
+    fn edit_file_replace_between_preserves_excluded_end_anchor() {
+        let (content, applied) = text_edits(
             "before\nimpl Display {\n    old\n}\n// Tests\nmod tests {}\n",
-        )
-        .unwrap();
-
-        let tool = EditFileTool { scope };
-        let result = tool
-            .edit(&HashMap::from([
-                ("path".to_string(), json!("workspace/src/lib.rs")),
-                (
-                    "edits".to_string(),
-                    json!([
-                        {
-                            "kind": "replace_between",
-                            "start_anchor": "impl Display {",
-                            "end_anchor": "// Tests",
-                            "include_start": true,
-                            "include_end": false,
-                            "expected": "old",
-                            "new": "impl Display {\n    new\n}\n"
-                        }
-                    ]),
-                ),
-            ]))
-            .await
-            .unwrap();
+            json!([
+                {
+                    "kind": "replace_between",
+                    "start_anchor": "impl Display {",
+                    "end_anchor": "// Tests",
+                    "include_start": true,
+                    "include_end": false,
+                    "expected": "old",
+                    "new": "impl Display {\n    new\n}\n"
+                }
+            ]),
+        );
 
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
+            content,
             "before\nimpl Display {\n    new\n}\n// Tests\nmod tests {}\n"
         );
-        assert_eq!(result["edits_applied"][0]["start_line"], 2);
-        assert_eq!(result["edits_applied"][0]["end_line"], 5);
-        assert_eq!(
-            result["edits_applied"][0]["line_boundary_normalized"],
-            false
-        );
+        assert_eq!(applied[0]["start_line"], 2);
+        assert_eq!(applied[0]["end_line"], 5);
+        assert_eq!(applied[0]["line_boundary_normalized"], false);
         assert!(
-            result["edits_applied"][0]["boundary_preview"]["lines"]
+            applied[0]["boundary_preview"]["lines"]
                 .as_array()
                 .is_some_and(|lines| lines.iter().any(|line| line["text"] == json!("// Tests")))
         );
     }
 
-    #[tokio::test]
-    async fn edit_file_replace_between_normalizes_preserved_end_anchor_boundary() {
-        let temp = tempfile::tempdir().unwrap();
-        let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        let file = temp.path().join("workspace/src/lib.rs");
-        std::fs::write(
-            &file,
+    #[test]
+    fn edit_file_replace_between_normalizes_preserved_end_anchor_boundary() {
+        let (content, applied) = text_edits(
             "before\nimpl std::fmt::Display for SimulationSummary {\n    old\n}\n// \u{2500}\u{2500}\u{2500} Tests\nmod tests {}\n",
-        )
-        .unwrap();
-
-        let tool = EditFileTool { scope };
-        let result = tool
-            .edit(&HashMap::from([
-                ("path".to_string(), json!("workspace/src/lib.rs")),
-                (
-                    "edits".to_string(),
-                    json!([
-                        {
-                            "kind": "replace_between",
-                            "start_anchor": "impl std::fmt::Display for SimulationSummary {",
-                            "end_anchor": "// \u{2500}\u{2500}\u{2500} Tests",
-                            "include_start": true,
-                            "include_end": false,
-                            "expected": "old",
-                            "new": "impl std::fmt::Display for SimulationSummary {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        write!(f, \"ok\")\n    }\n}"
-                        }
-                    ]),
-                ),
-            ]))
-            .await
-            .unwrap();
+            json!([
+                {
+                    "kind": "replace_between",
+                    "start_anchor": "impl std::fmt::Display for SimulationSummary {",
+                    "end_anchor": "// \u{2500}\u{2500}\u{2500} Tests",
+                    "include_start": true,
+                    "include_end": false,
+                    "expected": "old",
+                    "new": "impl std::fmt::Display for SimulationSummary {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        write!(f, \"ok\")\n    }\n}"
+                }
+            ]),
+        );
 
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
+            content,
             "before\nimpl std::fmt::Display for SimulationSummary {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        write!(f, \"ok\")\n    }\n}\n// \u{2500}\u{2500}\u{2500} Tests\nmod tests {}\n"
         );
-        assert_eq!(result["edits_applied"][0]["line_boundary_normalized"], true);
+        assert_eq!(applied[0]["line_boundary_normalized"], true);
         assert_eq!(
-            result["edits_applied"][0]["normalized_new_bytes"],
+            applied[0]["normalized_new_bytes"],
             json!("impl std::fmt::Display for SimulationSummary {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        write!(f, \"ok\")\n    }\n}\n".len())
         );
         assert!(
-            result["edits_applied"][0]["boundary_preview"]["lines"]
+            applied[0]["boundary_preview"]["lines"]
                 .as_array()
                 .is_some_and(|lines| lines
                     .iter()
@@ -5408,42 +5453,26 @@ bytes[0..5] \"cafe\\n\""
         );
     }
 
-    #[tokio::test]
-    async fn edit_file_replace_between_rejects_ambiguous_anchors_without_writing() {
-        let temp = tempfile::tempdir().unwrap();
-        let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        let file = temp.path().join("workspace/src/lib.rs");
+    #[test]
+    fn edit_file_replace_between_rejects_ambiguous_anchors_without_writing() {
         let original = "start\nold\nend\nstart\nold\nend\n";
-        std::fs::write(&file, original).unwrap();
-
-        let tool = EditFileTool { scope };
-        let error = tool
-            .edit(&HashMap::from([
-                ("path".to_string(), json!("workspace/src/lib.rs")),
-                (
-                    "edits".to_string(),
-                    json!([
-                        {
-                            "kind": "replace_between",
-                            "start_anchor": "start",
-                            "end_anchor": "end",
-                            "new": "replacement\n"
-                        }
-                    ]),
-                ),
-            ]))
-            .await
-            .unwrap_err()
-            .to_string();
-
+        let error = rejected_edits(
+            original,
+            json!([
+                {
+                    "kind": "replace_between",
+                    "start_anchor": "start",
+                    "end_anchor": "end",
+                    "new": "replacement\n"
+                }
+            ]),
+        );
         assert!(error.contains("start_anchor is ambiguous"));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     }
 
     #[test]
     fn coding_tools_exposes_edit_file_instead_of_patch_file() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let tools = coding_tools(&scope);
         let names = tools
@@ -5478,7 +5507,7 @@ bytes[0..5] \"cafe\\n\""
             (ToolSurface::NaturalShell, vec!["write_file"]),
         ];
         for (surface, expected_mutation_tools) in cases {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = MemoryProject::new();
             let scope = scope(&temp);
             scope.configure_tool_surface(surface);
             let names = coding_tools(&scope)
@@ -5526,10 +5555,10 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn replace_file_lines_returns_numbered_receipt_and_rejects_stale_hash() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.txt");
-        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        temp.write(&file, "one\ntwo\nthree\n").unwrap();
         let tool = ReplaceFileLinesTool { scope };
         let result = tool
             .replace(&HashMap::from([
@@ -5540,7 +5569,7 @@ bytes[0..5] \"cafe\\n\""
             ]))
             .await
             .unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\nTWO\nthree\n");
+        assert_eq!(temp.read_to_string(&file).unwrap(), "one\nTWO\nthree\n");
         assert!(
             result["mutation_receipt"]["after_view"]
                 .as_str()
@@ -5560,15 +5589,16 @@ bytes[0..5] \"cafe\\n\""
             .unwrap_err()
             .to_string();
         assert!(error.contains("no mutation occurred"));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\nTWO\nthree\n");
+        assert_eq!(temp.read_to_string(&file).unwrap(), "one\nTWO\nthree\n");
     }
 
     #[tokio::test]
     async fn replace_file_lines_preserves_the_selected_trailing_line_boundary() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.rs");
-        std::fs::write(&file, "fn example() {\n    old();\n}\n").unwrap();
+        temp.write(&file, "fn example() {\n    old();\n}\n")
+            .unwrap();
         let tool = ReplaceFileLinesTool { scope };
 
         let result = tool
@@ -5582,7 +5612,7 @@ bytes[0..5] \"cafe\\n\""
             .unwrap();
 
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
+            temp.read_to_string(&file).unwrap(),
             "fn example() {\n    new();\n}\n"
         );
         assert_eq!(result["line_boundary_normalized"], json!(true));
@@ -5598,10 +5628,10 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn replace_file_lines_does_not_invent_an_eof_newline_or_block_deletion() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.txt");
-        std::fs::write(&file, "one\ntwo").unwrap();
+        temp.write(&file, "one\ntwo").unwrap();
         let tool = ReplaceFileLinesTool {
             scope: scope.clone(),
         };
@@ -5615,7 +5645,7 @@ bytes[0..5] \"cafe\\n\""
             ]))
             .await
             .unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\nTWO");
+        assert_eq!(temp.read_to_string(&file).unwrap(), "one\nTWO");
         assert_eq!(eof_result["line_boundary_normalized"], json!(false));
 
         let delete_result = ReplaceFileLinesTool { scope }
@@ -5627,16 +5657,17 @@ bytes[0..5] \"cafe\\n\""
             ]))
             .await
             .unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "TWO");
+        assert_eq!(temp.read_to_string(&file).unwrap(), "TWO");
         assert_eq!(delete_result["line_boundary_normalized"], json!(false));
     }
 
     #[tokio::test]
     async fn insert_file_lines_preserves_the_anchor_and_line_boundaries() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.rs");
-        std::fs::write(&file, "struct Item {\n    first: usize,\n}\n").unwrap();
+        temp.write(&file, "struct Item {\n    first: usize,\n}\n")
+            .unwrap();
         let tool = InsertFileLinesTool { scope };
 
         let result = tool
@@ -5650,7 +5681,7 @@ bytes[0..5] \"cafe\\n\""
             .unwrap();
 
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
+            temp.read_to_string(&file).unwrap(),
             "struct Item {\n    first: usize,\n    second: usize,\n}\n"
         );
         assert_eq!(result["anchor_line"], json!(2));
@@ -5666,10 +5697,10 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn insert_file_lines_after_unterminated_eof_adds_the_missing_separator() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.txt");
-        std::fs::write(&file, "one\ntwo").unwrap();
+        temp.write(&file, "one\ntwo").unwrap();
         let tool = InsertFileLinesTool { scope };
 
         tool.insert(&HashMap::from([
@@ -5681,12 +5712,12 @@ bytes[0..5] \"cafe\\n\""
         .await
         .unwrap();
 
-        assert_eq!(std::fs::read_to_string(file).unwrap(), "one\ntwo\nthree");
+        assert_eq!(temp.read_to_string(file).unwrap(), "one\ntwo\nthree");
     }
 
     #[tokio::test]
     async fn unified_line_edit_is_the_only_surface_and_handles_all_operations() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         scope.configure_tool_surface(ToolSurface::UnifiedLineEdit);
         let tools = coding_tools(&scope);
@@ -5739,7 +5770,8 @@ bytes[0..5] \"cafe\\n\""
             .unwrap();
 
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("src/example.rs")).unwrap(),
+            temp.read_to_string(temp.path().join("src/example.rs"))
+                .unwrap(),
             "struct Item {\n    primary: usize,\n    second: usize,\n}\n"
         );
         assert_eq!(result["operation"], json!("replace"));
@@ -5753,10 +5785,10 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn unified_sibling_operations_share_one_original_snapshot() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.txt");
-        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        temp.write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
 
         let results = run_atomic_line_range_batch(
             &scope,
@@ -5788,7 +5820,7 @@ bytes[0..5] \"cafe\\n\""
 
         assert!(results.iter().all(|result| result.ok));
         assert_eq!(
-            std::fs::read_to_string(file).unwrap(),
+            temp.read_to_string(file).unwrap(),
             "one\ntwo\nTWO-AND-A-HALF\nthree\nFOUR\nfive\n"
         );
         assert_eq!(scope.policy_snapshot().total_write_operations, 1);
@@ -5801,7 +5833,7 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn unified_batch_rejects_create_mixed_with_same_path_edit() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let results = run_atomic_line_range_batch(
             &scope,
@@ -5835,16 +5867,16 @@ bytes[0..5] \"cafe\\n\""
                 .iter()
                 .all(|result| result.content.contains("create cannot be combined"))
         );
-        assert!(!temp.path().join("example.txt").exists());
+        assert!(!temp.exists(temp.path().join("example.txt")));
         assert_eq!(scope.policy_snapshot().total_write_operations, 0);
     }
 
     #[tokio::test]
     async fn mixed_insert_and_replace_batch_share_one_original_snapshot() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.txt");
-        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        temp.write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
 
         let results = run_atomic_line_range_batch(
             &scope,
@@ -5875,7 +5907,7 @@ bytes[0..5] \"cafe\\n\""
 
         assert!(results.iter().all(|result| result.ok));
         assert_eq!(
-            std::fs::read_to_string(file).unwrap(),
+            temp.read_to_string(file).unwrap(),
             "one\ntwo\nTWO-AND-A-HALF\nthree\nFOUR\nfive\n"
         );
         assert_eq!(scope.policy_snapshot().total_write_operations, 1);
@@ -5883,11 +5915,11 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn mixed_batch_rejects_insertion_inside_replaced_range() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.txt");
         let original = "one\ntwo\nthree\nfour\n";
-        std::fs::write(&file, original).unwrap();
+        temp.write(&file, original).unwrap();
 
         let results = run_atomic_line_range_batch(
             &scope,
@@ -5922,16 +5954,17 @@ bytes[0..5] \"cafe\\n\""
                 .iter()
                 .all(|result| result.content.contains("overlapping"))
         );
-        assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+        assert_eq!(temp.read_to_string(file).unwrap(), original);
         assert_eq!(scope.policy_snapshot().total_write_operations, 0);
     }
 
     #[tokio::test]
     async fn atomic_line_range_batch_uses_one_shared_coordinate_space() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.txt");
-        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+        temp.write(&file, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n")
+            .unwrap();
 
         let results = run_atomic_line_range_batch(
             &scope,
@@ -5962,24 +5995,164 @@ bytes[0..5] \"cafe\\n\""
 
         assert!(results.iter().all(|result| result.ok));
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
+            temp.read_to_string(&file).unwrap(),
             "one\nTWO-A\nTWO-B\nthree\nfour\nfive\nSIX\nseven\n"
         );
         let policy = scope.policy_snapshot();
         assert_eq!(policy.total_tool_calls, 2);
         assert_eq!(policy.total_write_operations, 1);
-        let content = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let content = scope.trace.recorded_jsonl();
         assert!(content.contains("tool.line_mutation.atomic_batch"));
         assert!(content.contains("shared_pre_mutation_snapshot"));
     }
 
+    fn line_calls(calls: Value) -> Vec<AtomicLineRangeBatchCall> {
+        let calls = calls.as_array().unwrap().iter().enumerate();
+        calls
+            .map(|(call_index, call)| AtomicLineRangeBatchCall {
+                call_index,
+                tool_name: call[0].as_str().unwrap().to_string(),
+                arguments: serde_json::from_value(call[1].clone()).unwrap(),
+            })
+            .collect()
+    }
+
+    /// The text a batch of line edits leaves, or why it was refused.
+    fn line_edits(original: &str, calls: Value) -> Result<String, String> {
+        plan_line_edits(original, &line_calls(calls))
+            .map(|edits| splice_line_edits(original, &edits))
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn line_edits_accept_the_first_and_last_lines_and_nothing_beyond() {
+        let text = "one\ntwo\nthree\n";
+        assert_eq!(
+            line_edits(
+                text,
+                json!([
+                    ["edit_file", {"operation": "insert_before", "line": 1, "content": "zero\n"}],
+                    ["edit_file", {"operation": "insert_after", "line": 3, "content": "four\n"}],
+                ])
+            )
+            .unwrap(),
+            "zero\none\ntwo\nthree\nfour\n"
+        );
+        assert_eq!(
+            line_edits(
+                text,
+                json!([["replace_file_lines", {"start_line": 1, "end_line": 3, "replacement": "all\n"}]])
+            )
+            .unwrap(),
+            "all\n"
+        );
+        for beyond in [
+            json!([["replace_file_lines", {"start_line": 3, "end_line": 4, "replacement": "x\n"}]]),
+            json!([["replace_file_lines", {"start_line": 2, "end_line": 1, "replacement": "x\n"}]]),
+            json!([["insert_file_lines", {"anchor_line": 4, "position": "before", "content": "x\n"}]]),
+            json!([["edit_file", {"operation": "insert_after", "line": 4, "content": "x\n"}]]),
+        ] {
+            assert!(line_edits(text, beyond.clone()).is_err(), "{beyond}");
+        }
+    }
+
+    #[test]
+    fn a_mixed_batch_uses_the_original_line_numbers_in_any_call_order() {
+        assert_eq!(
+            line_edits(
+                "one\ntwo\nthree\nfour\n",
+                json!([
+                    ["edit_file", {"operation": "replace", "line": 1, "content": "ONE\nextra\n"}],
+                    ["replace_file_lines", {"start_line": 3, "end_line": 4, "replacement": "END\n"}],
+                    ["insert_file_lines", {"anchor_line": 2, "position": "after", "content": "between\n"}],
+                ])
+            )
+            .unwrap_err(),
+            "atomic line-mutation batch has overlapping calls 1 and 2; no mutation occurred"
+        );
+        assert_eq!(
+            line_edits(
+                "one\ntwo\nthree\nfour\n",
+                json!([
+                    ["edit_file", {"operation": "replace", "line": 1, "content": "ONE\nextra\n"}],
+                    ["replace_file_lines", {"start_line": 4, "end_line": 4, "replacement": "END\n"}],
+                    ["insert_file_lines", {"anchor_line": 2, "position": "after", "content": "between\n"}],
+                ])
+            )
+            .unwrap(),
+            "ONE\nextra\ntwo\nbetween\nthree\nEND\n"
+        );
+    }
+
+    #[test]
+    fn overlapping_line_edits_are_refused_as_a_batch() {
+        let overlap =
+            "atomic line-mutation batch has overlapping calls 0 and 1; no mutation occurred";
+        for second in [
+            json!(["replace_file_lines", {"start_line": 2, "end_line": 3, "replacement": "x\n"}]),
+            json!(["insert_file_lines", {"anchor_line": 1, "position": "after", "content": "x\n"}]),
+        ] {
+            let first = json!(["replace_file_lines", {"start_line": 1, "end_line": 2, "replacement": "y\n"}]);
+            assert_eq!(
+                line_edits("one\ntwo\nthree\n", json!([first, second])).unwrap_err(),
+                overlap
+            );
+        }
+    }
+
+    #[test]
+    fn line_edits_check_the_hash_of_the_text_they_were_given() {
+        let edit = |hash: &str| {
+            line_edits(
+                "current\n",
+                json!([["edit_file", {
+                    "operation": "replace", "line": 1, "content": "new\n",
+                    "expected_file_sha256": hash,
+                }]]),
+            )
+        };
+        assert_eq!(edit(&sha256_hex(b"current\n")).unwrap(), "new\n");
+        let stale = edit(&sha256_hex(b"earlier\n")).unwrap_err();
+        assert!(stale.contains("expected_file_sha256 is stale"), "{stale}");
+    }
+
+    #[test]
+    fn planned_content_creates_only_new_files_and_edits_only_existing_ones() {
+        let plan = |kind: &str, change: Value, before: Option<&str>| {
+            planned_content(kind, change.as_object().unwrap(), 0, "src/lib.rs", before)
+                .map_err(|error| error.to_string())
+        };
+        let create = json!({"content": "new\n"});
+        assert_eq!(plan("create_file", create.clone(), None).unwrap(), "new\n");
+        assert_eq!(
+            plan("create_file", create, Some("old\n")).unwrap_err(),
+            "changes[0] create_file target already exists: src/lib.rs"
+        );
+        let replace = |hash: &str| json!({"start_line": 2, "end_line": 2, "replacement": "TWO\n", "expected_file_sha256": hash});
+        let text = "one\ntwo\nthree\n";
+        let current = sha256_hex(text.as_bytes());
+        assert_eq!(
+            plan("replace_lines", replace(&current), Some(text)).unwrap(),
+            "one\nTWO\nthree\n"
+        );
+        assert_eq!(
+            plan("replace_lines", replace(&current), None).unwrap_err(),
+            "changes[0] replace_lines target does not exist: src/lib.rs"
+        );
+        assert!(
+            plan("replace_lines", replace(&sha256_hex(b"")), Some(text))
+                .unwrap_err()
+                .contains("changes[0].expected_file_sha256 is stale")
+        );
+    }
+
     #[tokio::test]
     async fn atomic_line_range_batch_rejects_overlap_without_mutating() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.txt");
         let original = "one\ntwo\nthree\nfour\n";
-        std::fs::write(&file, original).unwrap();
+        temp.write(&file, original).unwrap();
 
         let results = run_atomic_line_range_batch(
             &scope,
@@ -6014,7 +6187,7 @@ bytes[0..5] \"cafe\\n\""
                 .iter()
                 .all(|result| result.content.contains("overlapping"))
         );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(temp.read_to_string(&file).unwrap(), original);
         let policy = scope.policy_snapshot();
         assert_eq!(policy.total_tool_calls, 2);
         assert_eq!(policy.total_write_operations, 0);
@@ -6022,11 +6195,11 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn atomic_line_range_batch_rejects_stale_hash_without_mutating() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let file = temp.path().join("example.txt");
         let original = "one\ntwo\nthree\n";
-        std::fs::write(&file, original).unwrap();
+        temp.write(&file, original).unwrap();
 
         let calls = [
             AtomicLineRangeBatchCall {
@@ -6059,16 +6232,18 @@ bytes[0..5] \"cafe\\n\""
                 .iter()
                 .all(|result| result.content.contains("stale"))
         );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(temp.read_to_string(&file).unwrap(), original);
         assert_eq!(scope.policy_snapshot().total_write_operations, 0);
     }
 
     #[tokio::test]
     async fn apply_change_set_changes_multiple_files_after_complete_preflight() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
-        std::fs::write(temp.path().join("one.txt"), "old one\n").unwrap();
-        std::fs::write(temp.path().join("two.txt"), "old two\n").unwrap();
+        temp.write(temp.path().join("one.txt"), "old one\n")
+            .unwrap();
+        temp.write(temp.path().join("two.txt"), "old two\n")
+            .unwrap();
         let tool = ApplyChangeSetTool { scope };
         let result = tool
             .apply(&HashMap::from([(
@@ -6094,21 +6269,23 @@ bytes[0..5] \"cafe\\n\""
             .unwrap();
         assert_eq!(result["change_count"], json!(2));
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("one.txt")).unwrap(),
+            temp.read_to_string(temp.path().join("one.txt")).unwrap(),
             "new one\n"
         );
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("two.txt")).unwrap(),
+            temp.read_to_string(temp.path().join("two.txt")).unwrap(),
             "new two\n"
         );
     }
 
     #[tokio::test]
     async fn apply_change_set_preflight_failure_leaves_every_file_unchanged() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
-        std::fs::write(temp.path().join("one.txt"), "old one\n").unwrap();
-        std::fs::write(temp.path().join("two.txt"), "old two\n").unwrap();
+        temp.write(temp.path().join("one.txt"), "old one\n")
+            .unwrap();
+        temp.write(temp.path().join("two.txt"), "old two\n")
+            .unwrap();
         let tool = ApplyChangeSetTool { scope };
         assert!(
             tool.apply(&HashMap::from([(
@@ -6134,11 +6311,11 @@ bytes[0..5] \"cafe\\n\""
             .is_err()
         );
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("one.txt")).unwrap(),
+            temp.read_to_string(temp.path().join("one.txt")).unwrap(),
             "old one\n"
         );
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("two.txt")).unwrap(),
+            temp.read_to_string(temp.path().join("two.txt")).unwrap(),
             "old two\n"
         );
     }
@@ -6189,23 +6366,30 @@ bytes[0..5] \"cafe\\n\""
 
     #[test]
     fn list_tree_respects_depth_hidden_defaults_and_gitignore() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        std::fs::create_dir_all(temp.path().join("target/debug")).unwrap();
-        std::fs::create_dir_all(temp.path().join("node_modules/pkg")).unwrap();
-        std::fs::create_dir_all(temp.path().join(".venv/lib")).unwrap();
-        std::fs::write(temp.path().join("task.md"), "task").unwrap();
-        std::fs::write(
+        temp.create_dir_all(temp.path().join("workspace/src"))
+            .unwrap();
+        temp.create_dir_all(temp.path().join("target/debug"))
+            .unwrap();
+        temp.create_dir_all(temp.path().join("node_modules/pkg"))
+            .unwrap();
+        temp.create_dir_all(temp.path().join(".venv/lib")).unwrap();
+        temp.write(temp.path().join("task.md"), "task").unwrap();
+        temp.write(
             temp.path().join(".gitignore"),
             "target/\nnode_modules/\n.venv/\n",
         )
         .unwrap();
-        std::fs::write(temp.path().join(".secret"), "secret").unwrap();
-        std::fs::write(temp.path().join("workspace/src/lib.rs"), "lib").unwrap();
-        std::fs::write(temp.path().join("target/debug/build-output"), "noise").unwrap();
-        std::fs::write(temp.path().join("node_modules/pkg/index.js"), "noise").unwrap();
-        std::fs::write(temp.path().join(".venv/lib/site.py"), "noise").unwrap();
+        temp.write(temp.path().join(".secret"), "secret").unwrap();
+        temp.write(temp.path().join("workspace/src/lib.rs"), "lib")
+            .unwrap();
+        temp.write(temp.path().join("target/debug/build-output"), "noise")
+            .unwrap();
+        temp.write(temp.path().join("node_modules/pkg/index.js"), "noise")
+            .unwrap();
+        temp.write(temp.path().join(".venv/lib/site.py"), "noise")
+            .unwrap();
 
         let tool = ListTreeTool { scope };
         let mut args = HashMap::new();
@@ -6230,10 +6414,12 @@ bytes[0..5] \"cafe\\n\""
 
     #[test]
     fn list_tree_hides_profile_ignored_directories_without_gitignore() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
-        std::fs::create_dir_all(temp.path().join("target/debug")).unwrap();
-        std::fs::write(temp.path().join("target/debug/build-output"), "noise").unwrap();
+        temp.create_dir_all(temp.path().join("target/debug"))
+            .unwrap();
+        temp.write(temp.path().join("target/debug/build-output"), "noise")
+            .unwrap();
 
         let tool = ListTreeTool { scope };
         let mut args = HashMap::new();
@@ -6251,12 +6437,15 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn named_reads_allow_ignored_files_without_enabling_writes_or_discovery() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
-        std::fs::write(temp.path().join(".gitignore"), "ignored.txt\ncache/\n").unwrap();
-        std::fs::write(temp.path().join("ignored.txt"), "secret\n").unwrap();
-        std::fs::create_dir_all(temp.path().join("cache")).unwrap();
-        std::fs::write(temp.path().join("cache/value.txt"), "generated\n").unwrap();
+        temp.write(temp.path().join(".gitignore"), "ignored.txt\ncache/\n")
+            .unwrap();
+        temp.write(temp.path().join("ignored.txt"), "secret\n")
+            .unwrap();
+        temp.create_dir_all(temp.path().join("cache")).unwrap();
+        temp.write(temp.path().join("cache/value.txt"), "generated\n")
+            .unwrap();
 
         let reader = ReadFileTool {
             scope: scope.clone(),
@@ -6269,7 +6458,7 @@ bytes[0..5] \"cafe\\n\""
             assert_eq!(result["content"], expected);
         }
         assert_eq!(
-            std::fs::read_to_string(temp.path().join(".gitignore")).unwrap(),
+            temp.read_to_string(temp.path().join(".gitignore")).unwrap(),
             "ignored.txt\ncache/\n"
         );
 
@@ -6285,7 +6474,7 @@ bytes[0..5] \"cafe\\n\""
             .unwrap_err()
             .to_string();
         assert!(write_error.contains("ignored by workspace visibility policy"));
-        assert!(!temp.path().join("cache/new.txt").exists());
+        assert!(!temp.exists(temp.path().join("cache/new.txt")));
 
         let tree = ListTreeTool { scope };
         let result = tree.list(&HashMap::new()).unwrap();
@@ -6301,20 +6490,22 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn named_ignored_reference_read_preserves_task_scope_and_line_selection() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/local")).unwrap();
-        std::fs::write(
+        temp.create_dir_all(temp.path().join("workspace/local"))
+            .unwrap();
+        temp.write(
             temp.path().join(".gitignore"),
             "workspace/local/\nprivate.md\n",
         )
         .unwrap();
-        std::fs::write(
+        temp.write(
             temp.path().join("workspace/local/reference.md"),
             "heading\nrelevant passage\nother\n",
         )
         .unwrap();
-        std::fs::write(temp.path().join("private.md"), "outside task").unwrap();
+        temp.write(temp.path().join("private.md"), "outside task")
+            .unwrap();
         let reader = ReadFileTool { scope };
         let result = reader
             .read(&HashMap::from([
@@ -6334,6 +6525,7 @@ bytes[0..5] \"cafe\\n\""
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "integration: real symbolic links"]
     async fn named_reference_reads_reject_symlink_escape_and_task_scope_bypass() {
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir().unwrap();
@@ -6348,7 +6540,7 @@ bytes[0..5] \"cafe\\n\""
         )
         .unwrap();
         let reader = ReadFileTool {
-            scope: scope(&temp),
+            scope: disk_scope(&temp),
         };
         let error = reader
             .read(&HashMap::from([(
@@ -6359,7 +6551,7 @@ bytes[0..5] \"cafe\\n\""
             .unwrap_err();
         assert!(error.to_string().contains("escapes the tool scope"));
         let reader = ReadFileTool {
-            scope: restricted_scope(&temp),
+            scope: restricted_disk_scope(&temp),
         };
         let error = reader
             .read(&HashMap::from([(
@@ -6373,7 +6565,7 @@ bytes[0..5] \"cafe\\n\""
 
     #[test]
     fn a_workspace_snapshot_sees_every_visible_file_except_the_harness_own() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let root = scope.root.as_ref().clone();
         for (path, text) in [
@@ -6385,8 +6577,8 @@ bytes[0..5] \"cafe\\n\""
             ("throughput.jsonl", "{}\n"),
         ] {
             let full = root.join(path);
-            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-            std::fs::write(full, text).unwrap();
+            temp.create_dir_all(full.parent().unwrap()).unwrap();
+            temp.write(full, text).unwrap();
         }
         let snapshot = scope
             .workspace_snapshot(&[root.join("traces"), root.join("throughput.jsonl")])
@@ -6418,7 +6610,9 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn model_run_commands_are_observed_and_declared_probes_are_not() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands.on("true", |_| Reply::exit(0));
+        temp.commands.on("exit 3", |_| Reply::exit(3));
         let scope = scope(&temp);
         let tool = ShellCommandTool {
             scope: scope.clone(),
@@ -6449,7 +6643,7 @@ bytes[0..5] \"cafe\\n\""
     /// source files written since the last passing check.
     #[test]
     fn source_writes_stay_unchecked_until_a_passing_check() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         scope
             .note_write_intent(&[scope.root.join("src/lib.rs"), scope.root.join("README.md")])
@@ -6468,9 +6662,17 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn generated_python_cache_does_not_count_as_shell_mutation() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands.on(
+            "mkdir -p __pycache__ && printf generated > __pycache__/run.pyc",
+            |shell| {
+                shell.write("__pycache__/run.pyc", "generated");
+                Reply::exit(0)
+            },
+        );
         let scope = scope(&temp);
-        std::fs::write(temp.path().join("run.py"), "value = 1\n").unwrap();
+        temp.write(temp.path().join("run.py"), "value = 1\n")
+            .unwrap();
         let tool = ShellCommandTool {
             scope: scope.clone(),
         };
@@ -6483,20 +6685,26 @@ bytes[0..5] \"cafe\\n\""
             .await
             .unwrap();
 
-        assert!(temp.path().join("__pycache__").is_dir());
+        assert!(temp.is_dir(temp.path().join("__pycache__")));
         assert_eq!(result["shell_mutation_sensed"], false);
         assert_eq!(result["shell_mutation_paths"], json!([]));
         assert_eq!(scope.policy_snapshot().total_write_operations, 0);
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
         assert!(!trace.contains("agent.stage.first_source_mutation"));
         assert!(!trace.contains("agent.stage.first_post_validation_repair_action"));
     }
 
     #[tokio::test]
     async fn gitignored_shell_artifact_does_not_count_as_mutation() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands
+            .on("printf generated > generated.log", |shell| {
+                shell.write("generated.log", "generated");
+                Reply::exit(0)
+            });
         let scope = scope(&temp);
-        std::fs::write(temp.path().join(".gitignore"), "generated.log\n").unwrap();
+        temp.write(temp.path().join(".gitignore"), "generated.log\n")
+            .unwrap();
         let tool = ShellCommandTool {
             scope: scope.clone(),
         };
@@ -6509,7 +6717,7 @@ bytes[0..5] \"cafe\\n\""
             .await
             .unwrap();
 
-        assert!(temp.path().join("generated.log").is_file());
+        assert!(temp.is_file(temp.path().join("generated.log")));
         assert_eq!(result["shell_mutation_sensed"], false);
         assert_eq!(result["shell_mutation_paths"], json!([]));
         assert_eq!(scope.policy_snapshot().total_write_operations, 0);
@@ -6517,9 +6725,10 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn malformed_gitignore_can_be_repaired_through_write_file() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
-        std::fs::write(temp.path().join(".gitignore"), "[unterminated\n").unwrap();
+        temp.write(temp.path().join(".gitignore"), "[unterminated\n")
+            .unwrap();
         let writer = WriteFileTool { scope };
 
         writer
@@ -6531,20 +6740,24 @@ bytes[0..5] \"cafe\\n\""
             .unwrap();
 
         assert_eq!(
-            std::fs::read_to_string(temp.path().join(".gitignore")).unwrap(),
+            temp.read_to_string(temp.path().join(".gitignore")).unwrap(),
             "target/\n"
         );
     }
 
     #[test]
     fn restricted_scope_hides_sibling_tasks_from_tree() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace/src")).unwrap();
-        std::fs::write(temp.path().join("task.md"), "broad task").unwrap();
-        std::fs::write(temp.path().join("task-model-first.md"), "narrow task").unwrap();
-        std::fs::write(temp.path().join("notes.md"), "notes").unwrap();
-        std::fs::write(temp.path().join("workspace/src/lib.rs"), "lib").unwrap();
+        temp.create_dir_all(temp.path().join("workspace/src"))
+            .unwrap();
+        temp.write(temp.path().join("task.md"), "broad task")
+            .unwrap();
+        temp.write(temp.path().join("task-model-first.md"), "narrow task")
+            .unwrap();
+        temp.write(temp.path().join("notes.md"), "notes").unwrap();
+        temp.write(temp.path().join("workspace/src/lib.rs"), "lib")
+            .unwrap();
 
         let tool = ListTreeTool { scope };
         let result = tool.list(&HashMap::new()).unwrap();
@@ -6563,10 +6776,11 @@ bytes[0..5] \"cafe\\n\""
 
     #[test]
     fn restricted_scope_denies_direct_sibling_reads_and_writes() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
-        std::fs::write(temp.path().join("task.md"), "broad task").unwrap();
+        temp.create_dir_all(temp.path().join("workspace")).unwrap();
+        temp.write(temp.path().join("task.md"), "broad task")
+            .unwrap();
         let sibling = scope.resolve_existing_or_new("task.md").unwrap();
         let workspace = scope.resolve_existing_or_new("workspace/lib.rs").unwrap();
 
@@ -6577,9 +6791,9 @@ bytes[0..5] \"cafe\\n\""
 
     #[test]
     fn restricted_shell_defaults_to_writable_workspace() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
-        std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
+        temp.create_dir_all(temp.path().join("workspace")).unwrap();
 
         let cwd = scope.resolve_shell_cwd(None).unwrap();
 
@@ -6588,9 +6802,9 @@ bytes[0..5] \"cafe\\n\""
 
     #[test]
     fn resolves_shell_cwd_root_aliases_inside_tool_root() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
-        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        temp.create_dir_all(temp.path().join("src")).unwrap();
 
         let slash = scope.resolve_shell_cwd(Some("/")).unwrap();
         let absolute_root = scope
@@ -6614,7 +6828,7 @@ bytes[0..5] \"cafe\\n\""
 
     #[test]
     fn repeated_writes_do_not_require_a_shell_checkpoint() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let source_path = scope.root.join("src/main.rs");
         for _ in 0..10 {
@@ -6624,14 +6838,14 @@ bytes[0..5] \"cafe\\n\""
                     .is_ok()
             );
         }
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
         assert!(!trace.contains("agent.write_budget.exhausted"));
         assert_eq!(scope.policy_snapshot().total_write_operations, 10);
     }
 
     #[test]
     fn tracks_writes_since_last_shell_probe() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let source_path = scope.root.join("src/main.rs");
 
@@ -6660,7 +6874,7 @@ bytes[0..5] \"cafe\\n\""
 
     #[test]
     fn docs_only_writes_do_not_require_validation_after_probe() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let readme_path = scope.root.join("README.md");
 
@@ -6687,7 +6901,12 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn failed_validation_probe_activates_repair_state() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands
+            .on("cargo test --manifest-path missing/Cargo.toml", |_| {
+                Reply::exit(101)
+                    .stderr("error: manifest path `missing/Cargo.toml` does not exist\n")
+            });
         let scope = scope(&temp);
         let tool = ShellCommandTool {
             scope: scope.clone(),
@@ -6712,7 +6931,12 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn failed_pending_validation_does_not_restrict_repair_writes() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands
+            .on("cargo check --manifest-path missing/Cargo.toml", |_| {
+                Reply::exit(101)
+                    .stderr("error: manifest path `missing/Cargo.toml` does not exist\n")
+            });
         let scope = scope(&temp);
         let source_path = scope.root.join("src/lib.rs");
         for _ in 0..3 {
@@ -6745,7 +6969,7 @@ bytes[0..5] \"cafe\\n\""
         scope
             .note_write_intent(std::slice::from_ref(&source_path))
             .unwrap();
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
 
         assert!(!trace.contains("agent.validation.repair_write_allowance"));
         assert!(scope.policy_snapshot().validation_required_after_write);
@@ -6753,7 +6977,12 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn traces_validation_probe_observation() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands
+            .on("cargo check --manifest-path missing/Cargo.toml", |_| {
+                Reply::exit(101)
+                    .stderr("error: manifest path `missing/Cargo.toml` does not exist\n")
+            });
         let scope = scope(&temp);
         scope
             .note_write_intent(std::slice::from_ref(&scope.root.join("src/lib.rs")))
@@ -6768,7 +6997,7 @@ bytes[0..5] \"cafe\\n\""
         .await
         .unwrap();
 
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
 
         assert!(trace.contains("\"kind\":\"agent.validation_probe.observed\""));
         assert!(trace.contains("\"command_family\":\"declared_command_probe\""));
@@ -6781,9 +7010,12 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn traces_structured_phases_only_for_exact_declared_probe_command() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let command = r#"printf 'HARNESS_PROBE_EVENT\t{"phase":"ready","workers":2}\n'"#;
+        temp.commands.on(command, |_| {
+            Reply::exit(0).stdout("HARNESS_PROBE_EVENT\t{\"phase\":\"ready\",\"workers\":2}\n")
+        });
         scope
             .configure_probes(vec![Probe::command("synchronized", command)])
             .unwrap();
@@ -6795,7 +7027,7 @@ bytes[0..5] \"cafe\\n\""
             .await
             .unwrap();
 
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
         assert!(trace.contains("\"kind\":\"agent.validation_probe.phase_observed\""));
         assert!(trace.contains("\"probe_id\":\"synchronized\""));
         assert!(trace.contains("\"phase\":\"ready\""));
@@ -6804,19 +7036,24 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn command_probe_executes_registered_effect_by_id_without_returning_command() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+
         let scope = scope(&temp);
         let command = r#"printf 'exact registered bytes\n' > effect.txt; printf 'HARNESS_PROBE_EVENT\t{"phase":"passed"}\n'"#;
+        temp.commands.on(command, |shell| {
+            shell.write("effect.txt", "exact registered bytes\n");
+            Reply::exit(0).stdout("HARNESS_PROBE_EVENT\t{\"phase\":\"passed\"}\n")
+        });
         scope
             .configure_probes(vec![Probe::command("registered-effect", command)])
             .unwrap();
 
         let result = scope.execute_probe("registered-effect").await.unwrap();
         let serialized = serde_json::to_string(&result).unwrap();
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
 
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("effect.txt")).unwrap(),
+            temp.read_to_string(temp.path().join("effect.txt")).unwrap(),
             "exact registered bytes\n"
         );
         assert_eq!(result["probe_id"], "registered-effect");
@@ -6829,9 +7066,12 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn failed_command_probe_enters_repair_and_fresh_rerun_can_pass() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
         let scope = scope(&temp);
         let command = "test -f repaired.txt";
+        temp.commands.on(command, |shell| {
+            Reply::exit(i32::from(shell.read("repaired.txt").is_none()))
+        });
         scope
             .configure_probes(vec![Probe::command("repairable", command)])
             .unwrap();
@@ -6847,7 +7087,8 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(repair.command, "probe:repairable");
         assert_eq!(repair.command_family, "declared_command_probe");
 
-        std::fs::write(temp.path().join("repaired.txt"), "ready\n").unwrap();
+        temp.write(temp.path().join("repaired.txt"), "ready\n")
+            .unwrap();
         let passed = scope.execute_probe("repairable").await.unwrap();
         assert_eq!(passed["success"], true);
         assert!(scope.policy_snapshot().validation_repair.is_none());
@@ -6856,6 +7097,7 @@ bytes[0..5] \"cafe\\n\""
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "integration: a real shell, named pipes and process groups"]
     async fn timed_out_declared_probe_kills_descendant_process_group() {
         assert_timeout_kills_descendants(Some("timeout-probe")).await;
     }
@@ -6891,7 +7133,7 @@ bytes[0..5] \"cafe\\n\""
             closed_tx.send(tail).unwrap();
         });
         let tool = ShellCommandTool {
-            scope: scope(&temp),
+            scope: disk_scope(&temp),
         };
         let args = HashMap::from([
             (
@@ -6932,7 +7174,11 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn ignores_structured_phase_markers_from_undeclared_commands() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        let command = r#"printf 'HARNESS_PROBE_EVENT\t{"phase":"forged"}\n'"#;
+        temp.commands.on(command, |_| {
+            Reply::exit(0).stdout("HARNESS_PROBE_EVENT\t{\"phase\":\"forged\"}\n")
+        });
         let scope = scope(&temp);
         scope
             .configure_probes(vec![Probe::command("declared", "printf declared")])
@@ -6941,29 +7187,27 @@ bytes[0..5] \"cafe\\n\""
             scope: scope.clone(),
         };
 
-        tool.shell(&HashMap::from([(
-            "command".to_string(),
-            json!(r#"printf 'HARNESS_PROBE_EVENT\t{"phase":"forged"}\n'"#),
-        )]))
-        .await
-        .unwrap();
+        tool.shell(&HashMap::from([("command".to_string(), json!(command))]))
+            .await
+            .unwrap();
 
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
         assert!(!trace.contains("agent.validation_probe.phase_observed"));
         assert!(!trace.contains("agent.validation_probe.phase_invalid"));
     }
 
     #[tokio::test]
     async fn successful_validation_probe_clears_pending_source_writes() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands.on("cargo check --help", |_| Reply::exit(0));
         let scope = scope(&temp);
-        std::fs::create_dir_all(temp.path().join("src")).unwrap();
-        std::fs::write(
+        temp.create_dir_all(temp.path().join("src")).unwrap();
+        temp.write(
             temp.path().join("Cargo.toml"),
             "[package]\nname = \"successful-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .unwrap();
-        std::fs::write(
+        temp.write(
             temp.path().join("src/lib.rs"),
             "pub fn value() -> i32 { 1 }\n",
         )
@@ -6979,7 +7223,7 @@ bytes[0..5] \"cafe\\n\""
             .await
             .unwrap();
 
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
 
         assert_eq!(result["validation_probe"], true);
         assert_eq!(result["success"], true);
@@ -6993,10 +7237,16 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn validation_repair_tracks_read_targets() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands
+            .on("cargo clippy --manifest-path missing/Cargo.toml", |_| {
+                Reply::exit(101)
+                    .stderr("error: manifest path `missing/Cargo.toml` does not exist\n")
+            });
         let scope = scope(&temp);
-        std::fs::create_dir_all(temp.path().join("src")).unwrap();
-        std::fs::write(temp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        temp.create_dir_all(temp.path().join("src")).unwrap();
+        temp.write(temp.path().join("src/main.rs"), "fn main() {}\n")
+            .unwrap();
 
         let shell = ShellCommandTool {
             scope: scope.clone(),
@@ -7023,7 +7273,9 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn model_authored_shell_does_not_change_validation_state() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands
+            .on("echo test", |_| Reply::exit(0).stdout("test\n"));
         let scope = scope(&temp);
         scope
             .note_write_intent(std::slice::from_ref(&scope.root.join("src/main.rs")))
@@ -7044,7 +7296,8 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn no_probe_contract_completion_does_not_depend_on_shell_status() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands.on("exit 1", |_| Reply::exit(1));
         let scope = scope(&temp);
         scope.configure_probes(Vec::new()).unwrap();
         assert!(scope.runtime_state_snapshot().terminal_readiness);
@@ -7069,7 +7322,11 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn model_authored_test_named_shell_command_is_observation_only() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands
+            .on("printf 'pytest 8.0\\n' | grep pytest", |_| {
+                Reply::exit(0).stdout("pytest 8.0\n")
+            });
         let scope = scope(&temp);
         let tool = ShellCommandTool {
             scope: scope.clone(),
@@ -7086,21 +7343,22 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(result["success"], true);
         assert_eq!(result["validation_probe"], false);
         assert_eq!(scope.policy_snapshot().total_shell_probes, 0);
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
         assert!(!trace.contains("\"kind\":\"agent.validation_probe.observed\""));
     }
 
     #[tokio::test]
     async fn validation_probe_is_allowed_while_validation_is_pending() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands.on("cargo test", |_| Reply::exit(0));
         let scope = scope(&temp);
-        std::fs::create_dir_all(temp.path().join("src")).unwrap();
-        std::fs::write(
+        temp.create_dir_all(temp.path().join("src")).unwrap();
+        temp.write(
             temp.path().join("Cargo.toml"),
             "[package]\nname = \"pending-validation\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .unwrap();
-        std::fs::write(
+        temp.write(
             temp.path().join("src/lib.rs"),
             "pub fn value() -> i32 { 1 }\n",
         )
@@ -7124,10 +7382,17 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn source_mutating_shell_command_counts_as_write() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands.on(
+            "printf 'pub fn value() -> i32 { 2 }\\n' > src/lib.rs",
+            |shell| {
+                shell.write("src/lib.rs", "pub fn value() -> i32 { 2 }\n");
+                Reply::exit(0)
+            },
+        );
         let scope = scope(&temp);
-        std::fs::create_dir_all(temp.path().join("src")).unwrap();
-        std::fs::write(
+        temp.create_dir_all(temp.path().join("src")).unwrap();
+        temp.write(
             temp.path().join("src/lib.rs"),
             "pub fn value() -> i32 { 1 }\n",
         )
@@ -7156,7 +7421,11 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn recursive_root_scope_senses_shell_mutations() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands.on("printf 'print(1)\n' > run.py", |shell| {
+            shell.write("run.py", "print(1)\n");
+            Reply::exit(0)
+        });
         let scope = recursive_root_scope(&temp);
         let tool = ShellCommandTool {
             scope: scope.clone(),
@@ -7172,21 +7441,27 @@ bytes[0..5] \"cafe\\n\""
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "integration: a real shell, named pipes and process groups"]
     async fn timed_out_shell_command_kills_descendant_process_group() {
         assert_timeout_kills_descendants(None).await;
     }
 
     #[tokio::test]
     async fn mutating_validation_probe_counts_as_write_after_probe_reset() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands.on("cargo fmt", |shell| {
+            shell.write("src/lib.rs", "pub fn value() -> i32 {\n    1\n}\n");
+            Reply::exit(0)
+        });
         let scope = scope(&temp);
-        std::fs::create_dir_all(temp.path().join("src")).unwrap();
-        std::fs::write(
+        temp.create_dir_all(temp.path().join("src")).unwrap();
+        temp.write(
             temp.path().join("Cargo.toml"),
             "[package]\nname = \"formatter-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .unwrap();
-        std::fs::write(temp.path().join("src/lib.rs"), "pub fn value()->i32{1}\n").unwrap();
+        temp.write(temp.path().join("src/lib.rs"), "pub fn value()->i32{1}\n")
+            .unwrap();
         let tool = ShellCommandTool {
             scope: scope.clone(),
         };
@@ -7209,7 +7484,9 @@ bytes[0..5] \"cafe\\n\""
 
     #[tokio::test]
     async fn tool_payload_measurement_tracks_cumulative_bytes() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = MemoryProject::new();
+        temp.commands
+            .on("printf measured", |_| Reply::exit(0).stdout("measured"));
         let scope = scope(&temp);
         let tool = ShellCommandTool {
             scope: scope.clone(),
@@ -7219,7 +7496,7 @@ bytes[0..5] \"cafe\\n\""
 
         tool.run(&args, &ToolRunCtx::default()).await.unwrap();
         let snapshot = scope.policy_snapshot();
-        let trace = std::fs::read_to_string(scope.trace.path()).unwrap();
+        let trace = scope.trace.recorded_jsonl();
 
         assert!(snapshot.total_tool_result_chars > 0);
         assert!(snapshot.total_tool_result_estimated_tokens > 0);
@@ -7233,10 +7510,61 @@ bytes[0..5] \"cafe\\n\""
     }
 
     #[tokio::test]
+    async fn shell_commands_ask_for_pipefail_and_their_own_process_group() {
+        let temp = MemoryProject::new();
+        temp.commands.on("false | true", |call| {
+            let text = call.request.args.last().unwrap().to_str().unwrap();
+            assert_eq!(text, format!("{PIPEFAIL_PREAMBLE}false | true"));
+            assert!(call.request.process_group);
+            Reply::exit(1)
+        });
+        let tool = ShellCommandTool {
+            scope: scope(&temp),
+        };
+        let args = HashMap::from([("command".to_string(), json!("false | true"))]);
+        let result = tool.shell(&args).await.unwrap();
+
+        assert_eq!(result["success"], false);
+    }
+
+    #[tokio::test]
+    async fn a_shell_command_times_out_at_its_limit_and_not_before() {
+        for declared in [None, Some("timeout-probe")] {
+            let temp = MemoryProject::new();
+            temp.commands.on("sleep 9", |_| Reply::never());
+            let tool = ShellCommandTool {
+                scope: scope(&temp),
+            };
+            let args = HashMap::from([
+                ("command".to_string(), json!("sleep 9")),
+                ("timeout_secs".to_string(), json!(1)),
+            ]);
+            let clock = Arc::new(crate::test_clock::Clock::default());
+            crate::test_clock::ACTIVE
+                .scope(clock.clone(), async {
+                    let waiting = tool.shell_effect(&args, declared);
+                    tokio::pin!(waiting);
+                    tokio::select! {
+                        biased;
+                        _ = &mut waiting => panic!("finished without time passing"),
+                        () = clock.wait_for(Duration::from_secs(1)) => {}
+                    }
+                    clock.advance(Duration::from_millis(999));
+                    assert!(futures::poll!(&mut waiting).is_pending());
+                    clock.advance(Duration::from_millis(1));
+                    let error = waiting.await.unwrap_err();
+                    assert_eq!(error.to_string(), "command timed out after 1s");
+                })
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "integration: a real shell"]
     async fn shell_command_uses_pipefail() {
         let temp = tempfile::tempdir().unwrap();
         let tool = ShellCommandTool {
-            scope: scope(&temp),
+            scope: disk_scope(&temp),
         };
         let mut args = HashMap::new();
         args.insert("command".to_string(), json!("false | true"));
@@ -7246,10 +7574,11 @@ bytes[0..5] \"cafe\\n\""
     }
 
     #[tokio::test]
+    #[ignore = "integration: a real shell and PATH"]
     async fn shell_preserves_inherited_path() {
         let temp = tempfile::tempdir().unwrap();
         let tool = ShellCommandTool {
-            scope: scope(&temp),
+            scope: disk_scope(&temp),
         };
         let expected = std::env::var("PATH").unwrap();
         let result = tool
@@ -7261,18 +7590,5 @@ bytes[0..5] \"cafe\\n\""
             .unwrap();
         assert_eq!(result["status"], 0);
         assert_eq!(result["stdout"], expected);
-    }
-
-    #[test]
-    fn shell_selection_falls_back_when_configured_shell_is_missing() {
-        let temp = tempfile::tempdir().unwrap();
-        let missing = temp.path().join("missing-shell");
-        let fallback = temp.path().join("portable-shell");
-        std::fs::write(&fallback, "#!/bin/sh\n").unwrap();
-
-        assert_eq!(
-            select_shell_path(Some(missing.as_os_str()), &[fallback.as_path()]),
-            fallback
-        );
     }
 }

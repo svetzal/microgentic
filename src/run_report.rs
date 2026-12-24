@@ -309,13 +309,17 @@ fn shortened(command: &str) -> String {
 
 /// The project paths Git reports as changed or untracked, or `None` when the
 /// project is not in a Git repository or `git status` fails.
-pub(crate) async fn edited_before_run(root: &Path) -> Option<Vec<String>> {
-    let prefix = crate::stash::git(root, &["rev-parse", "--show-prefix"]).await?;
+pub(crate) async fn edited_before_run(
+    commands: &dyn crate::project_io::ProjectCommands,
+    root: &Path,
+) -> Option<Vec<String>> {
+    let prefix = crate::stash::git(commands, root, &["rev-parse", "--show-prefix"]).await?;
     if !prefix.status.success() {
         return None;
     }
     let prefix = String::from_utf8(prefix.stdout).ok()?;
     let status = crate::stash::git(
+        commands,
         root,
         &[
             "status",

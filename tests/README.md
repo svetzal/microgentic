@@ -14,9 +14,18 @@ or OS process is an integration test: it carries
 | `tests/tui.rs` | `cargo test --all-features --test tui -- --ignored` | A pseudo-terminal, the executable, its worker processes, session files and signals |
 | `tests/termination.rs` | `cargo test --all-features --test termination -- --ignored` | The executable, its project commands, named pipes and signals |
 | `tests/microgentic_cli.rs` | `cargo test --all-features --test microgentic_cli -- --ignored` | The executable's exit status and its configuration file |
+| Ignored lib tests | `cargo test --locked --all-features --lib -- --ignored --skip replay_preserved` | A shell, `patch`, Git, named pipes, process groups, symbolic links and file locks |
 
-Lib and `tests/` cases written before the rule may still do I/O. They move to
-in-process evidence when they are next changed.
+The two `replay_preserved` lib tests also need a preserved trace, named by
+`HARNESS_FILE_OBSERVATION_REPLAY_TRACE`.
+
+Files and commands go through the gateways in `src/project_io.rs`. Its `memory`
+module holds the in-memory project and the scripted commands that the gate's
+tests use. Symbolic links exist only in the integration tests.
+
+One read remains in the gate, inside a dependency: building a `reqwest` client
+loads the system's CA certificates. The `openai_compatible` tests and the
+recovery caller tests build one. They send no request.
 
 ## Recovery caller boundary and worker characterization
 
@@ -59,7 +68,7 @@ All R labels below name tests in that module:
 | R14 | `failure_without_identity_uses_history_for_settlement_and_retains_absent_evidence` |
 | R15 | `preserves_permanent_status_and_partial_output_failure_evidence` |
 | R16 | `safe_tool_key_boundaries_keep_truncated_fragments_inert` |
-| R17 | `pending_admission_expires_on_injected_time_without_replaying` |
+| R17 | `rejects_an_admission_command_that_never_answers`; with a real process, the integration test `pending_admission_expires_on_injected_time_without_replaying` |
 | R18 | `cancellation_before_terminal_delivery_prevents_completed_tool_execution` |
 
 The following inventory characterizes every `CASES` entry, including expansion
@@ -78,7 +87,7 @@ retired here, not proved by the consumer double.
 | `reject` | R9; R6 | Actual Microgentic operator callback rejects proof; full input/digest and typed admission-rejected error retained. |
 | `plain_allow` | R9 | Unbound allow proof rejected by actual operator callback; exact callback input retained. |
 | `wrong_digest` | R9 | Incorrect request digest rejected by actual operator callback; exact callback input retained. |
-| `pending` | R17; R6 | Actual operator callback remains pending on FIFO; injected five-second timeout rejects, with no replay. Provider admission scheduling retired. |
+| `pending` | R17; R6 | Actual operator callback remains pending (scripted in the gate, on a FIFO in the integration test); injected five-second timeout rejects, with no replay. Provider admission scheduling retired. |
 | `no_admission` | R6 | Absent admission settings and full admission-required error retained; provider requirement classification retired. |
 | `retry_seconds_inside` | R12; R6 | Full delay/retry lifecycle and terminal delay-ceiling/budget errors retained. Parsing Retry-After seconds/dates, eligibility and scheduling belong to Mojentic; retired here. |
 | `retry_date_inside` | R12; R6 | Full delay/retry lifecycle and terminal delay-ceiling/budget errors retained. Parsing Retry-After seconds/dates, eligibility and scheduling belong to Mojentic; retired here. |
@@ -175,7 +184,7 @@ excluded from repository test invocation.
 | Existing test | Retained deterministic evidence |
 | --- | --- |
 | `cli::command_line::the_conversation_without_a_terminal_points_at_run_and_exits_one` | The dispatcher receives "no terminal" as a value and fails with the run diagnostic, empty stdout and status 1. The executable's own status is in the integration suite. |
-| `tools::tests::timed_out_{declared_probe,shell_command}_kills_descendant_process_group` | Descendant FIFO readiness precedes manual 999 ms + 1 ms advancement. Exact one-second diagnostic, released-survivor marker absence and writer EOF prove group cleanup; no sleep. |
+| `tools::tests::timed_out_{declared_probe,shell_command}_kills_descendant_process_group` | Integration tests. Descendant FIFO readiness precedes manual 999 ms + 1 ms advancement. Exact one-second diagnostic, released-survivor marker absence and writer EOF prove group cleanup; no sleep. |
 | `tui::input::tests::an_empty_pipe_is_idle_until_the_timeout` | Injected monotonic instants and poll gateway require 30 ms, then 18 ms after interruption; real empty pipe remains idle under a zero-duration readiness check. |
 | `trace::tests::runs_at_the_same_instant_get_distinct_files_in_order` | Fixed timestamp, twelve unique files and exact creation/name order; no throughput threshold. |
 | Executable signal, TUI and FIFO support | Real signal/group delivery, descriptor readiness, FIFO gates and terminal restoration retained. `tokio::net::unix::pipe` in the two test providers is Tokio's FIFO API, not a socket; explicit FifoReceiver/FifoSender aliases identify it. Existing condition-variable deadlines are missing-event watchdogs, not behavioral elapsed-time criteria. |
@@ -240,7 +249,7 @@ starts a provider, invokes Python, sleeps, or asserts wall-clock timing. The
 remaining `tests/omlx_gateway.rs` case is intentionally socket-free serialization
 coverage. The private server, HTTP reader, metadata polling, response encoders
 and process launch helpers from that file have been removed; shared support in
-`tests/support/fixtures.rs` remains in use; the TUI server and old terminal
+`tests/support/fixtures.rs` remains in use by the integration suites; the TUI server and old terminal
 driver have now been removed (see the TUI characterization below).
 
 Characterization of every case remaining before this migration:
@@ -360,7 +369,7 @@ unknown outcomes and error handling.
 The gateway is installed with a Tokio task-local scope, including metadata
 discovery. Unexpected advisory, listing and embedding requests fail in the
 double before any transport. Stdin defaults to empty and can be supplied per
-execution; state lives in the temporary workspace. Metadata answers are normalized
+execution; state lives in the in-memory workspace. Metadata answers are normalized
 `ModelContextWindow` values. The driver captures model names, actual messages,
 complete tool descriptors, completion controls and metadata model arguments. The test I/O scope supplies the tool root after CLI path validation, so tests
 never change the process working directory or environment variables.
@@ -416,7 +425,7 @@ migration. All original test names are retained under `cli::everyday_runs`.
 Each case parses CLI arguments and dispatches through the same entry as the
 public CLI, reaching public `run_agent` (or the conversation worker entry).
 The shared driver supplies stdin and gateways without changing process cwd or
-environment. User guidance lives beside the explicitly selected temporary config;
+environment. User guidance lives beside the explicitly selected in-memory config;
 its complete absolute identity is asserted, rather than masked or counted alone.
 
 | Former behavior (test name stem) | Replacement evidence |
@@ -479,10 +488,9 @@ executable, unknown name, missing file, over-budget body) assert the exact error
 no gateway request and no trace. Requests without `--agent` stay pinned by the
 existing literal everyday expectations in `cli::gateway_requests` and the
 unchanged `microgentic_benchmark_continuity.v1` fixture. Agent files live in
-temporary directories beside the workspace's configuration file; name lookup
-can also read the developer's `~/.claude/agents/`, so the unknown-name case
-uses a name that cannot exist there and asserts only the configuration
-directory's listing exactly. Run `cargo test --locked --lib cli::agent_runs`.
+the in-memory workspace beside its configuration file, and the run sees no
+environment variables, so name lookup never reaches the developer's
+`~/.claude/agents/`. Run `cargo test --locked --lib cli::agent_runs`.
 
 ## Benchmark continuity
 

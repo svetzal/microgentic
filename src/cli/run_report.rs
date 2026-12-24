@@ -169,7 +169,7 @@ fn files_a_shell_command_creates_and_deletes_are_reported() {
     let output = everyday(&provider, &workspace, &["--json"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(workspace.read("new.txt"), "new");
-    assert!(!workspace.project.join("old.txt").exists());
+    assert!(!workspace.files.exists(workspace.project.join("old.txt")));
     assert_eq!(workspace.read("keep.txt"), "keep\n");
     let json = summary(&output);
     assert_eq!(
@@ -193,21 +193,23 @@ fn files_a_shell_command_creates_and_deletes_are_reported() {
 fn declared_probes_report_which_passed_and_which_did_not_run() {
     let workspace = Workspace::new();
     let contract = workspace.base.join("contract.json");
-    std::fs::write(
-        &contract,
-        json!({
-            "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
-            "guidance": "Run the checks, then finish.",
-            "read_scope": ["./**"],
-            "write_scope": ["./**"],
-            "probes": [
-                {"id": "test", "command": "true"},
-                {"id": "lint", "command": "exit 0"},
-            ],
-        })
-        .to_string(),
-    )
-    .expect("writing the contract");
+    workspace
+        .files
+        .write(
+            &contract,
+            json!({
+                "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
+                "guidance": "Run the checks, then finish.",
+                "read_scope": ["./**"],
+                "write_scope": ["./**"],
+                "probes": [
+                    {"id": "test", "command": "true"},
+                    {"id": "lint", "command": "exit 0"},
+                ],
+            })
+            .to_string(),
+        )
+        .expect("writing the contract");
     let provider = || {
         ScriptedGateway::turns(
             Wire::Omlx,
@@ -370,7 +372,11 @@ fn a_trace_directory_inside_the_project_is_not_a_change() {
             "{}",
             json["trace_file"]
         );
-        assert!(std::path::Path::new(json["trace_file"].as_str().unwrap()).is_file());
+        assert!(
+            workspace
+                .files
+                .is_file(json["trace_file"].as_str().unwrap())
+        );
         assert_eq!(workspace.read("greeting.txt"), "Hello there\n");
         assert_eq!(
             json["changes"]["files"],
@@ -387,25 +393,27 @@ fn an_unrun_file_assertion_probe_is_reported_as_not_run() {
     let workspace = Workspace::new();
     workspace.write("out/greeting.txt", "Hi there\n");
     let contract = workspace.base.join("contract.json");
-    std::fs::write(
-        &contract,
-        json!({
-            "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
-            "guidance": "Run the checks, then finish.",
-            "read_scope": ["out", "out/**"],
-            "write_scope": ["out", "out/**"],
-            "probes": [
-                {"id": "test", "command": "true"},
-                {"id": "greeting", "assertion": {
-                    "kind": "file_text_equals",
-                    "path": "out/greeting.txt",
-                    "expected": "Hello there\n",
-                }},
-            ],
-        })
-        .to_string(),
-    )
-    .expect("writing the contract");
+    workspace
+        .files
+        .write(
+            &contract,
+            json!({
+                "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
+                "guidance": "Run the checks, then finish.",
+                "read_scope": ["out", "out/**"],
+                "write_scope": ["out", "out/**"],
+                "probes": [
+                    {"id": "test", "command": "true"},
+                    {"id": "greeting", "assertion": {
+                        "kind": "file_text_equals",
+                        "path": "out/greeting.txt",
+                        "expected": "Hello there\n",
+                    }},
+                ],
+            })
+            .to_string(),
+        )
+        .expect("writing the contract");
     let provider = || {
         ScriptedGateway::turns(
             Wire::Omlx,

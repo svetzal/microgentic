@@ -5,6 +5,7 @@
 //! verbatim provenance. The resulting plan is measurement only: it has no
 //! authority to mutate runtime state or accept worker completion.
 
+use crate::project_io::{ProjectFiles, RunIo};
 use crate::semantic_advisory::{
     SemanticAdvisoryKind, SemanticAdvisoryRequest, request_semantic_advisory,
 };
@@ -108,7 +109,29 @@ pub async fn plan_acceptance_with_gateway<G: LlmGateway + ?Sized>(
     max_items: usize,
     max_output_tokens: usize,
 ) -> Result<AcceptancePlanningSummary> {
-    let trace = TraceRecorder::create(trace_dir)?;
+    plan_acceptance_in(
+        RunIo::current().files(),
+        gateway,
+        model,
+        guidance,
+        trace_dir,
+        max_items,
+        max_output_tokens,
+    )
+    .await
+}
+
+/// Plan with the trace written through `files`.
+pub(crate) async fn plan_acceptance_in<G: LlmGateway + ?Sized>(
+    files: &dyn ProjectFiles,
+    gateway: &G,
+    model: &str,
+    guidance: &str,
+    trace_dir: &Path,
+    max_items: usize,
+    max_output_tokens: usize,
+) -> Result<AcceptancePlanningSummary> {
+    let trace = TraceRecorder::create_in(files, trace_dir)?;
     let transaction_started = Instant::now();
     let mut messages = planning_messages(guidance, max_items);
     let mut last_error = "no planning attempt completed".to_string();
@@ -431,6 +454,7 @@ fn planning_schema(max_items: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_io::memory::MemoryProject;
     use async_trait::async_trait;
     use mojentic::MojenticError;
     use mojentic::llm::CompletionConfig;
@@ -631,14 +655,15 @@ mod tests {
 
     #[tokio::test]
     async fn planning_is_measurement_only_and_traceable() {
-        let temp = tempfile::tempdir().unwrap();
+        let project = MemoryProject::new();
         let plan = accepted_plan();
         let gateway = ProposalGateway::new(vec![serde_json::to_value(&plan).unwrap()]);
-        let summary = plan_acceptance_with_gateway(
+        let summary = plan_acceptance_in(
+            &project,
             &gateway,
             "small-model",
             "Preserve the requested output.",
-            temp.path(),
+            project.path(),
             4,
             64,
         )
@@ -648,7 +673,7 @@ mod tests {
         assert!(summary.policy.accepted);
         assert_eq!(summary.attempts, 1);
         assert_eq!(*gateway.calls.lock().unwrap(), 1);
-        let events = std::fs::read_to_string(summary.trace_file).unwrap();
+        let events = project.read_to_string(summary.trace_file).unwrap();
         assert!(events.contains("\"advisory_kind\":\"acceptance_planning\""));
         assert!(events.contains("acceptance_plan.policy_evaluated"));
         assert!(events.contains("\"authority\":\"measurement_only\""));
@@ -658,16 +683,17 @@ mod tests {
 
     #[tokio::test]
     async fn planning_repairs_a_decodable_wrong_shape() {
-        let temp = tempfile::tempdir().unwrap();
+        let project = MemoryProject::new();
         let gateway = ProposalGateway::new(vec![
             json!({"checklist": [{"description": "wrong shape"}]}),
             serde_json::to_value(accepted_plan()).unwrap(),
         ]);
-        let summary = plan_acceptance_with_gateway(
+        let summary = plan_acceptance_in(
+            &project,
             &gateway,
             "small-model",
             "Preserve the requested output.",
-            temp.path(),
+            project.path(),
             4,
             64,
         )
@@ -676,7 +702,7 @@ mod tests {
 
         assert_eq!(summary.attempts, 2);
         assert_eq!(*gateway.calls.lock().unwrap(), 2);
-        let events = std::fs::read_to_string(summary.trace_file).unwrap();
+        let events = project.read_to_string(summary.trace_file).unwrap();
         assert!(events.contains("\"outcome\":\"decode_failed\""));
         assert!(events.contains("\"outcome\":\"accepted\""));
     }

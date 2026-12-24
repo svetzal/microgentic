@@ -15,6 +15,7 @@ use crate::agent::{
 use crate::baseline::{load_matrix_baseline, summarize_matrix};
 use crate::contract::{Budgets, ContractSource, resolve_contract};
 use crate::outcome::RunOutcome;
+use crate::project_io::RunIo;
 use crate::retry::{SequentialRunConfig, run_sequential};
 use crate::trace_analysis::analyze_trace;
 use crate::transcript::{RenderTranscriptConfig, render_transcript};
@@ -1205,8 +1206,10 @@ async fn dispatch_cli(
     match command {
         Command::Session { command } => match command {
             SessionCommand::List { all, json } => {
-                let project = std::env::current_dir()?.canonicalize()?;
+                let io = RunIo::current();
+                let project = io.files().canonicalize(&(io.working_dir)()?)?;
                 let (sessions, warnings) = crate::sessions::list(
+                    io.files(),
                     &crate::preferences::state_root()?,
                     (!all).then_some(project.as_path()),
                 )?;
@@ -1312,7 +1315,7 @@ async fn dispatch_cli(
                 .prompt
                 .clone()
                 .context("conversation worker requires --prompt")?;
-            let session_state = absolute(&session_state)?;
+            let session_state = absolute(&RunIo::current(), &session_state)?;
             // The TUI already resolved and sealed its settings at session entry.
             let config = prepare_run_with_mode(run, cli.config.as_deref(), true, true)?;
             crate::conversation::run_worker(config, prompt, session_state, cli.config).await?;
@@ -1588,12 +1591,19 @@ fn prompt_document(
     ))
 }
 
-fn absolute(path: &Path) -> Result<PathBuf> {
+fn absolute(io: &RunIo, path: &Path) -> Result<PathBuf> {
     Ok(if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir()?.join(path)
+        (io.working_dir)()?.join(path)
     })
+}
+
+/// The canonical `--dir`, whatever it names.
+fn project_root(io: &RunIo, dir: &Path) -> Result<PathBuf> {
+    io.files()
+        .canonicalize(&absolute(io, dir)?)
+        .context("opening --dir project directory")
 }
 
 // The process owns its working directory in production. In-process outcome
@@ -1633,14 +1643,13 @@ fn prepare_benchmark_run(mut run: RunArgs) -> Result<AgentRunConfig> {
         .experiment
         .as_ref()
         .context("benchmark mode requires --experiment")?;
-    run.experiment = Some(absolute(experiment)?);
+    let io = RunIo::current();
+    run.experiment = Some(absolute(&io, experiment)?);
     if let Some(trace) = &mut run.trace_dir {
-        *trace = absolute(trace)?;
+        *trace = absolute(&io, trace)?;
     }
-    let root = absolute(&run.dir)?
-        .canonicalize()
-        .context("opening --dir project directory")?;
-    if !root.is_dir() {
+    let root = project_root(&io, &run.dir)?;
+    if !io.files().is_dir(&root) {
         bail!("--dir must name a project directory");
     }
     // No personal defaults, stdin intake, prompt files, or conversation state.
@@ -1658,10 +1667,9 @@ fn prepare_run_with_mode(
     legacy: bool,
     conversational: bool,
 ) -> Result<AgentRunConfig> {
-    let root = absolute(&run.dir)?
-        .canonicalize()
-        .context("opening --dir project directory")?;
-    if !root.is_dir() {
+    let io = RunIo::current();
+    let root = project_root(&io, &run.dir)?;
+    if !io.files().is_dir(&root) {
         return Err(usage_error("--dir must name a project directory"));
     }
     let advanced = run.experiment.is_some() || run.goal.is_some() || run.contract.is_some();
@@ -1732,7 +1740,7 @@ fn prepare_run_with_mode(
             let base = run
                 .experiment
                 .as_ref()
-                .map(|p| absolute(p))
+                .map(|p| absolute(&io, p))
                 .transpose()?
                 .unwrap_or(root.clone());
             let path = if contract.is_absolute() {
@@ -1740,7 +1748,8 @@ fn prepare_run_with_mode(
             } else {
                 base.join(contract)
             };
-            let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+            let value: serde_json::Value =
+                serde_json::from_str(&io.files().read_to_string(&path)?)?;
             require_contract_prompt(prompt, &value)?;
         }
     } else if !advanced || run.prompt.is_some() {
@@ -1755,26 +1764,20 @@ fn prepare_run_with_mode(
             prompt_document(run.prompt.take(), input)?
         };
         let base = if let Some(experiment) = &run.experiment {
-            absolute(experiment)?
+            absolute(&io, experiment)?
         } else {
             let state = crate::preferences::state_root()?;
-            std::fs::create_dir_all(&state)?;
-            if state.canonicalize()?.starts_with(&root) {
+            io.files().create_dir_all(&state)?;
+            if io.files().canonicalize(&state)?.starts_with(&root) {
                 bail!(
                     "Microgentic state must be outside --dir; set XDG_STATE_HOME to another directory"
                 );
             }
-            tempfile::Builder::new()
-                .prefix("run-")
-                .tempdir_in(state)?
-                .keep()
+            io.files().create_unique_dir(&state, "run-")?
         };
-        let file = tempfile::Builder::new()
-            .prefix("prompt-")
-            .suffix(suffix)
-            .tempfile_in(&base)?;
-        std::fs::write(file.path(), prompt)?;
-        let (_, path) = file.keep()?;
+        let path = io
+            .files()
+            .create_unique_file(&base, "prompt-", suffix, prompt.as_bytes())?;
         run.experiment = Some(base);
         if suffix == ".json" {
             run.contract = Some(path.clone());
@@ -1783,10 +1786,10 @@ fn prepare_run_with_mode(
     }
     // Resolve relative management paths before changing the one process tool cwd.
     if let Some(experiment) = &mut run.experiment {
-        *experiment = absolute(experiment)?;
+        *experiment = absolute(&io, experiment)?;
     }
     if let Some(trace) = &mut run.trace_dir {
-        *trace = absolute(trace)?;
+        *trace = absolute(&io, trace)?;
     }
     enter_tool_root(&root)?;
     let no_project_guidance = run.no_project_guidance;
@@ -1827,13 +1830,14 @@ pub(crate) fn load_agent(
     value: &str,
     config_path: Option<&Path>,
 ) -> Result<crate::agent_file::AgentFile> {
+    let io = RunIo::current();
     let config_dir = crate::preferences::config_path(config_path)?
         .parent()
         .map(Path::to_path_buf);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = (io.variable)("HOME").map(PathBuf::from);
     let search = crate::agent_file::search_dirs(config_dir.as_deref(), home.as_deref());
-    crate::agent_file::resolve(value, &std::env::current_dir()?, &search)
-        .and_then(|path| crate::agent_file::load(&path))
+    crate::agent_file::resolve_in(io.files(), value, &(io.working_dir)()?, &search)
+        .and_then(|path| crate::agent_file::load_in(io.files(), &path))
         .map_err(|error| usage_error(&format!("{error:#}")))
 }
 
@@ -2019,7 +2023,9 @@ fn contract_source(goal: Option<PathBuf>, contract: Option<PathBuf>) -> Result<C
         }
         (None, None) => bail!("one of --goal or --contract is required"),
         (Some(goal), None) => {
-            let goal_text = std::fs::read_to_string(&goal)
+            let goal_text = RunIo::current()
+                .files()
+                .read_to_string(&goal)
                 .with_context(|| format!("reading goal file {}", goal.display()))?;
             Ok(ContractSource::Legacy {
                 goal_path: goal.display().to_string(),
@@ -2027,7 +2033,9 @@ fn contract_source(goal: Option<PathBuf>, contract: Option<PathBuf>) -> Result<C
             })
         }
         (None, Some(contract)) => {
-            let json_text = std::fs::read_to_string(&contract)
+            let json_text = RunIo::current()
+                .files()
+                .read_to_string(&contract)
                 .with_context(|| format!("reading contract file {}", contract.display()))?;
             Ok(ContractSource::Explicit {
                 source_path: Some(contract.display().to_string()),

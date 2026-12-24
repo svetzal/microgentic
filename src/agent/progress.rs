@@ -5,6 +5,7 @@ use super::{
     Provider, RunnerActivitySample, ThroughputSample, append_throughput_sample,
     progress_status_interval, read_throughput_samples, sample_runner_activity,
 };
+use crate::project_io::RunIo;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -24,6 +25,7 @@ pub(super) trait ProgressSource: Send + Sync {
 
 /// The throughput registry file, this host's processes and the system clock.
 pub(super) struct SystemProgress {
+    pub(super) io: RunIo,
     pub(super) provider: Provider,
     pub(super) throughput_registry_path: PathBuf,
 }
@@ -31,19 +33,21 @@ pub(super) struct SystemProgress {
 #[async_trait]
 impl ProgressSource for SystemProgress {
     fn throughput_samples(&self) -> Vec<ThroughputSample> {
-        read_throughput_samples(&self.throughput_registry_path)
+        read_throughput_samples(self.io.files(), &self.throughput_registry_path)
     }
 
     fn append_throughput_sample(&self, sample: &ThroughputSample) -> Result<()> {
-        append_throughput_sample(&self.throughput_registry_path, sample)
+        append_throughput_sample(self.io.files(), &self.throughput_registry_path, sample)
     }
 
     async fn runner_activity(&self) -> RunnerActivitySample {
-        sample_runner_activity(self.provider).await
+        sample_runner_activity(self.io.project.commands.as_ref(), self.provider).await
     }
 
     fn status_interval(&self) -> Duration {
-        progress_status_interval()
+        progress_status_interval(
+            (self.io.variable)("HARNESS_PROGRESS_STATUS_INTERVAL_SECONDS").as_deref(),
+        )
     }
 
     fn now(&self) -> DateTime<Utc> {

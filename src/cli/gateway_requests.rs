@@ -95,7 +95,10 @@ fn everyday_request(wire: Wire, prompt: &str) -> Value {
 }
 
 fn run(workspace: &Workspace, gateway: &ScriptedGateway, extra: &[&str]) -> Output {
-    std::fs::write(workspace.base.join("task.md"), PROMPT).unwrap();
+    workspace
+        .files
+        .write(workspace.base.join("task.md"), PROMPT)
+        .unwrap();
     let mut args = vec![
         "run",
         "--experiment",
@@ -188,12 +191,15 @@ fn literal_ids_and_reasoning_survive_tools_and_outer_turns() {
             );
             let report = summary(&output);
             assert_eq!(report["preserve_reasoning"], preserve);
-            let trace = std::fs::read_to_string(report["trace_file"].as_str().unwrap()).unwrap();
+            let trace = workspace
+                .files
+                .read_to_string(report["trace_file"].as_str().unwrap())
+                .unwrap();
             assert!(trace.contains("FIRST_REASONING_SENTINEL"));
             assert!(trace.contains("SECOND_REASONING_SENTINEL"));
             assert!(!trace.contains("test-key"));
             let path = std::path::Path::new(report["trace_file"].as_str().unwrap());
-            let ledgers = trace_payloads(path, "llm.context_assembly.ledger");
+            let ledgers = workspace.trace_payloads(path, "llm.context_assembly.ledger");
             assert_eq!(ledgers.len(), 3);
             assert_eq!(
                 ledgers[1]["components"][2]["reasoning_chars"],
@@ -207,7 +213,7 @@ fn literal_ids_and_reasoning_survive_tools_and_outer_turns() {
                 ledgers[2]["components"][4]["reasoning_chars"],
                 if preserve { 25 } else { 0 }
             );
-            let packets = trace_payloads(path, "llm.provider_request.assembled");
+            let packets = workspace.trace_payloads(path, "llm.provider_request.assembled");
             assert_eq!(packets[0]["completion"]["preserve_reasoning"], preserve);
             assert_eq!(
                 packets[0]["provider_controls"]["chat_template_kwargs"],
@@ -242,7 +248,10 @@ fn worker_efforts_and_both_token_flags_reach_the_gateway() {
             ("--max-tokens", Some("enabled"), "Some(Enabled)"),
         ] {
             let workspace = Workspace::new();
-            std::fs::write(workspace.base.join("task.md"), PROMPT).unwrap();
+            workspace
+                .files
+                .write(workspace.base.join("task.md"), PROMPT)
+                .unwrap();
             let gateway = ScriptedGateway::replying(wire, vec![content("DONE")]);
             let mut args = vec![
                 "run",
@@ -263,9 +272,12 @@ fn worker_efforts_and_both_token_flags_reach_the_gateway() {
                 [expected_request(wire, expected, false, initial_messages())]
             );
             let report = summary(&output);
-            let trace = std::fs::read_to_string(report["trace_file"].as_str().unwrap()).unwrap();
+            let trace = workspace
+                .files
+                .read_to_string(report["trace_file"].as_str().unwrap())
+                .unwrap();
             assert!(!trace.contains("test-key"));
-            let packets = trace_payloads(
+            let packets = workspace.trace_payloads(
                 std::path::Path::new(report["trace_file"].as_str().unwrap()),
                 "llm.provider_request.assembled",
             );
@@ -297,7 +309,10 @@ fn qwen_profile_rejects_high_before_gateway_invocation() {
     for wire in [Wire::Omlx, Wire::Ollama] {
         let workspace = Workspace::new();
         let gateway = ScriptedGateway::replying(wire, vec![content("DONE")]);
-        std::fs::write(workspace.base.join("task.md"), PROMPT).unwrap();
+        workspace
+            .files
+            .write(workspace.base.join("task.md"), PROMPT)
+            .unwrap();
         let result = execute_input_result(
             legacy_binary(),
             &[
@@ -387,20 +402,28 @@ fn saved_setup_and_unicode_stdin_keep_stdout_and_workspace_clean() {
         assert_eq!(explicit.requests(), [expected], "explicit arguments");
         assert_eq!(gateway.metadata_models(), ["custom-model"]);
         assert_eq!(explicit.metadata_models(), ["custom-model"]);
-        let traces: Vec<_> = std::fs::read_dir(&trace_dir)
+        let traces: Vec<_> = workspace
+            .files
+            .read_dir(&trace_dir)
             .unwrap()
-            .map(|entry| entry.unwrap().path())
+            .into_iter()
             .collect();
         assert_eq!(traces.len(), 2);
         for trace in traces {
-            let packets = trace_payloads(&trace, "llm.provider_request.assembled");
+            let packets = workspace.trace_payloads(&trace, "llm.provider_request.assembled");
             assert_eq!(
                 packets[0]["provider"],
                 wire.name(),
                 "saved provider is honored"
             );
         }
-        assert_eq!(std::fs::read_dir(&workspace.project).unwrap().count(), 0);
+        assert!(
+            workspace
+                .files
+                .read_dir(&workspace.project)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -412,23 +435,8 @@ fn entry_stash_is_preserved_and_new_stash_rejects_done_both_providers() {
             workspace.write("tracked.txt", "seed");
             workspace.git_init();
             workspace.write("tracked.txt", "prior");
-            git(&workspace.project, &["stash", "push", "-q"]);
-            let inventory = || {
-                let output = std::process::Command::new("git")
-                    .args(["stash", "list", "--format=%H"])
-                    .current_dir(&workspace.project)
-                    .output()
-                    .unwrap();
-                assert!(output.status.success());
-                output.stdout
-            };
-            let before = inventory();
-            let directory = std::process::Command::new("git")
-                .args(["rev-parse", "--absolute-git-dir"])
-                .current_dir(&workspace.project)
-                .output()
-                .unwrap();
-            assert!(directory.status.success());
+            workspace.files.commands.git_stash_push();
+            let before = workspace.files.commands.git_stashes();
             let mut turns = Vec::new();
             if create_new {
                 turns.push(vec![tool_with_id(
@@ -453,19 +461,15 @@ fn entry_stash_is_preserved_and_new_stash_rejects_done_both_providers() {
                     "DONE"
                 }
             );
-            let after = inventory();
+            let after = workspace.files.commands.git_stashes();
             assert!(after.ends_with(&before), "the original stash must survive");
-            assert_eq!(
-                std::str::from_utf8(&after).unwrap().lines().count(),
-                if create_new { 2 } else { 1 }
-            );
-            // Git, not a captured request or the runtime inventory builder, supplies
-            // the only dynamic values in this complete request oracle.
-            let before_ids: Vec<_> = std::str::from_utf8(&before).unwrap().lines().collect();
+            assert_eq!(after.len(), if create_new { 2 } else { 1 });
+            // The repository, not a captured request or the runtime inventory
+            // builder, supplies the object IDs in this complete request oracle.
             let entry = format!(
                 "{{\"state\":\"captured\",\"git_directory\":{},\"object_ids\":{}}}",
-                json!(std::str::from_utf8(&directory.stdout).unwrap().trim()),
-                json!(before_ids)
+                json!(workspace.project.join(".git")),
+                json!(before)
             );
             let mut messages = initial_messages();
             let user = messages[1]["content"].as_str().unwrap();
@@ -493,11 +497,7 @@ fn entry_stash_is_preserved_and_new_stash_rejects_done_both_providers() {
                     json!({"role":"tool", "tool_calls":call, "content":shell_result.to_string()}),
                 ]);
                 expected.push(expected_request(wire, "None", false, messages.clone()));
-                let after_ids: Vec<_> = std::str::from_utf8(&after).unwrap().lines().collect();
-                let added: Vec<_> = after_ids
-                    .into_iter()
-                    .filter(|id| !before_ids.contains(id))
-                    .collect();
+                let added: Vec<_> = after.iter().filter(|id| !before.contains(id)).collect();
                 assert_eq!(added.len(), 1);
                 messages.as_array_mut().unwrap().extend([
                     json!({"role":"assistant", "content":"DONE"}),
@@ -511,7 +511,10 @@ fn entry_stash_is_preserved_and_new_stash_rejects_done_both_providers() {
                 "complete stash request sequence for {} (new={create_new})",
                 wire.name()
             );
-            let trace = std::fs::read_to_string(report["trace_file"].as_str().unwrap()).unwrap();
+            let trace = workspace
+                .files
+                .read_to_string(report["trace_file"].as_str().unwrap())
+                .unwrap();
             assert_eq!(trace.contains("agent.git_stash.done_rejected"), create_new);
         }
     }
@@ -522,8 +525,11 @@ fn modern_and_legacy_contract_requests_are_complete_and_equal() {
     for wire in [Wire::Omlx, Wire::Ollama] {
         let workspace = Workspace::new();
         let contract = workspace.base.join("contract.json");
-        std::fs::write(&contract, json!({"profile":{"id":"terminal_work", "version":"terminal_work_profile.v1"}, "guidance":PROMPT,"read_scope":["./**"],"write_scope":["./**"],"probes":[]}).to_string()).unwrap();
-        std::fs::write(&workspace.config, "malformed personal configuration").unwrap();
+        workspace.files.write(&contract, json!({"profile":{"id":"terminal_work", "version":"terminal_work_profile.v1"}, "guidance":PROMPT,"read_scope":["./**"],"write_scope":["./**"],"probes":[]}).to_string()).unwrap();
+        workspace
+            .files
+            .write(&workspace.config, "malformed personal configuration")
+            .unwrap();
         let mut captures = vec![];
         for binary in [legacy_binary(), microgentic()] {
             let gateway = ScriptedGateway::turns(

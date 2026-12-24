@@ -101,7 +101,17 @@ pub(super) fn key(
     view.history
         .push(Role::UserLabel, &format!("! {}\n", command.trim()));
     view.scroll = 0;
-    match start(root, &command) {
+    show_start(view, run, start(root, &command));
+    true
+}
+
+/// Show that a command started, or why it did not.
+pub(super) fn show_start(
+    view: &mut View,
+    run: &mut Option<ShellRun>,
+    started: std::io::Result<ShellRun>,
+) {
+    match started {
         Ok(started) => {
             *run = Some(started);
             view.status = Status::new(Phase::Working, "Running shell command · Ctrl-C to cancel");
@@ -114,12 +124,22 @@ pub(super) fn key(
             view.status = ready_for_next();
         }
     }
-    true
 }
 
 pub(super) async fn finish(view: &mut View, run: &mut Option<ShellRun>, session: &mut Session) {
     let mut finished = run.take().expect("finished shell command");
-    match (&mut finished.result).await {
+    show_result(view, (&mut finished.result).await);
+    session.refresh_git();
+    session.refresh_guidance();
+    session.refresh_summary();
+}
+
+/// Show what a finished command printed and how it ended.
+pub(super) fn show_result(
+    view: &mut View,
+    result: Result<std::io::Result<Output>, tokio::task::JoinError>,
+) {
+    match result {
         Ok(Ok(output)) => {
             for (bytes, role) in [(&output.stdout, Role::Plain), (&output.stderr, Role::Error)] {
                 view.history.push(role, &String::from_utf8_lossy(bytes));
@@ -140,7 +160,4 @@ pub(super) async fn finish(view: &mut View, run: &mut Option<ShellRun>, session:
     }
     view.status = ready_for_next();
     view.scroll = 0;
-    session.refresh_git();
-    session.refresh_guidance();
-    session.refresh_summary();
 }

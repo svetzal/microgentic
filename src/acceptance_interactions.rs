@@ -5,6 +5,7 @@
 //! linkage, and structure. Results remain measurement only.
 
 use crate::acceptance_plan::{AcceptancePlan, DEFAULT_MAX_PLAN_ATTEMPTS, evaluate_plan};
+use crate::project_io::{ProjectFiles, RunIo};
 use crate::semantic_advisory::{
     SemanticAdvisoryKind, SemanticAdvisoryRequest, request_semantic_advisory,
 };
@@ -183,6 +184,31 @@ pub async fn plan_acceptance_interactions_with_gateway<G: LlmGateway + ?Sized>(
     max_scenarios: usize,
     max_output_tokens: usize,
 ) -> Result<AcceptanceInteractionPlanningSummary> {
+    plan_interactions_in(
+        RunIo::current().files(),
+        gateway,
+        model,
+        guidance,
+        plan,
+        trace_dir,
+        max_scenarios,
+        max_output_tokens,
+    )
+    .await
+}
+
+/// Plan with the trace written through `files`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_interactions_in<G: LlmGateway + ?Sized>(
+    files: &dyn ProjectFiles,
+    gateway: &G,
+    model: &str,
+    guidance: &str,
+    plan: &AcceptancePlan,
+    trace_dir: &Path,
+    max_scenarios: usize,
+    max_output_tokens: usize,
+) -> Result<AcceptanceInteractionPlanningSummary> {
     let plan_policy = evaluate_plan(guidance, plan, plan.items.len().max(1));
     if !plan_policy.accepted {
         bail!(
@@ -191,7 +217,7 @@ pub async fn plan_acceptance_interactions_with_gateway<G: LlmGateway + ?Sized>(
         );
     }
 
-    let trace = TraceRecorder::create(trace_dir)?;
+    let trace = TraceRecorder::create_in(files, trace_dir)?;
     let transaction_started = Instant::now();
     let mut messages = interaction_messages(guidance, plan, max_scenarios)?;
     let mut last_error = "no interaction-planning attempt completed".to_string();
@@ -304,8 +330,33 @@ pub async fn author_interaction_evidence_with_gateway<G: LlmGateway + ?Sized>(
     trace_dir: &Path,
     max_output_tokens: usize,
 ) -> Result<AcceptanceInteractionEvidenceSummary> {
+    author_evidence_in(
+        RunIo::current().files(),
+        gateway,
+        model,
+        guidance,
+        plan,
+        candidate,
+        trace_dir,
+        max_output_tokens,
+    )
+    .await
+}
+
+/// Author evidence with the trace written through `files`.
+#[allow(clippy::too_many_arguments)]
+async fn author_evidence_in<G: LlmGateway + ?Sized>(
+    files: &dyn ProjectFiles,
+    gateway: &G,
+    model: &str,
+    guidance: &str,
+    plan: &AcceptancePlan,
+    candidate: &AcceptanceInteractionCandidate,
+    trace_dir: &Path,
+    max_output_tokens: usize,
+) -> Result<AcceptanceInteractionEvidenceSummary> {
     validate_candidate(guidance, plan, candidate)?;
-    let trace = TraceRecorder::create(trace_dir)?;
+    let trace = TraceRecorder::create_in(files, trace_dir)?;
     let transaction_started = Instant::now();
     let mut messages = evidence_messages(guidance, plan, candidate)?;
     let mut last_error = "no evidence-authoring attempt completed".to_string();
@@ -898,6 +949,7 @@ mod tests {
     use crate::acceptance_plan::{
         ACCEPTANCE_PLAN_SCHEMA_VERSION, AcceptanceItem, AcceptanceItemKind,
     };
+    use crate::project_io::memory::MemoryProject;
     use async_trait::async_trait;
     use mojentic::MojenticError;
     use mojentic::llm::CompletionConfig;
@@ -1048,7 +1100,7 @@ mod tests {
 
     #[tokio::test]
     async fn interaction_planning_repairs_shape_and_remains_measurement_only() {
-        let temp = tempfile::tempdir().unwrap();
+        let project = MemoryProject::new();
         let gateway = ProposalGateway {
             proposals: Mutex::new(
                 vec![
@@ -1059,12 +1111,13 @@ mod tests {
             ),
         };
 
-        let summary = plan_acceptance_interactions_with_gateway(
+        let summary = plan_interactions_in(
+            &project,
             &gateway,
             "small-model",
             "Limit active work. Cleanup interrupted work.",
             &plan(),
-            temp.path(),
+            project.path(),
             4,
             64,
         )
@@ -1073,7 +1126,7 @@ mod tests {
 
         assert_eq!(summary.attempts, 2);
         assert!(summary.policy.accepted);
-        let events = std::fs::read_to_string(summary.trace_file).unwrap();
+        let events = project.read_to_string(summary.trace_file).unwrap();
         assert!(events.contains("acceptance_interactions.policy_evaluated"));
         assert!(events.contains("\"authority\":\"measurement_only\""));
         assert!(events.contains("\"outcome\":\"decode_failed\""));
@@ -1096,7 +1149,7 @@ mod tests {
 
     #[tokio::test]
     async fn supplied_evidence_repairs_shape_and_remains_measurement_only() {
-        let temp = tempfile::tempdir().unwrap();
+        let project = MemoryProject::new();
         let gateway = ProposalGateway {
             proposals: Mutex::new(
                 vec![
@@ -1107,13 +1160,14 @@ mod tests {
             ),
         };
 
-        let summary = author_interaction_evidence_with_gateway(
+        let summary = author_evidence_in(
+            &project,
             &gateway,
             "small-model",
             "Limit active work. Cleanup interrupted work.",
             &plan(),
             &candidate(),
-            temp.path(),
+            project.path(),
             64,
         )
         .await
@@ -1121,7 +1175,7 @@ mod tests {
 
         assert_eq!(summary.attempts, 2);
         assert!(summary.policy.accepted);
-        let events = std::fs::read_to_string(summary.trace_file).unwrap();
+        let events = project.read_to_string(summary.trace_file).unwrap();
         assert!(events.contains("acceptance_interaction_evidence.policy_evaluated"));
         assert!(events.contains("\"authority\":\"measurement_only\""));
         assert!(events.contains("\"outcome\":\"decode_failed\""));

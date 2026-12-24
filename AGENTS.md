@@ -57,17 +57,20 @@ processes, opens no terminals, pseudo-terminals, sockets or servers, reads and
 writes no files (temporary files included), reads no environment variables, and
 uses no real clock or sleep. Put the decision in code that takes plain data, or
 drive it in process with an injected gateway and an injected clock, and test
-that. The `tests/` Cargo layout is not an exception. Some lib and `tests/`
-cases still do I/O from before the rule; move them when you touch them, and do
-not add more.
+that. The `tests/` Cargo layout is not an exception. Files and commands go
+through the gateways in `src/project_io.rs`; its `memory` module has the
+in-memory project and the scripted commands that tests use.
 
 A test that needs a real terminal or OS process is an integration test. Mark it
 `#[ignore = "integration: <what it needs>"]`; it runs only when someone asks for
 it, never in the gates. A test that skips itself when a tool is missing is an
 integration test too. Keep these few. The integration suites are
-`tests/tui.rs`, `tests/termination.rs` and `tests/microgentic_cli.rs`:
+`tests/tui.rs`, `tests/termination.rs`, `tests/microgentic_cli.rs` and the
+ignored lib tests. The `replay_preserved` lib tests also need a preserved
+trace, named by `HARNESS_FILE_OBSERVATION_REPLAY_TRACE`:
 
 ```sh
+cargo test --locked --all-features --lib -- --ignored --skip replay_preserved
 cargo test --all-features --test tui -- --ignored
 cargo test --all-features --test termination -- --ignored
 cargo test --all-features --test microgentic_cli -- --ignored

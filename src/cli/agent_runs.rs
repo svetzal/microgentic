@@ -22,8 +22,11 @@ fn section() -> String {
 /// beside the workspace's configuration file.
 fn install_reviewer(workspace: &Workspace) -> PathBuf {
     let path = workspace.base.join("agents").join("careful-reviewer.md");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, REVIEWER).unwrap();
+    workspace
+        .files
+        .create_dir_all(path.parent().unwrap())
+        .unwrap();
+    workspace.files.write(&path, REVIEWER).unwrap();
     path
 }
 
@@ -156,20 +159,22 @@ fn delegation_receives_the_body_and_the_coordinator_a_note(wire: Wire) {
     };
     let coordinator_trace = path(&summary["trace_file"]);
     assert_eq!(
-        trace_payloads(&coordinator_trace, "context.agent.loaded"),
+        workspace.trace_payloads(&coordinator_trace, "context.agent.loaded"),
         [expected("subagent_note")]
     );
-    let started = trace_payloads(
+    let started = workspace.trace_payloads(
         &coordinator_trace,
         crate::runtime_events::SUBAGENT_TASK_STARTED,
     );
-    let subagent_trace = std::fs::read_dir(path(&started[0]["trace_dir"]))
+    let subagent_trace = workspace
+        .files
+        .read_dir(path(&started[0]["trace_dir"]))
         .unwrap()
-        .map(|entry| entry.unwrap().path())
+        .into_iter()
         .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
         .expect("the subagent trace");
     assert_eq!(
-        trace_payloads(&subagent_trace, "context.agent.loaded"),
+        workspace.trace_payloads(&subagent_trace, "context.agent.loaded"),
         [expected("full_section")]
     );
     assert_eq!(
@@ -193,7 +198,10 @@ fn a_path_works_without_project_guidance_and_without_frontmatter() {
     let workspace = Workspace::new();
     workspace.write("AGENTS.md", "ROOT-RULE: keep changes small.\n");
     let file = workspace.base.join("plain-reviewer.md");
-    std::fs::write(&file, "Check every claim against the code.\n").unwrap();
+    workspace
+        .files
+        .write(&file, "Check every claim against the code.\n")
+        .unwrap();
     let provider = delegation(Wire::Omlx);
     let output = execute(
         microgentic(),
@@ -234,7 +242,10 @@ fn the_conversation_worker_gets_the_whole_body() {
     let workspace = Workspace::new();
     let file = install_reviewer(&workspace);
     let session = workspace.base.join("session").join("conversation.json");
-    std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+    workspace
+        .files
+        .create_dir_all(session.parent().unwrap())
+        .unwrap();
     let args = |agent: Option<&Path>| {
         let mut args = vec![
             "conversation-worker".to_owned(),
@@ -260,7 +271,7 @@ fn the_conversation_worker_gets_the_whole_body() {
             .status
             .success()
     );
-    std::fs::remove_file(&session).unwrap();
+    workspace.files.remove_file(&session).unwrap();
     let worker = ScriptedGateway::replying(Wire::Omlx, vec![content("Hello.")]);
     let agent_args = args(Some(&file));
     let agent_args: Vec<&str> = agent_args.iter().map(String::as_str).collect();
@@ -279,7 +290,10 @@ fn the_conversation_worker_gets_the_whole_body() {
 fn rejected(args: &[&str], binary: &str) -> String {
     let workspace = Workspace::new();
     install_reviewer(&workspace);
-    std::fs::write(workspace.base.join("task.md"), "Do the task.\n").unwrap();
+    workspace
+        .files
+        .write(workspace.base.join("task.md"), "Do the task.\n")
+        .unwrap();
     let provider = ScriptedGateway::replying(Wire::Omlx, vec![content("DONE")]);
     let error = execute_input_result(binary, args, &provider, &workspace, b"")
         .err()
@@ -419,12 +433,17 @@ fn unknown_names_and_missing_files_stop_before_the_run() {
 fn an_agent_file_over_its_budget_stops_before_any_request() {
     let workspace = Workspace::new();
     let file = workspace.base.join("agents").join("verbose.md");
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(
-        &file,
-        format!("---\nname: verbose\n---\n{}", "x".repeat(4_004)),
-    )
-    .unwrap();
+    workspace
+        .files
+        .create_dir_all(file.parent().unwrap())
+        .unwrap();
+    workspace
+        .files
+        .write(
+            &file,
+            format!("---\nname: verbose\n---\n{}", "x".repeat(4_004)),
+        )
+        .unwrap();
     let provider = ScriptedGateway::replying(Wire::Omlx, vec![content("Hi.")]);
     let error = execute_input_result(
         microgentic(),
@@ -499,31 +518,17 @@ fn the_conversation_reports_a_bad_agent_before_it_opens() {
     let workspace = Workspace::new();
     install_reviewer(&workspace);
     let missing = workspace.base.join("missing.md").display().to_string();
-    let matches = super::command_definition()
-        .try_get_matches_from([
-            "microgentic",
-            "--config",
-            workspace.config.to_str().unwrap(),
-            "--agent",
-            &missing,
-        ])
-        .unwrap();
-    let cli = <super::Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     // The agent file is read before the terminal check, so this error, not
     // "interactive mode needs a terminal", reaches the user.
-    let error = runtime
-        .block_on(super::dispatch_cli(
-            cli,
-            false,
-            false,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        ))
-        .unwrap_err();
+    let error = execute_input_result(
+        microgentic(),
+        &["--agent", &missing],
+        &ScriptedGateway::replying(Wire::Omlx, vec![]),
+        &workspace,
+        b"",
+    )
+    .err()
+    .expect("the conversation is refused");
     assert_eq!(
         format!("{error:#}"),
         format!("usage error: agent file {missing} does not exist")

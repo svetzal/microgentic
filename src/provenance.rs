@@ -116,6 +116,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "integration: git and this repository's checkout"]
     fn captures_a_deterministic_note_for_the_current_checkout() {
         let state = capture();
         // This repository is a git checkout, so git metadata should resolve.

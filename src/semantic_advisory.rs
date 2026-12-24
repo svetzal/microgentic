@@ -300,8 +300,7 @@ mod tests {
             complete_json_calls: Mutex::new(0),
             requests: Mutex::new(Vec::new()),
         };
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(temp.path()).unwrap();
+        let trace = TraceRecorder::in_memory();
         let messages = [LlmMessage::user("Assess the proposal.")];
         let schema = json!({"type":"object", "properties":{"accepted":{"type":"boolean"}}, "required":["accepted"], "additionalProperties":false});
         let response = request_semantic_advisory(
@@ -333,8 +332,7 @@ mod tests {
 
     #[tokio::test]
     async fn advisory_is_structured_isolated_and_traceable() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(temp.path()).unwrap();
+        let trace = TraceRecorder::in_memory();
         let gateway = ProposalGateway {
             proposal: json!({"classification": "relevant"}),
             complete_json_calls: Mutex::new(0),
@@ -361,7 +359,7 @@ mod tests {
 
         assert_eq!(response.raw_proposal["classification"], "relevant");
         assert_eq!(*gateway.complete_json_calls.lock().unwrap(), 1);
-        let events = std::fs::read_to_string(trace.path()).unwrap();
+        let events = trace.recorded_jsonl();
         assert!(events.contains("semantic_advisory.requested"));
         assert!(events.contains("\"authority\":\"proposal_only\""));
         assert!(events.contains("\"tools_available\":false"));
@@ -369,8 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn advisory_rejects_oversized_input_before_calling_provider() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = TraceRecorder::create(temp.path()).unwrap();
+        let trace = TraceRecorder::in_memory();
         let gateway = ProposalGateway {
             proposal: json!({"classification": "relevant"}),
             complete_json_calls: Mutex::new(0),
@@ -397,7 +394,7 @@ mod tests {
 
         assert!(error.to_string().contains("max_input_chars"));
         assert_eq!(*gateway.complete_json_calls.lock().unwrap(), 0);
-        let events = std::fs::read_to_string(trace.path()).unwrap();
+        let events = trace.recorded_jsonl();
         assert!(events.contains("semantic_advisory.rejected"));
         assert!(!events.contains("semantic_advisory.requested"));
     }

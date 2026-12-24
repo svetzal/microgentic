@@ -627,9 +627,8 @@ mod tests {
         // Regression test for the resolve-contract CLI failure: resolving an
         // explicit contract that declares read/write scope must produce a
         // ResolvedRunContract that serde_json can actually serialize.
-        let json = std::fs::read_to_string("fixtures/contracts/explicit/rust-cargo-task.json")
-            .expect("fixture present");
-        let resolved = resolve_explicit_contract(&json, Budgets::default()).unwrap();
+        let json = include_str!("../fixtures/contracts/explicit/rust-cargo-task.json");
+        let resolved = resolve_explicit_contract(json, Budgets::default()).unwrap();
         let serialized = serde_json::to_string(&resolved);
         assert!(
             serialized.is_ok(),
@@ -820,58 +819,81 @@ mod tests {
         );
     }
 
+    /// Committed contract fixtures with their text, read when the tests are
+    /// compiled so the tests read no files. List a new fixture here.
+    macro_rules! fixtures {
+        ($directory:literal: $($name:literal),+ $(,)?) => {
+            &[$(($name, include_str!(concat!("../fixtures/contracts/", $directory, "/", $name)))),+]
+        };
+    }
+
+    const VALID_CONTRACTS: &[(&str, &str)] = fixtures![
+        "explicit":
+        "arbitrary_declared_probe.json",
+        "full-custom-contract.json",
+        "ruby-make-test-task.json",
+        "rust-cargo-task.json",
+        "text-transform-brief.json",
+    ];
+
+    const INVALID_CONTRACTS: &[(&str, &str)] = fixtures![
+        "invalid":
+        "assertion_absolute_path.json",
+        "assertion_outside_scope.json",
+        "assertion_parent_escape.json",
+        "duplicate_probe_id.json",
+        "empty_probe_id.json",
+        "inconsistent_artifact_invalidation_reference.json",
+        "invalid_terminal_token.json",
+        "malformed_budget.json",
+        "masks_failure_command.json",
+        "probe_command_and_assertion.json",
+        "scope_escape.json",
+    ];
+
+    /// Each legacy task with the resolved contract committed for it.
+    macro_rules! legacy_tasks {
+        ($($name:literal),+ $(,)?) => {
+            &[$((
+                $name,
+                include_str!(concat!("../fixtures/contracts/legacy/", $name, "/task.md")),
+                include_str!(concat!("../fixtures/contracts/snapshots/", $name, ".json")),
+            )),+]
+        };
+    }
+
+    const LEGACY_TASKS: &[(&str, &str, &str)] = legacy_tasks![
+        "01-rust-binary-search-tree",
+        "02-python-expression-parser",
+        "03-go-shortest-path",
+        "04-javascript-topological-sort",
+        "05-ruby-ini-parser",
+    ];
+
     #[test]
     fn fixture_files_resolve_and_fail_as_expected() {
-        let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/contracts");
-
-        for entry in std::fs::read_dir(fixtures_dir.join("explicit")).unwrap() {
-            let path = entry.unwrap().path();
-            let json = std::fs::read_to_string(&path).unwrap();
-            explicit(&json).unwrap_or_else(|error| {
-                panic!("expected {} to resolve, got {error}", path.display())
-            });
+        for (name, json) in VALID_CONTRACTS {
+            explicit(json)
+                .unwrap_or_else(|error| panic!("expected {name} to resolve, got {error}"));
         }
-
-        for entry in std::fs::read_dir(fixtures_dir.join("invalid")).unwrap() {
-            let path = entry.unwrap().path();
-            let json = std::fs::read_to_string(&path).unwrap();
-            let result = explicit(&json);
+        for (name, json) in INVALID_CONTRACTS {
             assert!(
-                result.is_err(),
-                "expected {} to fail validation",
-                path.display()
+                explicit(json).is_err(),
+                "expected {name} to fail validation"
             );
         }
     }
 
     #[test]
     fn legacy_task_fixtures_match_committed_snapshots() {
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let legacy_dir = repo_root.join("fixtures/contracts/legacy");
-        let snapshots_dir = repo_root.join("fixtures/contracts/snapshots");
-
-        let mut task_dirs = std::fs::read_dir(&legacy_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.is_dir())
-            .collect::<Vec<_>>();
-        task_dirs.sort();
-        assert!(!task_dirs.is_empty(), "expected legacy task fixtures");
-
-        for task_dir in task_dirs {
-            let task_name = task_dir.file_name().unwrap().to_str().unwrap();
-            let goal_text = std::fs::read_to_string(task_dir.join("task.md")).unwrap();
-            let resolved_once = legacy(&goal_text);
-            let resolved_twice = legacy(&goal_text);
+        for (task_name, goal_text, snapshot_text) in LEGACY_TASKS {
+            let resolved_once = legacy(goal_text);
+            let resolved_twice = legacy(goal_text);
             assert_eq!(
                 resolved_once, resolved_twice,
                 "{task_name}: not deterministic"
             );
-
-            let snapshot_path = snapshots_dir.join(format!("{task_name}.json"));
-            let snapshot_text = std::fs::read_to_string(&snapshot_path)
-                .unwrap_or_else(|error| panic!("reading {}: {error}", snapshot_path.display()));
-            let snapshot: ResolvedRunContract = serde_json::from_str(&snapshot_text).unwrap();
+            let snapshot: ResolvedRunContract = serde_json::from_str(snapshot_text).unwrap();
             assert_eq!(resolved_once, snapshot, "{task_name}: snapshot drifted");
         }
     }
@@ -908,18 +930,11 @@ mod tests {
 
     #[test]
     fn text_transform_contract_matches_snapshot_and_has_no_command_probe() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let supplied = std::fs::read_to_string(
-            root.join("fixtures/contracts/explicit/text-transform-brief.json"),
-        )
-        .unwrap();
-        let resolved = explicit(&supplied).unwrap();
-        let snapshot: ResolvedRunContract = serde_json::from_str(
-            &std::fs::read_to_string(
-                root.join("fixtures/contracts/snapshots/text-transform-brief.json"),
-            )
-            .unwrap(),
-        )
+        let supplied = include_str!("../fixtures/contracts/explicit/text-transform-brief.json");
+        let resolved = explicit(supplied).unwrap();
+        let snapshot: ResolvedRunContract = serde_json::from_str(include_str!(
+            "../fixtures/contracts/snapshots/text-transform-brief.json"
+        ))
         .unwrap();
         assert_eq!(resolved, snapshot);
         assert_eq!(resolved.profile.id, "text_transform");
@@ -937,13 +952,11 @@ mod tests {
             "assertion_parent_escape.json",
             "assertion_outside_scope.json",
         ] {
-            let json = std::fs::read_to_string(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("fixtures/contracts/invalid")
-                    .join(fixture),
-            )
-            .unwrap();
-            assert!(explicit(&json).is_err(), "{fixture} unexpectedly resolved");
+            let (_, json) = INVALID_CONTRACTS
+                .iter()
+                .find(|(name, _)| *name == fixture)
+                .expect("the fixture is listed above");
+            assert!(explicit(json).is_err(), "{fixture} unexpectedly resolved");
         }
     }
 }

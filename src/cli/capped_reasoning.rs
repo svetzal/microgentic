@@ -6,11 +6,13 @@ use mojentic::llm::gateway::StreamChunk;
 fn capped_partial_reasoning_is_not_retained_as_completed_native_history() {
     const SENTINEL: &str = "PARTIAL_REASONING_SENTINEL";
     let workspace = Workspace::new();
-    std::fs::write(
-        workspace.base.join("task.md"),
-        "Inspect the workspace if needed, then finish with DONE.\n",
-    )
-    .unwrap();
+    workspace
+        .files
+        .write(
+            workspace.base.join("task.md"),
+            "Inspect the workspace if needed, then finish with DONE.\n",
+        )
+        .unwrap();
     let gateway = ScriptedGateway::turns(
         Wire::Omlx,
         vec![
@@ -50,7 +52,10 @@ fn capped_partial_reasoning_is_not_retained_as_completed_native_history() {
         "partial reasoning must not enter the complete second gateway request: {}",
         requests[1]
     );
-    let trace = std::fs::read_to_string(summary["trace_file"].as_str().unwrap()).unwrap();
+    let trace = workspace
+        .files
+        .read_to_string(summary["trace_file"].as_str().unwrap())
+        .unwrap();
     assert!(trace.contains(SENTINEL));
     assert!(trace.contains("llm.thinking_only_stream.action_transitioned"));
 }

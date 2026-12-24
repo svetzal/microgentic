@@ -16,9 +16,12 @@ fn output_limit_uses_saved_default_with_explicit_override_both_providers() {
         let workspace = Workspace::new();
         workspace.configure(wire.name(), "test-model", None);
         let mut prefs: Value =
-            serde_json::from_slice(&std::fs::read(&workspace.config).unwrap()).unwrap();
+            serde_json::from_slice(&workspace.files.read(&workspace.config).unwrap()).unwrap();
         prefs["max_tokens"] = json!(32768);
-        std::fs::write(&workspace.config, prefs.to_string()).unwrap();
+        workspace
+            .files
+            .write(&workspace.config, prefs.to_string())
+            .unwrap();
         for explicit in [None, Some("8192")] {
             let provider = ScriptedGateway::replying(wire, vec![content("Ready.")]);
             let mut args = vec!["run", "--prompt", "Hello.", "--json"];
@@ -68,7 +71,8 @@ fn everyday_interaction_limit_is_one_hundred_unless_config_or_flag_says_otherwis
         &workspace,
     );
     assert!(setup.status.success(), "{}", stderr(&setup));
-    let saved: Value = serde_json::from_slice(&std::fs::read(&workspace.config).unwrap()).unwrap();
+    let saved: Value =
+        serde_json::from_slice(&workspace.files.read(&workspace.config).unwrap()).unwrap();
     assert_eq!(saved["max_model_interactions"], 40);
     assert_eq!(everyday(&[]), 40, "config.json value");
     assert_eq!(
@@ -84,7 +88,10 @@ fn everyday_interaction_limit_is_one_hundred_unless_config_or_flag_says_otherwis
 
     // Research runs and benchmark mode keep the historical limit and never
     // read config.json.
-    std::fs::write(workspace.base.join("task.md"), "Finish.").unwrap();
+    workspace
+        .files
+        .write(workspace.base.join("task.md"), "Finish.")
+        .unwrap();
     let provider = ScriptedGateway::replying(Wire::Omlx, vec![content("DONE")]);
     let experiment = workspace.base.display().to_string();
     let research = run_json(
@@ -287,7 +294,8 @@ fn calculate(wire: Wire) {
             ),
         ]
     );
-    let results: Vec<Value> = trace_payloads(&trace_of(&summary), "llm.context_assembly.appended")
+    let results: Vec<Value> = workspace
+        .trace_payloads(&trace_of(&summary), "llm.context_assembly.appended")
         .into_iter()
         .filter(|payload| payload["component"] == "tool_result")
         .map(|payload| payload["ok"].clone())
@@ -297,18 +305,20 @@ fn calculate(wire: Wire) {
     // Benchmark runs keep their exact tool set.
     let experiment = &workspace.base;
     let contract = workspace.base.join("contract.json");
-    std::fs::write(
-        &contract,
-        json!({
-            "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
-            "guidance": "Finish.",
-            "read_scope": ["./**"],
-            "write_scope": ["./**"],
-            "probes": [],
-        })
-        .to_string(),
-    )
-    .expect("writing the contract");
+    workspace
+        .files
+        .write(
+            &contract,
+            json!({
+                "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
+                "guidance": "Finish.",
+                "read_scope": ["./**"],
+                "write_scope": ["./**"],
+                "probes": [],
+            })
+            .to_string(),
+        )
+        .expect("writing the contract");
     let provider = ScriptedGateway::replying(wire, vec![content("DONE")]);
     let traces = workspace.base.join("bench-traces");
     let output = execute_input(
@@ -360,12 +370,18 @@ fn project_guidance_reaches_everyday_runs_and_conversations_ollama() {
 fn project_guidance(wire: Wire) {
     let workspace = Workspace::new();
     let root = &workspace.project;
-    std::fs::create_dir_all(root.join(".git")).expect("a repository marker");
+    workspace
+        .files
+        .create_dir_all(root.join(".git"))
+        .expect("a repository marker");
     workspace.write("AGENTS.md", "ROOT-RULE: run tests with make check.\n");
     workspace.write("sub/AGENTS.md", "SUB-RULE: in sub, answer in French.\n");
     workspace.write("sub/notes.txt", "notes\n");
     let user_guidance = workspace.config.with_file_name("AGENTS.md");
-    std::fs::write(&user_guidance, "USER-RULE: be brief.\n").unwrap();
+    workspace
+        .files
+        .write(&user_guidance, "USER-RULE: be brief.\n")
+        .unwrap();
     let run_args = |extra: &[&'static str]| -> Vec<String> {
         let mut args: Vec<String> = [
             "run",
@@ -433,7 +449,7 @@ fn project_guidance(wire: Wire) {
         "nested guidance was injected twice"
     );
     let trace = trace_of(&summary);
-    let discovered = trace_payloads(&trace, "context.guidance.discovered");
+    let discovered = workspace.trace_payloads(&trace, "context.guidance.discovered");
     assert_eq!(discovered.len(), 1, "guidance is discovered once per run");
     let candidates = discovered[0]["candidates"].as_array().expect("candidates");
     let statuses: std::collections::BTreeMap<String, String> = candidates
@@ -461,13 +477,16 @@ fn project_guidance(wire: Wire) {
             .is_some_and(|hash| hash.len() == 64)
     }));
     assert_eq!(
-        trace_payloads(&trace, "context.guidance.nested_injected").len(),
+        workspace
+            .trace_payloads(&trace, "context.guidance.nested_injected")
+            .len(),
         1,
         "the nested file was injected once"
     );
     // Residency: root guidance at the start, nested guidance on delivery,
     // and the second read under sub/ references it.
-    let activated: Vec<(String, String)> = trace_payloads(&trace, "context.residency.activated")
+    let activated: Vec<(String, String)> = workspace
+        .trace_payloads(&trace, "context.residency.activated")
         .iter()
         .map(|event| {
             (
@@ -490,12 +509,12 @@ fn project_guidance(wire: Wire) {
             ),
         ]
     );
-    let referenced = trace_payloads(&trace, "context.residency.referenced");
+    let referenced = workspace.trace_payloads(&trace, "context.residency.referenced");
     assert_eq!(referenced.len(), 1, "{referenced:?}");
     assert_eq!(referenced[0]["item"], "guidance:sub/AGENTS.md");
     assert_eq!(referenced[0]["via"], "tool_call");
     assert_eq!(referenced[0]["path"], "sub/notes.txt");
-    let ledgers = trace_payloads(&trace, "llm.context_assembly.ledger");
+    let ledgers = workspace.trace_payloads(&trace, "llm.context_assembly.ledger");
     let last = ledgers.last().unwrap();
     let item = |id: &str| {
         last["residency"]
@@ -526,15 +545,23 @@ fn project_guidance(wire: Wire) {
     assert_eq!(plain_requests.len(), 1, "a plain reply ends the run");
     assert!(!plain_requests[0].to_string().contains("Project guidance"));
     assert_eq!(plain_requests[0]["tools"], requests[0]["tools"]);
-    assert!(!trace_records(&trace_of(&summary)).iter().any(|record| {
-        record["kind"]
-            .as_str()
-            .is_some_and(|kind| kind.starts_with("context.guidance"))
-    }));
+    assert!(
+        !workspace
+            .trace_records(&trace_of(&summary))
+            .iter()
+            .any(|record| {
+                record["kind"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("context.guidance"))
+            })
+    );
 
     // The conversation worker reads guidance too, and notices changes between exchanges.
     let session = workspace.base.join("session").join("conversation.json");
-    std::fs::create_dir_all(session.parent().unwrap()).expect("session directory");
+    workspace
+        .files
+        .create_dir_all(session.parent().unwrap())
+        .expect("session directory");
     let worker = ScriptedGateway::replying(wire, vec![content("Hello.")]);
     for prompt in ["Hi.", "Again."] {
         let output = execute_input(
@@ -575,7 +602,7 @@ fn project_guidance(wire: Wire) {
             .iter()
             .any(|message| message["role"] == "assistant" && message["content"] == "Hello.")
     );
-    let saved: Value = serde_json::from_slice(&std::fs::read(&session).unwrap()).unwrap();
+    let saved: Value = serde_json::from_slice(&workspace.files.read(&session).unwrap()).unwrap();
     assert!(
         saved["messages"]
             .as_array()
@@ -768,7 +795,11 @@ fn review(wire: Wire) {
         !requests[0].to_string().contains("adapter-owned"),
         "a shell fence became a declared probe"
     );
-    assert!(!workspace.project.join("SHOULD_NOT_EXIST").exists());
+    assert!(
+        !workspace
+            .files
+            .exists(workspace.project.join("SHOULD_NOT_EXIST"))
+    );
 }
 
 #[test]
@@ -875,7 +906,8 @@ fn discovered_window(wire: Wire) {
     let after = everyday_json(&known, &workspace, "Hello!");
 
     let resolved = |summary: &Value| {
-        trace_payloads(&trace_of(summary), "context.window.resolved")
+        workspace
+            .trace_payloads(&trace_of(summary), "context.window.resolved")
             .pop()
             .expect("the window is traced")
     };
@@ -911,7 +943,9 @@ fn discovered_window(wire: Wire) {
             .contains("does not advertise"),
         "{fallback}"
     );
-    let ledger = trace_payloads(&trace_of(&after), "llm.context_assembly.ledger").remove(0);
+    let ledger = workspace
+        .trace_payloads(&trace_of(&after), "llm.context_assembly.ledger")
+        .remove(0);
     assert_eq!(ledger["known_window"]["tokens"], known_tokens);
     assert_eq!(ledger["known_window"]["pressure_band"], "green");
     assert!(
@@ -927,7 +961,9 @@ fn discovered_window(wire: Wire) {
     assert_eq!(request["temperature"], 1.0);
     assert_eq!(user_messages(request), ["Hello!"]);
     assert!(!request["tools"].as_array().unwrap().is_empty());
-    let response = trace_payloads(&trace_of(&after), "llm.context_assembly.response").remove(0);
+    let response = workspace
+        .trace_payloads(&trace_of(&after), "llm.context_assembly.response")
+        .remove(0);
     assert_eq!(response["first_token_kind"], "content");
     assert_eq!(response["time_to_first_token_ms"], 12);
     assert_eq!(response["request_duration_ms"], 34);
@@ -964,7 +1000,8 @@ fn an_ollama_num_ctx_parameter_is_the_discovered_window() {
     let workspace = Workspace::new();
     let resolved = |provider: &ScriptedGateway| {
         let summary = everyday_json(provider, &workspace, "Hello!");
-        trace_payloads(&trace_of(&summary), "context.window.resolved")
+        workspace
+            .trace_payloads(&trace_of(&summary), "context.window.resolved")
             .pop()
             .expect("the window is traced")
     };
@@ -994,19 +1031,21 @@ fn residency_settings_come_from_flags_then_config_then_defaults() {
     let workspace = Workspace::new();
     let provider = ScriptedGateway::replying(Wire::Omlx, vec![content("Hello.")]);
     let config = workspace.base.join("settings.json");
-    std::fs::write(
-        &config,
-        json!({
-            "schema_version": "microgentic_config.v1",
-            "provider": "omlx",
-            "model": "test-model",
-            "reasoning_effort": null,
-            "standing_context_limit": 0.1,
-            "guidance_fraction": 0.25,
-        })
-        .to_string(),
-    )
-    .unwrap();
+    workspace
+        .files
+        .write(
+            &config,
+            json!({
+                "schema_version": "microgentic_config.v1",
+                "provider": "omlx",
+                "model": "test-model",
+                "reasoning_effort": null,
+                "standing_context_limit": 0.1,
+                "guidance_fraction": 0.25,
+            })
+            .to_string(),
+        )
+        .unwrap();
     let run = |config: &std::path::Path, flags: &[&str]| -> Value {
         let config = config.display().to_string();
         let mut args = vec![
@@ -1022,8 +1061,10 @@ fn residency_settings_come_from_flags_then_config_then_defaults() {
         assert!(output.status.success(), "{}", stderr(&output));
         let summary: Value = summary(&output);
         let trace = trace_of(&summary);
-        let ledger = trace_payloads(&trace, "llm.context_assembly.ledger").remove(0);
-        let recorded = trace_payloads(&trace, "context.residency.settings");
+        let ledger = workspace
+            .trace_payloads(&trace, "llm.context_assembly.ledger")
+            .remove(0);
+        let recorded = workspace.trace_payloads(&trace, "context.residency.settings");
         // Explicit settings, from a flag or the configuration, are also
         // recorded once before the first ledger.
         let explicit =
@@ -1052,35 +1093,41 @@ fn residency_settings_come_from_flags_then_config_then_defaults() {
 #[test]
 fn benchmark_runs_record_explicit_residency_settings_only() {
     let workspace = Workspace::new();
-    std::fs::write(
-        &workspace.config,
-        json!({
-            "schema_version": "microgentic_config.v1",
-            "provider": "ollama", "model": "personal-model",
-            "standing_context_limit": 0.7, "guidance_fraction": 0.6,
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        workspace.config.with_file_name("AGENTS.md"),
-        "PERSONAL-GUIDANCE",
-    )
-    .unwrap();
+    workspace
+        .files
+        .write(
+            &workspace.config,
+            json!({
+                "schema_version": "microgentic_config.v1",
+                "provider": "ollama", "model": "personal-model",
+                "standing_context_limit": 0.7, "guidance_fraction": 0.6,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    workspace
+        .files
+        .write(
+            workspace.config.with_file_name("AGENTS.md"),
+            "PERSONAL-GUIDANCE",
+        )
+        .unwrap();
     workspace.write("AGENTS.md", "PROJECT-GUIDANCE");
     let contract = workspace.base.join("contract.json");
-    std::fs::write(
-        &contract,
-        json!({
-            "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
-            "guidance": "Finish.",
-            "read_scope": ["./**"],
-            "write_scope": ["./**"],
-            "probes": [],
-        })
-        .to_string(),
-    )
-    .unwrap();
+    workspace
+        .files
+        .write(
+            &contract,
+            json!({
+                "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
+                "guidance": "Finish.",
+                "read_scope": ["./**"],
+                "write_scope": ["./**"],
+                "probes": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
     for (flags, recorded) in [
         (&[][..], None),
         (
@@ -1089,10 +1136,9 @@ fn benchmark_runs_record_explicit_residency_settings_only() {
         ),
     ] {
         let provider = ScriptedGateway::replying(Wire::Omlx, vec![content("DONE")]);
-        let traces = tempfile::tempdir().unwrap();
         let experiment = workspace.base.display().to_string();
         let contract = contract.display().to_string();
-        let trace_dir = traces.path().display().to_string();
+        let trace_dir = workspace.base.join("bench-traces").display().to_string();
         let dir = workspace.project.display().to_string();
         let mut args = vec![
             "benchmark",
@@ -1124,7 +1170,9 @@ fn benchmark_runs_record_explicit_residency_settings_only() {
         let summary: Value = summary(&output);
         let trace = trace_of(&summary);
         assert_eq!(
-            trace_payloads(&trace, "context.residency.settings").pop(),
+            workspace
+                .trace_payloads(&trace, "context.residency.settings")
+                .pop(),
             recorded
         );
         let requests = provider.requests();
@@ -1137,7 +1185,9 @@ fn benchmark_runs_record_explicit_residency_settings_only() {
             assert_ne!(request["model"], "personal-model");
             assert!(!tool_names(request).contains(&"calculate".into()));
         }
-        let ledger = trace_payloads(&trace, "llm.context_assembly.ledger").remove(0);
+        let ledger = workspace
+            .trace_payloads(&trace, "llm.context_assembly.ledger")
+            .remove(0);
         assert!(ledger.get("residency_settings").is_none());
         assert!(ledger.get("residency").is_none());
         assert!(

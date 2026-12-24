@@ -14,6 +14,7 @@
 //! Guidance is text in the model's context. It never changes the tool set,
 //! permissions, validation authority, or stop policy: those are decided
 //! before and without it.
+use crate::project_io::{FileKind, ProjectFiles, RunIo};
 use crate::sha256::sha256_hex;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -122,10 +123,14 @@ pub fn budget_for(window_tokens: Option<usize>, fraction: f64) -> usize {
 
 /// Find and read guidance. Unreadable files are excluded, never fatal.
 pub fn discover(sources: &Sources) -> Discovery {
+    discover_in(RunIo::current().files(), sources)
+}
+
+pub(crate) fn discover_in(files: &dyn ProjectFiles, sources: &Sources) -> Discovery {
     let project = sources.project;
     let mut raw: Vec<Found> = Vec::new();
     if let Some(user_file) = sources.user_file
-        && user_file.is_file()
+        && files.is_file(user_file)
     {
         let shown = match sources
             .home
@@ -134,7 +139,7 @@ pub fn discover(sources: &Sources) -> Discovery {
             Some(rest) => format!("~/{}", rest.display()),
             None => user_file.display().to_string(),
         };
-        let (text, sha256, bytes) = read(user_file);
+        let (text, sha256, bytes) = read(files, user_file);
         raw.push(Found {
             shown,
             scope: Scope::User,
@@ -143,18 +148,18 @@ pub fn discover(sources: &Sources) -> Discovery {
             bytes,
         });
     }
-    let chain = directory_chain(project, sources.home);
+    let chain = directory_chain(files, project, sources.home);
     let top = chain.len().saturating_sub(1);
     for (index, directory) in chain.iter().enumerate().rev() {
-        let Some(file) = guidance_file_in(directory) else {
+        let Some(file) = guidance_file_in(files, directory) else {
             continue;
         };
-        let (text, sha256, bytes) = read(&file);
+        let (text, sha256, bytes) = read(files, &file);
         raw.push(Found {
             shown: relative_to(project, &file),
             scope: Scope::Directory {
                 levels_up: index,
-                repository_root: index == top && is_repository_root(directory),
+                repository_root: index == top && is_repository_root(files, directory),
             },
             text,
             sha256,
@@ -162,14 +167,15 @@ pub fn discover(sources: &Sources) -> Discovery {
         });
     }
     let budget_tokens = sources.budget_tokens;
-    let files = allocate(raw, budget_tokens);
+    let included = allocate(raw, budget_tokens);
     let nested = nested_files(
+        files,
         project,
         chain.last().map(PathBuf::as_path).unwrap_or(project),
     )
     .into_iter()
     .map(|(directory, file)| {
-        let (text, sha, bytes) = read(&file);
+        let (text, sha, bytes) = read(files, &file);
         let per_file = per_file_chars(budget_tokens);
         let (text, status) = match text {
             Ok(text) => (
@@ -189,7 +195,7 @@ pub fn discover(sources: &Sources) -> Discovery {
     })
     .collect();
     Discovery {
-        files,
+        files: included,
         nested,
         budget_tokens,
     }
@@ -198,9 +204,9 @@ pub fn discover(sources: &Sources) -> Discovery {
 /// Directories from the project directory up to its repository root, nearest
 /// first. Outside a repository, or when the root would be above `$HOME`, the
 /// chain stops early: never above the root or `$HOME`.
-fn directory_chain(project: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+fn directory_chain(files: &dyn ProjectFiles, project: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     let mut chain = vec![project.to_path_buf()];
-    if is_repository_root(project) {
+    if is_repository_root(files, project) {
         return chain;
     }
     let mut current = project;
@@ -209,7 +215,7 @@ fn directory_chain(project: &Path, home: Option<&Path>) -> Vec<PathBuf> {
             break;
         }
         chain.push(parent.to_path_buf());
-        if is_repository_root(parent) {
+        if is_repository_root(files, parent) {
             return chain;
         }
         if home.is_some_and(|home| parent == home) {
@@ -221,31 +227,31 @@ fn directory_chain(project: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     vec![project.to_path_buf()]
 }
 
-fn is_repository_root(directory: &Path) -> bool {
-    directory.join(".git").exists()
+fn is_repository_root(files: &dyn ProjectFiles, directory: &Path) -> bool {
+    files.exists(&directory.join(".git"))
 }
 
-fn guidance_file_in(directory: &Path) -> Option<PathBuf> {
+fn guidance_file_in(files: &dyn ProjectFiles, directory: &Path) -> Option<PathBuf> {
     FILE_NAMES
         .iter()
         .map(|name| directory.join(name))
-        .find(|path| path.is_file())
+        .find(|path| files.is_file(path))
 }
 
 /// Read a file: its text (or why not), its sha256, and its size.
-fn read(path: &Path) -> (Result<String, String>, String, u64) {
-    let bytes = match std::fs::metadata(path) {
-        Ok(metadata) if metadata.len() > MAX_READ_BYTES => {
+fn read(files: &dyn ProjectFiles, path: &Path) -> (Result<String, String>, String, u64) {
+    let bytes = match files.metadata(path) {
+        Ok(metadata) if metadata.len > MAX_READ_BYTES => {
             return (
                 Err(format!("larger than {} KiB", MAX_READ_BYTES / 1024)),
                 String::new(),
-                metadata.len(),
+                metadata.len,
             );
         }
-        Ok(metadata) => metadata.len(),
+        Ok(metadata) => metadata.len,
         Err(error) => return (Err(error.to_string()), String::new(), 0),
     };
-    match std::fs::read(path) {
+    match files.read(path) {
         Ok(content) => {
             let sha = sha256_hex(&content);
             let text = match String::from_utf8(content) {
@@ -350,24 +356,17 @@ fn truncate(text: &str, limit: usize, shown: &str) -> (String, Status) {
 
 /// Nested guidance files below the project directory, respecting
 /// `.gitignore`, skipping symbolic links that leave the repository.
-fn nested_files(project: &Path, repository: &Path) -> Vec<(String, PathBuf)> {
-    let walker = ignore::WalkBuilder::new(project)
-        .hidden(true)
-        .follow_links(false)
-        .max_depth(Some(MAX_NESTED_DEPTH))
-        .require_git(false)
-        .build();
+fn nested_files(
+    files: &dyn ProjectFiles,
+    project: &Path,
+    repository: &Path,
+) -> Vec<(String, PathBuf)> {
     let mut by_directory: std::collections::BTreeMap<PathBuf, PathBuf> = Default::default();
-    for entry in walker.flatten() {
-        let path = entry.path();
+    for (path, kind) in files.walk_visible(project, MAX_NESTED_DEPTH) {
         let Some(directory) = path.parent() else {
             continue;
         };
-        if directory == project
-            || !entry
-                .file_type()
-                .is_some_and(|kind| kind.is_file() || kind.is_symlink())
-        {
+        if directory == project || !matches!(kind, FileKind::File | FileKind::Symlink) {
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -376,8 +375,10 @@ fn nested_files(project: &Path, repository: &Path) -> Vec<(String, PathBuf)> {
         if !FILE_NAMES.contains(&name) {
             continue;
         }
-        if entry.path_is_symlink()
-            && !std::fs::canonicalize(path).is_ok_and(|target| target.starts_with(repository))
+        if kind == FileKind::Symlink
+            && !files
+                .canonicalize(&path)
+                .is_ok_and(|target| target.starts_with(repository))
         {
             continue;
         }
@@ -601,34 +602,49 @@ pub fn nested_message(file: &GuidanceFile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_io::memory::MemoryProject;
 
     struct Tree {
-        _dir: tempfile::TempDir,
+        files: MemoryProject,
         root: PathBuf,
     }
 
     fn tree(files: &[(&str, &str)]) -> Tree {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let project = MemoryProject::new();
+        let root = project.path().to_owned();
         for (path, text) in files {
             let full = root.join(path);
-            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            project.create_dir_all(full.parent().unwrap()).unwrap();
             if path.ends_with('/') {
-                std::fs::create_dir_all(&full).unwrap();
+                project.create_dir_all(&full).unwrap();
             } else {
-                std::fs::write(full, text).unwrap();
+                project.write(full, text).unwrap();
             }
         }
-        Tree { _dir: dir, root }
+        Tree {
+            files: project,
+            root,
+        }
     }
 
-    fn run(project: &Path, home: Option<&Path>, user: Option<&Path>, budget: usize) -> Discovery {
-        discover(&Sources {
-            project,
-            home,
-            user_file: user,
-            budget_tokens: budget,
-        })
+    impl Tree {
+        fn run(
+            &self,
+            project: &Path,
+            home: Option<&Path>,
+            user_file: Option<&Path>,
+            budget_tokens: usize,
+        ) -> Discovery {
+            discover_in(
+                &self.files,
+                &Sources {
+                    project,
+                    home,
+                    user_file,
+                    budget_tokens,
+                },
+            )
+        }
     }
 
     fn shown(files: &[GuidanceFile]) -> Vec<&str> {
@@ -645,7 +661,7 @@ mod tests {
             ("outside/repo/app/web/CLAUDE.md", "web rules"),
         ]);
         let project = tree.root.join("outside/repo/app/web");
-        let found = run(&project, Some(&tree.root), None, DEFAULT_TOTAL_TOKENS);
+        let found = tree.run(&project, Some(&tree.root), None, DEFAULT_TOTAL_TOKENS);
         assert_eq!(
             shown(&found.files),
             ["../../AGENTS.md", "../AGENTS.md", "CLAUDE.md"]
@@ -676,7 +692,7 @@ mod tests {
             ("parent/AGENTS.md", "parent"),
             ("parent/project/AGENTS.md", "here"),
         ]);
-        let found = run(
+        let found = tree.run(
             &tree.root.join("parent/project"),
             Some(&tree.root),
             None,
@@ -693,7 +709,7 @@ mod tests {
             ("home/AGENTS.md", "home"),
             ("home/project/AGENTS.md", "project"),
         ]);
-        let found = run(
+        let found = tree.run(
             &tree.root.join("home/project"),
             Some(&tree.root.join("home")),
             None,
@@ -710,7 +726,7 @@ mod tests {
             ("AGENTS.md", "agents"),
             ("CLAUDE.md", "claude"),
         ]);
-        let found = run(&tree.root, None, None, 8_000);
+        let found = tree.run(&tree.root, None, None, 8_000);
         assert_eq!(shown(&found.files), ["AGENTS.md"]);
         assert!(system_section(&found).unwrap().contains("agents"));
         assert!(!system_section(&found).unwrap().contains("claude"));
@@ -725,7 +741,7 @@ mod tests {
         ]);
         let home = tree.root.join("home");
         let user = home.join(".config/microgentic/AGENTS.md");
-        let found = run(&home.join("project"), Some(&home), Some(&user), 8_000);
+        let found = tree.run(&home.join("project"), Some(&home), Some(&user), 8_000);
         assert_eq!(
             shown(&found.files),
             ["~/.config/microgentic/AGENTS.md", "AGENTS.md"]
@@ -736,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_guidance_respects_gitignore_and_symlinks() {
+    fn nested_guidance_respects_gitignore() {
         let tree = tree(&[
             (".git/", ""),
             (".gitignore", "target/\n"),
@@ -745,16 +761,7 @@ mod tests {
             ("docs/deep/CLAUDE.md", "deep rules"),
             ("target/AGENTS.md", "ignored"),
         ]);
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("AGENTS.md"), "escaped").unwrap();
-        std::fs::create_dir_all(tree.root.join("linked")).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(
-            outside.path().join("AGENTS.md"),
-            tree.root.join("linked/AGENTS.md"),
-        )
-        .unwrap();
-        let found = run(&tree.root, None, None, 8_000);
+        let found = tree.run(&tree.root, None, None, 8_000);
         assert_eq!(
             shown(&found.nested),
             ["docs/AGENTS.md", "docs/deep/CLAUDE.md"]
@@ -773,6 +780,35 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "integration: real symbolic links"]
+    fn nested_guidance_linked_from_outside_the_repository_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("AGENTS.md"), "escaped").unwrap();
+        for directory in [".git", "docs", "linked"] {
+            std::fs::create_dir(root.join(directory)).unwrap();
+        }
+        std::fs::write(root.join("docs/AGENTS.md"), "docs rules").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("AGENTS.md"),
+            root.join("linked/AGENTS.md"),
+        )
+        .unwrap();
+        let found = discover_in(
+            &crate::project_io::DiskFiles,
+            &Sources {
+                project: &root,
+                home: None,
+                user_file: None,
+                budget_tokens: 8_000,
+            },
+        );
+        assert_eq!(shown(&found.nested), ["docs/AGENTS.md"]);
+    }
+
     #[test]
     fn files_are_truncated_at_the_per_file_and_total_caps() {
         let big = "rule line\n".repeat(2_000);
@@ -783,7 +819,7 @@ mod tests {
             ("app/web/AGENTS.md", &big),
         ]);
         // 1,000 tokens: 4,000 characters in total and 2,000 per file.
-        let found = run(&tree.root.join("app"), None, None, 1_000);
+        let found = tree.run(&tree.root.join("app"), None, None, 1_000);
         assert_eq!(found.files.len(), 2);
         for file in &found.files {
             assert!(
@@ -803,7 +839,7 @@ mod tests {
         assert!(total <= 4_000);
         // With three levels, the most specific two use the whole budget and
         // the most general file is left out.
-        let found = run(&tree.root.join("app/web"), None, None, 250);
+        let found = tree.run(&tree.root.join("app/web"), None, None, 250);
         assert!(matches!(found.files[2].status, Status::Truncated { .. }));
         assert!(matches!(found.files[1].status, Status::Truncated { .. }));
         assert!(
@@ -814,7 +850,7 @@ mod tests {
     #[test]
     fn empty_and_binary_files_are_excluded_with_a_reason() {
         let tree = tree(&[(".git/", ""), ("AGENTS.md", "  \n")]);
-        let found = run(&tree.root, None, None, 8_000);
+        let found = tree.run(&tree.root, None, None, 8_000);
         assert_eq!(
             found.files[0].status,
             Status::Excluded {
@@ -868,7 +904,7 @@ mod tests {
             ("docs/AGENTS.md", "docs rules"),
             ("docsite/x.md", ""),
         ]);
-        let found = run(&tree.root, None, None, 8_000);
+        let found = tree.run(&tree.root, None, None, 8_000);
         let nested = NestedGuidance::new(&found);
         let args = |path: &str| {
             std::collections::HashMap::from([("path".to_owned(), Value::String(path.to_owned()))])

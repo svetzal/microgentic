@@ -8,6 +8,7 @@
 //! use, and its outcome, changes and checks come back as the tool result.
 use crate::agent::{AgentRunConfig, AgentRunSummary};
 use crate::outcome::RunOutcome;
+use crate::project_io::{ProjectFiles, RunIo};
 use crate::trace::TraceRecorder;
 use anyhow::Context;
 use mojentic::llm::LlmGateway;
@@ -161,6 +162,8 @@ pub(crate) fn subagent_config(
 
 /// Everything a `start_task` call needs from the coordinator's run.
 pub(crate) struct Subagent {
+    /// The files, commands and environment the coordinator runs with.
+    pub(crate) io: RunIo,
     /// The coordinator's configuration, from which each subagent's derives.
     pub(crate) coordinator: AgentRunConfig,
     /// The coordinator's resolved context window.
@@ -204,10 +207,13 @@ impl Subagent {
         )?;
         let number = self.started.fetch_add(1, Ordering::SeqCst) + 1;
         let task_dir = self.state_dir.join(format!("task-{number}"));
-        std::fs::create_dir_all(&task_dir)
+        let files = self.io.files();
+        files
+            .create_dir_all(&task_dir)
             .with_context(|| format!("creating task directory {}", task_dir.display()))?;
         let contract_file = task_dir.join("contract.json");
-        std::fs::write(&contract_file, &contract_text)
+        files
+            .write(&contract_file, contract_text.as_bytes())
             .with_context(|| format!("writing {}", contract_file.display()))?;
         let config = subagent_config(
             &self.coordinator,
@@ -232,6 +238,7 @@ impl Subagent {
         // Streamed model text may have left standard error mid-line.
         crate::trace::end_open_stderr_line();
         let result = crate::agent::run_subagent(
+            self.io.clone(),
             config,
             self.gateway.as_ref(),
             self.tool_root.clone(),
@@ -256,7 +263,7 @@ impl Subagent {
                     .unwrap_or_else(|| RunOutcome::Error {
                         message: format!("{error:#}"),
                     });
-                let trace_file = only_trace(&trace_dir);
+                let trace_file = only_trace(files, &trace_dir);
                 let value = json!({
                     "outcome": outcome,
                     "final_summary": "",
@@ -290,10 +297,12 @@ fn task_result(summary: &AgentRunSummary) -> Value {
 }
 
 /// The one trace file a failed subagent left in its trace directory.
-fn only_trace(dir: &Path) -> Option<PathBuf> {
-    let mut traces = std::fs::read_dir(dir)
+fn only_trace(files: &dyn ProjectFiles, dir: &Path) -> Option<PathBuf> {
+    let mut traces = files
+        .list(dir)
         .ok()?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .into_iter()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path))
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"));
     let first = traces.next()?;
     traces.next().is_none().then_some(first)

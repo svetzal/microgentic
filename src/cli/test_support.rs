@@ -1,16 +1,161 @@
 //! Shared in-process CLI driver with a task-scoped gateway double.
 use super::*;
 use crate::outcome_test_io::{ACTIVE, OutcomeIo};
+use crate::project_io::memory::{MemoryProject, Reply};
 use mojentic::llm::{gateway::StreamChunk, models::LlmToolCall};
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
-#[path = "../../tests/support/fixtures.rs"]
-#[allow(dead_code)]
-mod fixtures;
-pub(super) use fixtures::*;
+
+/// A project in memory with state and config beside it.
+pub(super) struct Workspace {
+    pub(super) files: MemoryProject,
+    pub(super) base: PathBuf,
+    pub(super) project: PathBuf,
+    pub(super) state: PathBuf,
+    pub(super) config: PathBuf,
+}
+
+impl Workspace {
+    pub(super) fn new() -> Self {
+        let files = MemoryProject::new();
+        let project = files.path().to_owned();
+        let base = project
+            .parent()
+            .expect("the project has a parent")
+            .to_owned();
+        script_commands(&files);
+        Self {
+            state: base.join("state"),
+            config: base.join("config.json"),
+            project,
+            base,
+            files,
+        }
+    }
+
+    /// Write a project file, creating its directories.
+    pub(super) fn write(&self, path: &str, text: &str) -> PathBuf {
+        let full = self.project.join(path);
+        self.files
+            .create_dir_all(full.parent().expect("file parent"))
+            .expect("file directory");
+        self.files
+            .write(&full, text)
+            .expect("writing a project file");
+        full
+    }
+
+    pub(super) fn read(&self, path: &str) -> String {
+        self.files
+            .read_to_string(self.project.join(path))
+            .expect("reading a project file")
+    }
+
+    /// Saved preferences for the TUI and everyday `run`.
+    pub(super) fn configure(&self, provider: &str, model: &str, effort: Option<&str>) {
+        let config = serde_json::json!({
+            "schema_version": "microgentic_config.v1",
+            "provider": provider,
+            "model": model,
+            "reasoning_effort": effort,
+        });
+        self.files
+            .write(&self.config, config.to_string())
+            .expect("writing the config");
+    }
+
+    /// Make the project a Git repository with one commit of its files.
+    pub(super) fn git_init(&self) {
+        self.files.commands.git_init(&self.project);
+    }
+
+    /// Run trace files.
+    pub(super) fn traces(&self) -> Vec<PathBuf> {
+        self.run_directories("run-")
+            .into_iter()
+            .flat_map(|run| self.files.read_dir(run.join("traces")).unwrap_or_default())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .collect()
+    }
+
+    fn run_directories(&self, prefix: &str) -> Vec<PathBuf> {
+        self.files
+            .read_dir(self.state.join("microgentic/runs"))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
+            })
+            .collect()
+    }
+
+    /// The records of one JSONL trace.
+    pub(super) fn trace_records(&self, path: &Path) -> Vec<Value> {
+        self.files
+            .read_to_string(path)
+            .expect("reading a trace")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("trace line is JSON"))
+            .collect()
+    }
+
+    /// Payloads of every record of `kind` in a trace.
+    pub(super) fn trace_payloads(&self, path: &Path, kind: &str) -> Vec<Value> {
+        self.trace_records(path)
+            .into_iter()
+            .filter(|record| record["kind"] == kind)
+            .map(|record| record["payload"].clone())
+            .collect()
+    }
+}
+
+/// What the shell commands in these tests do.
+fn script_commands(files: &MemoryProject) {
+    let commands = &files.commands;
+    for command in ["true", "exit 0"] {
+        commands.on(command, |_| Reply::exit(0));
+    }
+    for (command, file, pattern) in [
+        ("grep -c 'a + b' calc.py", "calc.py", "a + b"),
+        ("grep -c Hello greeting.txt", "greeting.txt", "Hello"),
+        (
+            "grep -c 'Hello there' greeting.txt",
+            "greeting.txt",
+            "Hello there",
+        ),
+    ] {
+        commands.on(command, move |call| {
+            let text = call.read(file).unwrap_or_default();
+            let count = text.lines().filter(|line| line.contains(pattern)).count();
+            Reply::exit(i32::from(count == 0)).stdout(format!("{count}\n"))
+        });
+    }
+    commands.on("grep -q hi hello.txt", |call| {
+        match call.read("hello.txt") {
+            Some(text) => Reply::exit(i32::from(!text.contains("hi"))),
+            None => Reply::exit(2).stderr("grep: hello.txt: No such file or directory\n"),
+        }
+    });
+    commands.on("printf new > new.txt && rm old.txt", |call| {
+        call.write("new.txt", "new");
+        call.remove("old.txt");
+        Reply::exit(0)
+    });
+    commands.on("git stash push -q", |call| {
+        call.git_stash_push();
+        Reply::exit(0)
+    });
+    commands.on("printf new > tracked.txt && git stash push -q", |call| {
+        call.write("tracked.txt", "new");
+        call.git_stash_push();
+        Reply::exit(0)
+    });
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Wire {
     Omlx,
@@ -138,11 +283,13 @@ pub(super) fn execute_input_result(
         argv.extend(["--config", workspace.config.to_str().unwrap()]);
     }
     argv.extend_from_slice(args);
-    if !args.contains(&"--dir") && !args.contains(&"setup") {
+    let parse = |argv: &[&str]| command_definition().try_get_matches_from(argv).unwrap();
+    // A bare conversation takes no `--dir`.
+    let has_command = parse(&argv).subcommand_name().is_some();
+    if has_command && !args.contains(&"--dir") && !args.contains(&"setup") {
         argv.extend(["--dir", workspace.project.to_str().unwrap()]);
     }
-    let cli =
-        Cli::from_arg_matches(&command_definition().try_get_matches_from(argv).unwrap()).unwrap();
+    let cli = Cli::from_arg_matches(&parse(&argv)).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -151,6 +298,7 @@ pub(super) fn execute_input_result(
     let mut stderr = Vec::new();
     // State is scoped to this call, just like its gateway and stdin.
     let io = Arc::new(OutcomeIo {
+        run_io: workspace.files.run_io(),
         state: workspace.state.clone(),
         tool_root: workspace.project.clone(),
         streams: Mutex::new(provider.turns.clone().into()),

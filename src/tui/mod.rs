@@ -17,6 +17,7 @@ mod tool_lines;
 mod wrap;
 
 use crate::conversation::ConversationEvent;
+use crate::project_io::DiskFiles;
 use anyhow::{Context, Result};
 use canvas::Canvas;
 use commands::{Command, Submission, complete, footer, parse_submission};
@@ -398,7 +399,7 @@ fn start_reply(
         None => session.state.insert(create_session(&session.root)?).clone(),
     };
     if session.owner.is_none() {
-        session.owner = Some(crate::sessions::Lease::owner(&state)?);
+        session.owner = Some(crate::sessions::Lease::owner(&DiskFiles, &state)?);
     }
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command
@@ -686,10 +687,10 @@ pub(crate) async fn resume(
     agent: Option<String>,
     overrides: Overrides,
 ) -> Result<()> {
-    let path = crate::sessions::resolve(&crate::preferences::state_root()?, id)?;
-    let owner = crate::sessions::Lease::owner(&path)?;
-    let worker = crate::sessions::Lease::worker(&path)?;
-    let state = crate::conversation::load_saved(&path)?;
+    let path = crate::sessions::resolve(&DiskFiles, &crate::preferences::state_root()?, id)?;
+    let owner = crate::sessions::Lease::owner(&DiskFiles, &path)?;
+    let worker = crate::sessions::Lease::worker(&DiskFiles, &path)?;
+    let state = crate::conversation::load_saved(&DiskFiles, &path)?;
     if !state.root.is_dir() {
         anyhow::bail!(
             "saved project {} is unavailable; restore it before resuming",
@@ -739,7 +740,7 @@ async fn run_session(
         session.owner = Some(owner);
         session.preserve_reasoning = state.preserve_reasoning;
         state.resume_notice = true;
-        crate::conversation::save_saved(&path, &state)?;
+        crate::conversation::save_saved(&DiskFiles, &path, &state)?;
         restored = Some(state);
     }
     if let Some(limit) = overrides.max_tokens {
@@ -758,6 +759,7 @@ async fn run_session(
         && (overrides.max_tokens.is_some() || overrides.max_model_interactions.is_some())
     {
         crate::conversation::save_saved(
+            &DiskFiles,
             session.state.as_ref().context("resumed session path")?,
             state,
         )?;
@@ -1332,7 +1334,36 @@ mod tests {
         assert!(run.is_none());
     }
 
+    #[test]
+    fn a_shell_command_that_cannot_start_returns_to_the_agent_with_a_visible_error() {
+        let mut view = view();
+        let mut run = None;
+        let error = std::io::Error::other("no such directory");
+        shell::show_start(&mut view, &mut run, Err(error));
+        assert!(run.is_none());
+        assert!(history_text(&view).contains("Could not start shell command: no such directory\n"));
+        assert_eq!(view.status, ready_for_next());
+    }
+
+    #[test]
+    fn a_finished_shell_command_shows_both_outputs_and_its_status() {
+        use crate::project_io::memory::Reply;
+        let mut view = view();
+        let output = Reply::exit(7)
+            .stdout("hello shell")
+            .stderr("failure detail")
+            .output();
+        shell::show_result(&mut view, Ok(Ok(output)));
+        let history = history_text(&view);
+        assert!(history.contains("hello shell\n"), "{history}");
+        assert!(history.contains("failure detail\n"), "{history}");
+        assert!(history.contains("exit status: 7"), "{history}");
+        assert_eq!(view.status, ready_for_next());
+        assert_eq!(view.scroll, 0);
+    }
+
     #[tokio::test]
+    #[ignore = "integration: a real shell"]
     async fn shell_start_failure_returns_to_agent_with_a_visible_error() {
         let mut view = view();
         let workspace = tempfile::tempdir().unwrap();
@@ -1348,6 +1379,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "integration: a real shell"]
     async fn shell_enter_executes_in_project_and_shows_output_without_starting_conversation() {
         let workspace = tempfile::tempdir().unwrap();
         let mut session = session();
@@ -1401,6 +1433,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "integration: a real shell, mkfifo"]
     async fn shell_ctrl_c_kills_the_command_and_its_descendants() {
         use std::io::{BufRead, Read};
         let workspace = tempfile::tempdir().unwrap();
@@ -1867,6 +1900,7 @@ mod tests {
     fn the_effort_picker_changes_effort_or_cancels_without_change() {
         let mut view = view();
         let mut session = session();
+        session.state = None;
         run_command(&mut view, &mut session, Command::ShowEffort);
         assert!(matches!(view.panel, Some(Panel::Choose(_))));
         // The current value ("low") starts selected; Down moves to "medium".

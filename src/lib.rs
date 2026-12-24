@@ -17,6 +17,7 @@ mod openai_compatible;
 pub mod outcome;
 pub mod preferences;
 pub mod profile;
+mod project_io;
 pub mod provenance;
 pub mod recovery;
 mod residency;

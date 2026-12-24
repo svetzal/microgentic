@@ -8,15 +8,15 @@
 
 use crate::agent::{AgentRunConfig, run_agent};
 use crate::outcome::RunOutcome;
+use crate::project_io::{ProjectFiles, RunIo};
 use crate::runtime_events;
 use crate::sha256::sha256_hex;
-use crate::trace_analysis::analyze_trace;
+use crate::trace_analysis::analyze_trace_text;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -105,9 +105,11 @@ struct RetryLimits {
 
 pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRunSummary> {
     validate_limits(&config)?;
-    let tool_root = std::env::current_dir()
-        .context("reading harness cwd")?
-        .canonicalize()
+    let io = RunIo::current();
+    let files = io.files();
+    let tool_root = (io.working_dir)().context("reading harness cwd")?;
+    let tool_root = files
+        .canonicalize(&tool_root)
         .context("canonicalizing harness cwd")?;
     // The CLI test driver supplies the same worker root to retry and run_agent,
     // without changing the process-wide working directory.
@@ -115,11 +117,9 @@ pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRun
     let tool_root = crate::outcome_test_io::ACTIVE
         .try_with(|io| io.tool_root.clone())
         .unwrap_or(tool_root);
-    let artifact = scoped_worker_path(&tool_root, &config.artifact)?;
-    let experiment_dir = config
-        .agent
-        .experiment_dir
-        .canonicalize()
+    let artifact = scoped_worker_path(files, &tool_root, &config.artifact)?;
+    let experiment_dir = files
+        .canonicalize(&config.agent.experiment_dir)
         .with_context(|| {
             format!(
                 "canonicalizing experiment directory {}",
@@ -127,11 +127,13 @@ pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRun
             )
         })?;
     let expected_artifact = scoped_experiment_file(
+        files,
         &experiment_dir,
         &config.expected_artifact,
         "expected artifact",
     )?;
-    let expected_bytes = std::fs::read(&expected_artifact)
+    let expected_bytes = files
+        .read(&expected_artifact)
         .with_context(|| format!("reading expected artifact {}", expected_artifact.display()))?;
     let limits = RetryLimits {
         max_attempts: config.max_attempts,
@@ -148,9 +150,9 @@ pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRun
 
     loop {
         let attempt = attempts.len() + 1;
-        let pre_artifact = snapshot(&artifact)?;
+        let pre_artifact = snapshot(read_artifact(files, &artifact)?.as_deref());
         let trace_dir = experiment_dir.join("traces");
-        let traces_before = trace_paths(&trace_dir)?;
+        let traces_before = trace_paths(files, &trace_dir)?;
         let run_result = run_agent(config.agent.clone()).await;
         let (trace_file, final_summary, outcome, terminal_error) = match run_result {
             Ok(summary) => (
@@ -160,7 +162,8 @@ pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRun
                 None,
             ),
             Err(error) => {
-                let trace_file = newly_failed_trace(&trace_dir, &traces_before, &tool_root)
+                let trace_file = new_traces(files, &trace_dir, &traces_before)
+                    .and_then(|traces| newly_failed_trace(&trace_dir, &traces, &tool_root))
                     .with_context(|| format!("adopting trace after inner run error: {error:#}"))?;
                 let outcome = error
                     .downcast_ref::<RunOutcome>()
@@ -177,19 +180,23 @@ pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRun
                 )
             }
         };
-        let post_artifact = snapshot(&artifact)?;
+        let final_bytes = read_artifact(files, &artifact)?;
+        let post_artifact = snapshot(final_bytes.as_deref());
         let artifact_unchanged = pre_artifact == post_artifact;
         consecutive_unchanged_attempts = if artifact_unchanged {
             consecutive_unchanged_attempts + 1
         } else {
             0
         };
-        let evidence = inspect_trace(&trace_file)?;
+        let trace_text = files
+            .read_to_string(&trace_file)
+            .with_context(|| format!("reading retry trace {}", trace_file.display()))?;
+        let evidence = inspect_trace(&trace_file, &trace_text)?;
         cumulative_failed_repair_cycles += evidence.failed_repair_cycles;
-        let analysis = analyze_trace(&trace_file)?;
+        let analysis = analyze_trace_text(&trace_file, &trace_text)?;
         cumulative_runtime_seconds += analysis.runtime_seconds.unwrap_or_default();
         cumulative_observed_output_tokens += analysis.observed_output_tokens;
-        let independent_exact = artifact_bytes_equal(&artifact, &expected_bytes)?;
+        let independent_exact = final_bytes.as_deref() == Some(expected_bytes.as_slice());
 
         let record = SequentialAttemptRecord {
             attempt,
@@ -219,7 +226,7 @@ pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRun
     }
 
     let confirmed_exact_success = stop_reason == SequentialStopReason::ConfirmedExactSuccess;
-    let summary_file = next_summary_path(&experiment_dir.join("retry"))?;
+    let summary_file = next_summary_path(files, &experiment_dir.join("retry"))?;
     let summary = SequentialRunSummary {
         schema_version: "sequential_retry.v2".to_string(),
         artifact: config.artifact,
@@ -235,7 +242,7 @@ pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRun
         confirmed_exact_success,
         summary_file: summary_file.clone(),
     };
-    persist_summary(&summary_file, &summary)?;
+    persist_summary(files, &summary_file, &summary)?;
     Ok(summary)
 }
 
@@ -278,9 +285,8 @@ fn stop_after_attempt(
     None
 }
 
-fn inspect_trace(path: &Path) -> Result<TraceRetryEvidence> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("reading retry trace {}", path.display()))?;
+/// What one attempt's trace text says about it; `path` is for messages.
+fn inspect_trace(path: &Path, content: &str) -> Result<TraceRetryEvidence> {
     let mut evidence = TraceRetryEvidence::default();
     for (index, line) in content.lines().enumerate() {
         if line.trim().is_empty() {
@@ -308,17 +314,18 @@ fn inspect_trace(path: &Path) -> Result<TraceRetryEvidence> {
     Ok(evidence)
 }
 
-fn trace_paths(dir: &Path) -> Result<HashSet<PathBuf>> {
-    if !dir.exists() {
+fn trace_paths(files: &dyn ProjectFiles, dir: &Path) -> Result<HashSet<PathBuf>> {
+    if !files.exists(dir) {
         return Ok(HashSet::new());
     }
     let mut paths = HashSet::new();
-    for entry in std::fs::read_dir(dir)
+    for entry in files
+        .list(dir)
         .with_context(|| format!("reading trace directory {}", dir.display()))?
     {
         let path = entry
             .with_context(|| format!("reading entry in {}", dir.display()))?
-            .path();
+            .path;
         if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
             paths.insert(path);
         }
@@ -326,11 +333,32 @@ fn trace_paths(dir: &Path) -> Result<HashSet<PathBuf>> {
     Ok(paths)
 }
 
-fn newly_failed_trace(dir: &Path, before: &HashSet<PathBuf>, tool_root: &Path) -> Result<PathBuf> {
+/// The traces in `dir` that were not there `before`, with their text.
+fn new_traces(
+    files: &dyn ProjectFiles,
+    dir: &Path,
+    before: &HashSet<PathBuf>,
+) -> Result<Vec<(PathBuf, String)>> {
+    trace_paths(files, dir)?
+        .difference(before)
+        .map(|path| {
+            let content = files
+                .read_to_string(path)
+                .with_context(|| format!("reading candidate failed trace {}", path.display()))?;
+            Ok((path.clone(), content))
+        })
+        .collect()
+}
+
+/// The one trace among `traces` that a failed run in `tool_root` left;
+/// `dir` is for messages.
+fn newly_failed_trace(
+    dir: &Path,
+    traces: &[(PathBuf, String)],
+    tool_root: &Path,
+) -> Result<PathBuf> {
     let mut matches = Vec::new();
-    for path in trace_paths(dir)?.difference(before) {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("reading candidate failed trace {}", path.display()))?;
+    for (path, content) in traces {
         let mut matching_root = false;
         let mut failed = false;
         for (index, line) in content.lines().enumerate() {
@@ -364,36 +392,30 @@ fn newly_failed_trace(dir: &Path, before: &HashSet<PathBuf>, tool_root: &Path) -
     }
 }
 
-fn snapshot(path: &Path) -> Result<ArtifactSnapshot> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(ArtifactSnapshot {
-            exists: true,
-            bytes: bytes.len(),
-            sha256: Some(sha256_hex(&bytes)),
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ArtifactSnapshot {
-            exists: false,
-            bytes: 0,
-            sha256: None,
-        }),
+/// `None` describes an artifact that does not exist.
+fn snapshot(content: Option<&[u8]>) -> ArtifactSnapshot {
+    ArtifactSnapshot {
+        exists: content.is_some(),
+        bytes: content.map_or(0, <[u8]>::len),
+        sha256: content.map(sha256_hex),
+    }
+}
+
+/// The artifact's bytes, or `None` when it does not exist.
+fn read_artifact(files: &dyn ProjectFiles, path: &Path) -> Result<Option<Vec<u8>>> {
+    match files.read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("reading artifact {}", path.display())),
     }
 }
 
-fn artifact_bytes_equal(path: &Path, expected: &[u8]) -> Result<bool> {
-    match std::fs::read(path) {
-        Ok(actual) => Ok(actual == expected),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("reading artifact {}", path.display())),
-    }
-}
-
-fn scoped_worker_path(root: &Path, relative: &Path) -> Result<PathBuf> {
+fn scoped_worker_path(files: &dyn ProjectFiles, root: &Path, relative: &Path) -> Result<PathBuf> {
     validate_relative_path(relative, "artifact")?;
     let candidate = root.join(relative);
-    if candidate.exists() {
-        let canonical = candidate
-            .canonicalize()
+    if files.exists(&candidate) {
+        let canonical = files
+            .canonicalize(&candidate)
             .with_context(|| format!("canonicalizing artifact {}", candidate.display()))?;
         if !canonical.starts_with(root) {
             bail!("artifact path escapes worker root: {}", relative.display());
@@ -402,9 +424,9 @@ fn scoped_worker_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     } else {
         let existing_ancestor = candidate
             .ancestors()
-            .find(|ancestor| ancestor.exists())
+            .find(|ancestor| files.exists(ancestor))
             .ok_or_else(|| anyhow::anyhow!("artifact path has no existing ancestor"))?;
-        let canonical_ancestor = existing_ancestor.canonicalize().with_context(|| {
+        let canonical_ancestor = files.canonicalize(existing_ancestor).with_context(|| {
             format!(
                 "canonicalizing artifact ancestor {}",
                 existing_ancestor.display()
@@ -417,19 +439,24 @@ fn scoped_worker_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     }
 }
 
-fn scoped_experiment_file(root: &Path, path: &Path, label: &str) -> Result<PathBuf> {
+fn scoped_experiment_file(
+    files: &dyn ProjectFiles,
+    root: &Path,
+    path: &Path,
+    label: &str,
+) -> Result<PathBuf> {
     let candidate = if path.is_absolute() {
         path.to_path_buf()
     } else {
         root.join(path)
     };
-    let canonical = candidate
-        .canonicalize()
+    let canonical = files
+        .canonicalize(&candidate)
         .with_context(|| format!("canonicalizing {label} {}", candidate.display()))?;
     if !canonical.starts_with(root) {
         bail!("{label} escapes experiment root: {}", path.display());
     }
-    if !canonical.is_file() {
+    if !files.is_file(&canonical) {
         bail!("{label} is not a file: {}", canonical.display());
     }
     Ok(canonical)
@@ -450,18 +477,21 @@ fn validate_relative_path(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn next_summary_path(dir: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir)
+fn next_summary_path(files: &dyn ProjectFiles, dir: &Path) -> Result<PathBuf> {
+    files
+        .create_dir_all(dir)
         .with_context(|| format!("creating retry summary directory {}", dir.display()))?;
     let timestamp = Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
     Ok(dir.join(format!("sequence-{timestamp}.json")))
 }
 
-fn persist_summary(path: &Path, summary: &SequentialRunSummary) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)
+fn persist_summary(
+    files: &dyn ProjectFiles,
+    path: &Path,
+    summary: &SequentialRunSummary,
+) -> Result<()> {
+    let mut file = files
+        .create_new(path)
         .with_context(|| format!("creating retry summary {}", path.display()))?;
     serde_json::to_writer_pretty(&mut file, summary)?;
     file.write_all(b"\n")?;
@@ -472,8 +502,8 @@ fn persist_summary(path: &Path, summary: &SequentialRunSummary) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_io::memory::MemoryProject;
     use serde_json::json;
-    use tempfile::tempdir;
 
     fn record(
         attempt: usize,
@@ -591,8 +621,6 @@ mod tests {
 
     #[test]
     fn trace_evidence_counts_only_completed_failed_file_repair_cycles() {
-        let temp = tempdir().unwrap();
-        let trace = temp.path().join("trace.jsonl");
         let events = [
             json!({"kind": runtime_events::AGENT_VALIDATION_PROBE_OBSERVED, "payload": {"success": false, "had_pending_source_writes": false, "assertion_kind": "file_text_equals"}}),
             json!({"kind": runtime_events::AGENT_VALIDATION_PROBE_OBSERVED, "payload": {"success": false, "had_pending_source_writes": true, "assertion_kind": "file_text_equals"}}),
@@ -605,10 +633,9 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        std::fs::write(&trace, format!("{text}\n")).unwrap();
 
         assert_eq!(
-            inspect_trace(&trace).unwrap(),
+            inspect_trace(Path::new("trace.jsonl"), &format!("{text}\n")).unwrap(),
             TraceRetryEvidence {
                 failed_repair_cycles: 1,
                 passing_probes: 1,
@@ -618,76 +645,60 @@ mod tests {
         );
     }
 
+    fn failed_trace(name: &str, tool_root: &str) -> (PathBuf, String) {
+        let payload = json!({"tool_root": tool_root});
+        let started = json!({"kind": "run.started", "payload": payload});
+        let failed = json!({"kind": "run.failed", "payload": payload});
+        (PathBuf::from(name), format!("{started}\n{failed}\n"))
+    }
+
     #[test]
     fn failed_inner_run_adopts_exactly_one_new_matching_trace() {
-        let temp = tempdir().unwrap();
-        let traces = temp.path().join("traces");
-        std::fs::create_dir(&traces).unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let before = trace_paths(&traces).unwrap();
-        let matching = traces.join("run-matching.jsonl");
-        std::fs::write(
-            &matching,
-            format!(
-                "{}\n{}\n",
-                json!({"kind": "run.started", "payload": {"tool_root": root}}),
-                json!({"kind": "run.failed", "payload": {"tool_root": root}})
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            traces.join("run-other.jsonl"),
-            format!(
-                "{}\n",
-                json!({"kind": "run.failed", "payload": {"tool_root": "/different/root"}})
-            ),
-        )
-        .unwrap();
-
+        let adopt =
+            |traces: &[_]| newly_failed_trace(Path::new("traces"), traces, Path::new("/project"));
+        let matching = failed_trace("run-matching.jsonl", "/project");
+        let other = failed_trace("run-other.jsonl", "/different/root");
         assert_eq!(
-            newly_failed_trace(&traces, &before, &root).unwrap(),
-            matching
+            adopt(&[matching.clone(), other.clone()]).unwrap(),
+            matching.0
+        );
+        assert!(adopt(&[other]).is_err(), "no matching trace");
+        assert!(
+            adopt(&[matching, failed_trace("run-two.jsonl", "/project")]).is_err(),
+            "an ambiguous match"
         );
     }
 
     #[test]
-    fn failed_inner_run_trace_adoption_fails_closed_on_ambiguity() {
-        let temp = tempdir().unwrap();
-        let traces = temp.path().join("traces");
-        std::fs::create_dir(&traces).unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let before = trace_paths(&traces).unwrap();
-        for name in ["run-one.jsonl", "run-two.jsonl"] {
-            std::fs::write(
-                traces.join(name),
-                format!(
-                    "{}\n",
-                    json!({"kind": "run.failed", "payload": {"tool_root": root}})
-                ),
-            )
+    fn only_traces_added_since_the_attempt_started_are_candidates() {
+        let project = MemoryProject::new();
+        let traces = project.path().join("traces");
+        assert!(trace_paths(&project, &traces).unwrap().is_empty());
+        project.create_dir_all(&traces).unwrap();
+        project.write(traces.join("run-old.jsonl"), "old").unwrap();
+        let before = trace_paths(&project, &traces).unwrap();
+        project.write(traces.join("run-new.jsonl"), "new").unwrap();
+        project
+            .write(traces.join("notes.txt"), "not a trace")
             .unwrap();
-        }
-
-        assert!(newly_failed_trace(&traces, &before, &root).is_err());
+        assert_eq!(
+            new_traces(&project, &traces, &before).unwrap(),
+            [(traces.join("run-new.jsonl"), "new".to_owned())]
+        );
     }
 
     #[test]
     fn artifact_snapshots_use_stable_sha256_and_distinguish_missing() {
-        let temp = tempdir().unwrap();
-        let missing = temp.path().join("missing.txt");
         assert_eq!(
-            snapshot(&missing).unwrap(),
+            snapshot(None),
             ArtifactSnapshot {
                 exists: false,
                 bytes: 0,
                 sha256: None,
             }
         );
-
-        let artifact = temp.path().join("artifact.txt");
-        std::fs::write(&artifact, b"abc").unwrap();
         assert_eq!(
-            snapshot(&artifact).unwrap(),
+            snapshot(Some(b"abc")),
             ArtifactSnapshot {
                 exists: true,
                 bytes: 3,
@@ -699,21 +710,28 @@ mod tests {
     }
 
     #[test]
-    fn worker_artifact_path_rejects_parent_and_symlink_escape() {
-        let temp = tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+    fn worker_artifact_path_stays_inside_its_root() {
+        let project = MemoryProject::new();
+        let root = project.path();
         assert_eq!(
-            scoped_worker_path(&root, Path::new("missing.txt")).unwrap(),
+            scoped_worker_path(&project, root, Path::new("missing.txt")).unwrap(),
             root.join("missing.txt")
         );
-        assert!(scoped_worker_path(&root, Path::new("../escape")).is_err());
-
-        #[cfg(unix)]
-        {
-            let outside = tempdir().unwrap();
-            std::os::unix::fs::symlink(outside.path(), root.join("linked")).unwrap();
-            assert!(scoped_worker_path(&root, Path::new("linked")).is_err());
-            assert!(scoped_worker_path(&root, Path::new("linked/missing.txt")).is_err());
+        for outside in ["../escape", "/elsewhere", ""] {
+            assert!(scoped_worker_path(&project, root, Path::new(outside)).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "integration: real symbolic links"]
+    fn worker_artifact_path_rejects_symlink_escape() {
+        use crate::project_io::DiskFiles;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("linked")).unwrap();
+        assert!(scoped_worker_path(&DiskFiles, &root, Path::new("linked")).is_err());
+        assert!(scoped_worker_path(&DiskFiles, &root, Path::new("linked/missing.txt")).is_err());
     }
 }

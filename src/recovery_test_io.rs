@@ -1,6 +1,8 @@
 //! Caller recovery tests. The double supplies Mojentic lifecycle-bearing gateway
 //! output; these tests do not verify Mojentic's HTTP, retry or decoder behavior.
 use crate::agent::{AgentRunConfig, run_agent};
+use crate::project_io::memory::{MemoryProject, Reply};
+use crate::project_io::{DiskFiles, ProjectFiles, RunIo};
 use crate::recovery::{Evidence, RecoveryCompletion};
 use async_trait::async_trait;
 use futures::Stream;
@@ -17,6 +19,7 @@ use std::{
 
 tokio::task_local! { pub(crate) static ACTIVE: Arc<RecoveryIo>; }
 pub(crate) struct RecoveryIo {
+    pub(crate) run_io: crate::project_io::RunIo,
     pub(crate) tool_root: PathBuf,
     turns: Mutex<VecDeque<Script>>,
     requests: Mutex<Vec<Value>>,
@@ -238,9 +241,8 @@ impl RecoveryCompletion for Gateway {
                                 decision
                             );
                         }
-                        Step::CaptureUnavailable(path) => {
-                            std::fs::remove_dir_all(&path).unwrap();
-                            std::fs::write(path, "capture destination became a file").unwrap();
+                        Step::CaptureUnavailable(project, path) => {
+                            project.fail_writes(&path);
                         }
                         Step::Cancel => call.cancellation.cancel(),
                         Step::Pending => futures::future::pending().await,
@@ -262,7 +264,7 @@ enum Step {
     Output(RecoveryStreamEvent),
     Pending,
     Cancel,
-    CaptureUnavailable(PathBuf),
+    CaptureUnavailable(MemoryProject, PathBuf),
     Admission {
         failure: Box<Failure>,
         decision: AdmissionDecision,
@@ -386,12 +388,18 @@ fn config(root: &std::path::Path) -> AgentRunConfig {
         agent: None,
     }
 }
-fn workspace() -> (tempfile::TempDir, Arc<RecoveryIo>) {
-    let dir = tempfile::tempdir().unwrap();
+fn workspace() -> (MemoryProject, Arc<RecoveryIo>) {
+    let dir = MemoryProject::new();
     let root = dir.path().join("workspace");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(dir.path().join("task.md"), "Finish with DONE.\n").unwrap();
+    dir.create_dir_all(&root).unwrap();
+    dir.write(dir.path().join("task.md"), "Finish with DONE.\n")
+        .unwrap();
+    dir.commands.on("printf executed >> marker.txt", |command| {
+        command.append("marker.txt", "executed");
+        Reply::exit(0)
+    });
     let io = Arc::new(RecoveryIo {
+        run_io: dir.run_io(),
         tool_root: root,
         turns: Mutex::new(VecDeque::new()),
         requests: Mutex::new(vec![]),
@@ -400,7 +408,7 @@ fn workspace() -> (tempfile::TempDir, Arc<RecoveryIo>) {
 }
 #[tokio::test]
 async fn public_run_rejects_fragmented_credentials_before_tool_execution() {
-    let (_dir, io) = workspace();
+    let (dir, io) = workspace();
     let secret = "credential-private-123456789";
     io.turns.lock().unwrap().push_back(Script::turn(vec![
         RecoveryStreamEvent::Content(secret[..12].into()),
@@ -422,7 +430,7 @@ async fn public_run_rejects_fragmented_credentials_before_tool_execution() {
         )
         .await;
     assert!(
-        !io.tool_root.join("marker.txt").exists(),
+        !dir.exists(io.tool_root.join("marker.txt")),
         "contaminated stream executed a tool"
     );
     let error = result.expect_err("contamination must reject the caller's run");
@@ -438,30 +446,33 @@ async fn public_run_rejects_fragmented_credentials_before_tool_execution() {
         "CompletionConfig { temperature: Some(1.0), num_ctx: Some(131072), max_tokens: Some(16384), top_p: None, top_k: None, response_format: None, reasoning_effort: None, reasoning_profile: None, preserve_reasoning: false, max_tool_iterations: 75 }"
     );
 }
-fn events(dir: &std::path::Path) -> Vec<Value> {
-    let trace = std::fs::read_dir(dir.join("traces"))
+fn trace_text(files: &dyn ProjectFiles, dir: &std::path::Path) -> (PathBuf, String) {
+    let trace = files
+        .list(&dir.join("traces"))
         .unwrap()
-        .next()
+        .swap_remove(0)
         .unwrap()
-        .unwrap()
-        .path();
-    std::fs::read_to_string(trace)
-        .unwrap()
+        .path;
+    let text = files.read_to_string(&trace).unwrap();
+    (trace, text)
+}
+fn events(dir: &MemoryProject) -> Vec<Value> {
+    events_in(dir, dir.path())
+}
+fn events_in(files: &dyn ProjectFiles, dir: &std::path::Path) -> Vec<Value> {
+    trace_text(files, dir)
+        .1
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
-fn rendered(dir: &std::path::Path) -> Value {
-    let output = dir.join("transcript.html");
-    let summary = crate::transcript::render_transcript(crate::transcript::RenderTranscriptConfig {
-        inputs: vec![dir.join("traces")],
-        output: output.clone(),
-        title: "Recovery caller evidence".into(),
-        evidence_file: None,
-    })
+fn rendered(dir: &MemoryProject) -> Value {
+    let (html, summary) = crate::transcript::render_traces(
+        &[trace_text(dir, dir.path())],
+        "Recovery caller evidence",
+    )
     .unwrap();
     assert_eq!(summary.session_count, 1);
-    let html = std::fs::read_to_string(output).unwrap();
     assert!(html.contains("Request recovery"));
     let data = html
         .split_once("<script id=\"transcriptData\" type=\"application/json\">")
@@ -504,7 +515,7 @@ async fn public_run_retains_complete_lifecycle_identity_and_exact_capture_withou
     config.recovery.recovery_capture_dir = Some(capture.clone());
     let result = ACTIVE.scope(io.clone(), run_agent(config)).await.unwrap();
     assert_eq!(result.final_summary, "DONE");
-    let trace = events(dir.path());
+    let trace = events(&dir);
     assert_eq!(
         payloads(&trace, "llm.recovery.lifecycle"),
         [
@@ -524,24 +535,24 @@ async fn public_run_retains_complete_lifecycle_identity_and_exact_capture_withou
     );
     let key = identity().attempt_id.to_string();
     assert_eq!(
-        std::fs::read(capture.join(format!("{key}.request.body"))).unwrap(),
+        dir.read(capture.join(format!("{key}.request.body")))
+            .unwrap(),
         b"{\"model\":\"qwen\",\"stream\":true}"
     );
     assert_eq!(
-        std::fs::read(capture.join(format!("{key}.response.body"))).unwrap(),
+        dir.read(capture.join(format!("{key}.response.body")))
+            .unwrap(),
         "first\nsecond café\n".as_bytes()
     );
     assert_eq!(
-        serde_json::from_slice::<Value>(
-            &std::fs::read(capture.join(format!("{key}.json"))).unwrap()
-        )
-        .unwrap(),
+        serde_json::from_slice::<Value>(&dir.read(capture.join(format!("{key}.json"))).unwrap())
+            .unwrap(),
         json!({
             "attempt_id":key, "request_sha256":"6ccbc6ad9607d93963e3a10728424b467fa70f8b79c3d0bc5e59b3d081a22ae3", "http_status":200,
             "credential_redacted":false, "exact":true, "headers_captured":false, "identifying_metadata_redacted":false
         })
     );
-    assert!(!capture.join(format!("{key}.pending.json")).exists());
+    assert!(!dir.exists(capture.join(format!("{key}.pending.json"))));
 }
 #[tokio::test]
 async fn public_run_capture_failure_rejects_completed_tools() {
@@ -551,7 +562,7 @@ async fn public_run_capture_failure_rejects_completed_tools() {
     script.steps.insert(1, wire());
     script
         .steps
-        .insert(2, Step::CaptureUnavailable(capture.clone()));
+        .insert(2, Step::CaptureUnavailable(dir.clone(), capture.clone()));
     io.turns.lock().unwrap().push_back(script);
     let mut config = config(&io.tool_root);
     config.recovery.recovery_capture_dir = Some(capture);
@@ -560,8 +571,8 @@ async fn public_run_capture_failure_rejects_completed_tools() {
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("safe worker completion rejected"));
-    assert!(!io.tool_root.join("marker.txt").exists());
-    let trace = events(dir.path());
+    assert!(!dir.exists(io.tool_root.join("marker.txt")));
+    let trace = events(&dir);
     assert_eq!(
         payloads(&trace, "llm.recovery.accounting"),
         [&json!({"wire_attempts":1})]
@@ -608,7 +619,7 @@ async fn public_run_settlement_uses_exactly_five_seconds_of_injected_time() {
         })
         .await;
     assert_eq!(
-        payloads(&events(dir.path()), "llm.recovery.final_failure"),
+        payloads(&events(&dir), "llm.recovery.final_failure"),
         [&json!({"outcome":"terminal_evidence_drain_failed"})]
     );
 }
@@ -639,7 +650,7 @@ async fn public_run_dropped_reasoning_stream_retains_ordered_cancellation_and_ca
     config.recovery.recovery_capture_dir = Some(dir.path().join("capture"));
     let result = ACTIVE.scope(io.clone(), run_agent(config)).await.unwrap();
     assert_eq!(result.final_summary, "DONE");
-    let trace = events(dir.path());
+    let trace = events(&dir);
     assert_eq!(
         payloads(&trace, "llm.recovery.lifecycle"),
         [
@@ -679,7 +690,7 @@ async fn public_run_dropped_reasoning_stream_retains_ordered_cancellation_and_ca
             .any(|event| event["kind"] == "llm.thinking_only_stream.action_transitioned")
     );
     assert_eq!(
-        std::fs::read(
+        dir.read(
             dir.path()
                 .join("capture")
                 .join(format!("{}.response.body", identity().attempt_id))
@@ -727,13 +738,17 @@ fn failure_fixture(
     model: &str,
 ) -> RecoveryError {
     let io = Arc::new(RecoveryIo {
+        run_io: MemoryProject::new().run_io(),
         tool_root: PathBuf::new(),
         turns: Mutex::new(VecDeque::new()),
         requests: Mutex::new(vec![]),
     });
     let settings = crate::recovery::RecoverySettings::default();
     let gateway = io
-        .gateway(crate::recovery::evidence(&settings), &settings)
+        .gateway(
+            crate::recovery::evidence(&io.run_io.project, &settings),
+            &settings,
+        )
         .unwrap();
     let gateway = RecoveryGateway::new(gateway, RecoveryPolicy::default()).unwrap();
     let mut error = futures::executor::block_on(gateway.complete_with_recovery(
@@ -835,7 +850,7 @@ async fn public_run_output_limit_explains_reasoning_and_partial_output_without_r
                     .downcast_ref::<mojentic::error::MojenticError>()
                     .is_some()
             );
-            let trace = events(dir.path());
+            let trace = events(&dir);
             let diagnosed = payloads(&trace, "llm.completion.output_limit");
             assert_eq!(diagnosed.len(), 1);
             assert_eq!(diagnosed[0]["reasoning_bytes"], 60_000);
@@ -846,7 +861,7 @@ async fn public_run_output_limit_explains_reasoning_and_partial_output_without_r
                 1,
                 "must not retry a truncated request"
             );
-            assert!(!io.tool_root.join("marker.txt").exists());
+            assert!(!dir.exists(io.tool_root.join("marker.txt")));
         }
     }
 }
@@ -929,7 +944,7 @@ async fn public_run_propagates_all_terminal_outcomes_with_full_failure_payloads_
                 panic!("lost typed recovery error: {error:#}")
             };
             assert_eq!(serde_json::to_value(actual.as_ref()).unwrap(), expected);
-            let trace = events(dir.path());
+            let trace = events(&dir);
             assert_eq!(
                 payloads(&trace, "llm.recovery.final_failure"),
                 [&json!({"error":expected,"credential_redacted":false})]
@@ -945,7 +960,7 @@ async fn public_run_propagates_all_terminal_outcomes_with_full_failure_payloads_
                 payloads(&trace, "llm.recovery.accounting"),
                 [&json!({"wire_attempts":1})]
             );
-            assert!(!io.tool_root.join("marker.txt").exists());
+            assert!(!dir.exists(io.tool_root.join("marker.txt")));
         }
     }
 }
@@ -971,7 +986,7 @@ async fn public_run_tool_fragments_are_not_executed_and_completed_tool_executes_
         .unwrap();
     assert_eq!(result.final_summary, "DONE");
     assert_eq!(
-        std::fs::read(io.tool_root.join("marker.txt")).unwrap(),
+        dir.read(io.tool_root.join("marker.txt")).unwrap(),
         b"executed"
     );
     let requests = io.requests.lock().unwrap();
@@ -983,7 +998,7 @@ async fn public_run_tool_fragments_are_not_executed_and_completed_tool_executes_
         .unwrap();
     assert_eq!(assistant["tool_calls"], json!([tool()]));
     assert_eq!(
-        payloads(&events(dir.path()), "llm.recovery.accounting"),
+        payloads(&events(&dir), "llm.recovery.accounting"),
         [&json!({"wire_attempts":2})]
     );
 }
@@ -1070,8 +1085,8 @@ async fn public_run_filters_credentials_in_every_semantic_and_tool_fragment_chan
             format!("{error:#}").contains("safe worker completion rejected"),
             "{variant}: {error:#}"
         );
-        assert!(!io.tool_root.join("marker.txt").exists(), "{variant}");
-        let trace = events(dir.path());
+        assert!(!dir.exists(io.tool_root.join("marker.txt")), "{variant}");
+        let trace = events(&dir);
         assert_eq!(
             payloads(&trace, "llm.recovery.accounting"),
             [&json!({"wire_attempts":1})],
@@ -1087,7 +1102,7 @@ async fn public_run_filters_credentials_in_every_semantic_and_tool_fragment_chan
             !serialized.contains(secret),
             "{variant}: credential in persisted trace"
         );
-        let document = rendered(dir.path());
+        let document = rendered(&dir);
         let calls = document["sessions"][0]["calls"].as_array().unwrap();
         let semantic = calls
             .iter()
@@ -1110,10 +1125,8 @@ async fn public_run_filters_credentials_in_every_semantic_and_tool_fragment_chan
         );
     }
 }
-#[cfg(unix)]
 #[tokio::test]
 async fn public_run_admission_binds_full_failure_digest_and_attempt_identity() {
-    use std::os::unix::fs::PermissionsExt;
     for variant in [
         "bound_allow",
         "wrong_digest",
@@ -1141,17 +1154,13 @@ async fn public_run_admission_binds_full_failure_digest_and_attempt_identity() {
         } else {
             proof.to_string()
         };
-        std::fs::write(
-            &command,
-            format!(
-                "#!/bin/sh\ncat > '{}'\nprintf '%s' '{}'\nexit {}\n",
-                input.display(),
-                response,
-                if variant == "failed_helper" { 1 } else { 0 }
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir.write(&command, "").unwrap();
+        let received = input.clone();
+        dir.commands.on(command.to_str().unwrap(), move |call| {
+            let failure = String::from_utf8(call.request.stdin.clone().unwrap()).unwrap();
+            call.write(received.to_str().unwrap(), &failure);
+            Reply::exit(i32::from(variant == "failed_helper")).stdout(&response)
+        });
         let allowed = variant == "bound_allow";
         let error = failure(Outcome::AdmissionRejected, Some(503), Provider::Omlx);
         let mut script = Script::turn(if allowed {
@@ -1197,16 +1206,16 @@ async fn public_run_admission_binds_full_failure_digest_and_attempt_identity() {
         assert_eq!(result.is_ok(), allowed, "{variant}: {result:?}");
         if variant == "credential_header" {
             assert!(
-                !input.exists(),
+                !dir.exists(&input),
                 "redacted identifying metadata must not invoke admission"
             );
             assert_eq!(
-                payloads(&events(dir.path()), "llm.recovery.lifecycle")[1]["identifying_metadata_redacted"],
+                payloads(&events(&dir), "llm.recovery.lifecycle")[1]["identifying_metadata_redacted"],
                 true
             );
             continue;
         }
-        let actual: Value = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+        let actual: Value = serde_json::from_slice(&dir.read(input).unwrap()).unwrap();
         assert_eq!(
             actual,
             json!({"failure":expected_failure("omlx",Some(503)),"request_sha256":digest}),
@@ -1214,7 +1223,7 @@ async fn public_run_admission_binds_full_failure_digest_and_attempt_identity() {
         );
         assert_eq!(io.requests.lock().unwrap().len(), 1);
         assert_eq!(
-            payloads(&events(dir.path()), "run.started")[0]["recovery"]["recovery_max_attempts"],
+            payloads(&events(&dir), "run.started")[0]["recovery"]["recovery_max_attempts"],
             2
         );
     }
@@ -1256,7 +1265,7 @@ async fn public_run_validates_every_recovery_setting_before_dispatch_or_trace_cr
             }
             "tool_admission" => {
                 let command = io.tool_root.join("untrusted-helper");
-                std::fs::write(&command, "untrusted").unwrap();
+                dir.write(&command, "untrusted").unwrap();
                 settings.recover_requests = true;
                 settings.recovery_admission_command = Some(command);
                 "admission executable must be outside the model tool root"
@@ -1276,7 +1285,7 @@ async fn public_run_validates_every_recovery_setting_before_dispatch_or_trace_cr
             .unwrap_err();
         assert_eq!(error.to_string(), expected, "{scenario}");
         assert!(io.requests.lock().unwrap().is_empty(), "{scenario}");
-        assert!(!dir.path().join("traces").exists(), "{scenario}");
+        assert!(!dir.exists(dir.path().join("traces")), "{scenario}");
     }
 }
 
@@ -1322,18 +1331,20 @@ async fn public_run_wire_credentials_are_redacted_in_exactly_identified_captures
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("Interrupted"));
-        assert!(!io.tool_root.join("marker.txt").exists());
+        assert!(!dir.exists(io.tool_root.join("marker.txt")));
         let key = identity().attempt_id.to_string();
         assert_eq!(
-            std::fs::read(capture.join(format!("{key}.request.body"))).unwrap(),
+            dir.read(capture.join(format!("{key}.request.body")))
+                .unwrap(),
             b"{}"
         );
         assert_eq!(
-            std::fs::read(capture.join(format!("{key}.response.body"))).unwrap(),
+            dir.read(capture.join(format!("{key}.response.body")))
+                .unwrap(),
             b"[credential-contaminated response withheld]"
         );
         let metadata: Value =
-            serde_json::from_slice(&std::fs::read(capture.join(format!("{key}.json"))).unwrap())
+            serde_json::from_slice(&dir.read(capture.join(format!("{key}.json"))).unwrap())
                 .unwrap();
         assert_eq!(
             metadata,
@@ -1441,7 +1452,7 @@ async fn public_run_retains_retry_identities_ordered_lifecycle_metrics_and_both_
     config.recovery.recovery_capture_dir = Some(dir.path().join("capture"));
     let result = ACTIVE.scope(io.clone(), run_agent(config)).await.unwrap();
     assert_eq!(result.final_summary, "DONE");
-    let trace = events(dir.path());
+    let trace = events(&dir);
     let expected: Vec<Value> = expected
         .iter()
         .map(|event| serde_json::to_value(event).unwrap())
@@ -1463,11 +1474,13 @@ async fn public_run_retains_retry_identities_ordered_lifecycle_metrics_and_both_
     for id in [identity(), retry] {
         let key = id.attempt_id;
         assert_eq!(
-            std::fs::read(dir.path().join(format!("capture/{key}.request.body"))).unwrap(),
+            dir.read(dir.path().join(format!("capture/{key}.request.body")))
+                .unwrap(),
             b"{\"model\":\"qwen\",\"stream\":true}"
         );
         assert_eq!(
-            std::fs::read(dir.path().join(format!("capture/{key}.response.body"))).unwrap(),
+            dir.read(dir.path().join(format!("capture/{key}.response.body")))
+                .unwrap(),
             "first\nsecond café\n".as_bytes()
         );
     }
@@ -1493,7 +1506,7 @@ async fn public_run_failure_without_identity_uses_history_for_settlement_and_ret
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("Interrupted"));
-    let trace = events(dir.path());
+    let trace = events(&dir);
     assert_eq!(
         payloads(&trace, "llm.recovery.final_failure"),
         [&json!({"error":expected,"credential_redacted":false})]
@@ -1548,7 +1561,7 @@ async fn public_run_preserves_permanent_status_and_partial_output_failure_eviden
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains(&format!("HTTP Some({status})")));
-        let trace = events(dir.path());
+        let trace = events(&dir);
         assert_eq!(
             payloads(&trace, "llm.recovery.final_failure"),
             [
@@ -1559,7 +1572,7 @@ async fn public_run_preserves_permanent_status_and_partial_output_failure_eviden
             payloads(&trace, "llm.recovery.lifecycle")[1],
             &serde_json::to_value(failed).unwrap()
         );
-        let document = rendered(dir.path());
+        let document = rendered(&dir);
         let assistant = document["sessions"][0]["calls"]
             .as_array()
             .unwrap()
@@ -1576,7 +1589,7 @@ async fn public_run_preserves_permanent_status_and_partial_output_failure_eviden
 #[tokio::test]
 async fn public_run_safe_tool_key_boundaries_keep_truncated_fragments_inert() {
     for complete in [false, true] {
-        let (_dir, io) = workspace();
+        let (dir, io) = workspace();
         let mut output = vec![
             RecoveryStreamEvent::ToolFragment(
                 json!({"index":0,"function":{"arguments":"{\"command\""}}),
@@ -1613,20 +1626,77 @@ async fn public_run_safe_tool_key_boundaries_keep_truncated_fragments_inert() {
         assert_eq!(result.final_summary, "DONE");
         if complete {
             assert_eq!(
-                std::fs::read(io.tool_root.join("marker.txt")).unwrap(),
+                dir.read(io.tool_root.join("marker.txt")).unwrap(),
                 b"executed"
             );
         } else {
-            assert!(!io.tool_root.join("marker.txt").exists());
+            assert!(!dir.exists(io.tool_root.join("marker.txt")));
         }
     }
 }
+/// Script one failed request whose admission is asked for and rejected.
+fn reject_pending_admission(io: &RecoveryIo) -> Value {
+    let error = failure(Outcome::AdmissionRejected, Some(503), Provider::Omlx);
+    let expected = serde_json::to_value(&error).unwrap();
+    io.turns.lock().unwrap().push_back(Script {
+        steps: VecDeque::from([
+            Step::Lifecycle(lifecycle(Transition::AttemptStarted)),
+            wire(),
+            Step::Admission {
+                failure: error.failure.clone(),
+                decision: AdmissionDecision::Reject,
+            },
+            Step::Output(RecoveryStreamEvent::Failed(error)),
+        ]),
+        on_drop: vec![],
+    });
+    expected
+}
+#[tokio::test]
+async fn public_run_rejects_an_admission_command_that_never_answers() {
+    let (dir, io) = workspace();
+    let command = dir.path().join("admit");
+    dir.write(&command, "").unwrap();
+    dir.commands
+        .on(command.to_str().unwrap(), |_| Reply::never());
+    let expected = reject_pending_admission(&io);
+    let mut config = config(&io.tool_root);
+    config.recovery.recover_requests = true;
+    config.recovery.recovery_max_attempts = 2;
+    config.recovery.recovery_admission_command = Some(command);
+    let clock = Arc::new(crate::test_clock::Clock::default());
+    crate::test_clock::ACTIVE
+        .scope(clock.clone(), async {
+            let time = async {
+                clock.wait_for(std::time::Duration::from_secs(5)).await;
+                clock.advance(std::time::Duration::from_secs(5));
+            };
+            let (result, ()) = tokio::join!(ACTIVE.scope(io.clone(), run_agent(config)), time);
+            assert!(format!("{:#}", result.unwrap_err()).contains("AdmissionRejected"));
+        })
+        .await;
+    assert_eq!(io.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        payloads(&events(&dir), "llm.recovery.final_failure"),
+        [&json!({"error":expected,"credential_redacted":false})]
+    );
+}
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "integration: a real admission process, mkfifo"]
 async fn public_run_pending_admission_expires_on_injected_time_without_replaying() {
     use std::io::BufRead;
     use std::os::unix::fs::PermissionsExt;
-    let (dir, io) = workspace();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(dir.path().join("task.md"), "Finish with DONE.\n").unwrap();
+    let io = Arc::new(RecoveryIo {
+        run_io: RunIo::real(),
+        tool_root: root,
+        turns: Mutex::new(VecDeque::new()),
+        requests: Mutex::new(vec![]),
+    });
     for name in ["admission-ready", "admission-control"] {
         assert!(
             std::process::Command::new("mkfifo")
@@ -1662,20 +1732,7 @@ async fn public_run_pending_admission_expires_on_injected_time_without_replaying
     )
     .unwrap();
     std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let error = failure(Outcome::AdmissionRejected, Some(503), Provider::Omlx);
-    let expected = serde_json::to_value(&error).unwrap();
-    io.turns.lock().unwrap().push_back(Script {
-        steps: VecDeque::from([
-            Step::Lifecycle(lifecycle(Transition::AttemptStarted)),
-            wire(),
-            Step::Admission {
-                failure: error.failure.clone(),
-                decision: AdmissionDecision::Reject,
-            },
-            Step::Output(RecoveryStreamEvent::Failed(error)),
-        ]),
-        on_drop: vec![],
-    });
+    let expected = reject_pending_admission(&io);
     let mut config = config(&io.tool_root);
     config.recovery.recover_requests = true;
     config.recovery.recovery_max_attempts = 2;
@@ -1695,7 +1752,10 @@ async fn public_run_pending_admission_expires_on_injected_time_without_replaying
     reader.join().unwrap();
     assert_eq!(io.requests.lock().unwrap().len(), 1);
     assert_eq!(
-        payloads(&events(dir.path()), "llm.recovery.final_failure"),
+        payloads(
+            &events_in(&DiskFiles, dir.path()),
+            "llm.recovery.final_failure"
+        ),
         [&json!({"error":expected,"credential_redacted":false})]
     );
 }
@@ -1710,8 +1770,8 @@ async fn public_run_cancellation_before_terminal_delivery_prevents_completed_too
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("safe worker completion rejected"));
-    assert!(!io.tool_root.join("marker.txt").exists());
-    let trace = events(dir.path());
+    assert!(!dir.exists(io.tool_root.join("marker.txt")));
+    let trace = events(&dir);
     assert_eq!(
         payloads(&trace, "llm.recovery.lifecycle"),
         [

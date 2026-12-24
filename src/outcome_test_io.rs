@@ -19,6 +19,7 @@ tokio::task_local! {
 }
 
 pub(crate) struct OutcomeIo {
+    pub(crate) run_io: crate::project_io::RunIo,
     pub(crate) state: PathBuf,
     pub(crate) tool_root: PathBuf,
     pub(crate) streams: Mutex<VecDeque<Vec<StreamChunk>>>,

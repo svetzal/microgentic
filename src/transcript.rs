@@ -4,8 +4,6 @@ use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 const TEMPLATE: &str = include_str!("transcript_template.html");
@@ -127,7 +125,14 @@ pub fn render_transcript(config: RenderTranscriptConfig) -> Result<RenderTranscr
     if config.inputs.is_empty() {
         bail!("at least one trace file or directory is required");
     }
-    let evidence = load_evidence(config.evidence_file.as_deref())?;
+    let evidence = match &config.evidence_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading transcript evidence {}", path.display()))?;
+            parse_evidence(path, &text)?
+        }
+        None => Vec::new(),
+    };
     let trace_files = discover_trace_files(&config.inputs)?;
     if trace_files.is_empty() {
         bail!("no harness JSONL traces found");
@@ -135,25 +140,14 @@ pub fn render_transcript(config: RenderTranscriptConfig) -> Result<RenderTranscr
 
     let mut sessions = Vec::new();
     for path in trace_files {
-        if let Some(mut session) = parse_session(&path)? {
-            session.evidence = match_evidence(&evidence, &path, &session.id);
-            sessions.push(session);
-        }
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("opening trace {}", path.display()))?;
+        let text = crate::project_io::utf8(bytes)
+            .with_context(|| format!("reading {}", path.display()))?;
+        sessions.extend(traced_session(&path, &text, &evidence)?);
     }
-    if sessions.is_empty() {
-        bail!("no input contained a run.started harness event");
-    }
-    sessions.sort_by(|left, right| left.id.cmp(&right.id));
-
-    let data = serde_json::to_string(&TranscriptDocument {
-        title: &config.title,
-        sessions: &sessions,
-    })?
-    .replace("</", "<\\/");
-    let html = TEMPLATE
-        .replace("__TRANSCRIPT_TITLE__", &escape_html(&config.title))
-        .replace("__TRANSCRIPT_DATA__", &data);
-    if let Some(parent) = config
+    let (html, summary) = render_sessions(sessions, config.output, &config.title)?;
+    if let Some(parent) = summary
         .output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -161,18 +155,66 @@ pub fn render_transcript(config: RenderTranscriptConfig) -> Result<RenderTranscr
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating transcript directory {}", parent.display()))?;
     }
-    std::fs::write(&config.output, html)
-        .with_context(|| format!("writing transcript {}", config.output.display()))?;
+    std::fs::write(&summary.output, html)
+        .with_context(|| format!("writing transcript {}", summary.output.display()))?;
+    Ok(summary)
+}
 
-    Ok(RenderTranscriptSummary {
-        output: config.output,
+/// The session a trace's text records, with the evidence supplied for it.
+/// `None` when the trace is not of a run.
+fn traced_session(
+    path: &Path,
+    text: &str,
+    evidence: &[IndependentEvidence],
+) -> Result<Option<Session>> {
+    Ok(parse_session(path, text)?.map(|mut session| {
+        session.evidence = match_evidence(evidence, path, &session.id);
+        session
+    }))
+}
+
+/// The transcript page for these sessions and what it holds.
+fn render_sessions(
+    mut sessions: Vec<Session>,
+    output: PathBuf,
+    title: &str,
+) -> Result<(String, RenderTranscriptSummary)> {
+    if sessions.is_empty() {
+        bail!("no input contained a run.started harness event");
+    }
+    sessions.sort_by(|left, right| left.id.cmp(&right.id));
+
+    let data = serde_json::to_string(&TranscriptDocument {
+        title,
+        sessions: &sessions,
+    })?
+    .replace("</", "<\\/");
+    let html = TEMPLATE
+        .replace("__TRANSCRIPT_TITLE__", &escape_html(title))
+        .replace("__TRANSCRIPT_DATA__", &data);
+    let summary = RenderTranscriptSummary {
+        output,
         session_count: sessions.len(),
         model_call_count: sessions.iter().map(|session| session.calls.len()).sum(),
         exact_request_snapshot_count: sessions
             .iter()
             .map(|session| session.request_snapshot_count)
             .sum(),
-    })
+    };
+    Ok((html, summary))
+}
+
+/// The page and summary for trace texts already in memory.
+#[cfg(test)]
+pub(crate) fn render_traces(
+    traces: &[(PathBuf, String)],
+    title: &str,
+) -> Result<(String, RenderTranscriptSummary)> {
+    let mut sessions = Vec::new();
+    for (path, text) in traces {
+        sessions.extend(traced_session(path, text, &[])?);
+    }
+    render_sessions(sessions, PathBuf::from("transcript.html"), title)
 }
 
 fn discover_trace_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -205,13 +247,9 @@ fn discover_trace_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(traces.into_iter().collect())
 }
 
-fn load_evidence(path: Option<&Path>) -> Result<Vec<IndependentEvidence>> {
-    let Some(path) = path else {
-        return Ok(Vec::new());
-    };
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading transcript evidence {}", path.display()))?;
-    let evidence: EvidenceFile = serde_json::from_str(&text)
+/// The sessions an evidence file's text describes; `path` is for messages.
+fn parse_evidence(path: &Path, text: &str) -> Result<Vec<IndependentEvidence>> {
+    let evidence: EvidenceFile = serde_json::from_str(text)
         .with_context(|| format!("decoding transcript evidence {}", path.display()))?;
     if evidence.schema_version != EVIDENCE_SCHEMA {
         bail!(
@@ -242,8 +280,8 @@ fn match_evidence(items: &[IndependentEvidence], trace: &Path, label: &str) -> I
         })
 }
 
-fn parse_session(path: &Path) -> Result<Option<Session>> {
-    let records = read_records(path)?;
+fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
+    let records = parse_records(path, text)?;
     if !records.iter().any(|record| record.kind == "run.started") {
         return Ok(None);
     }
@@ -465,29 +503,20 @@ fn parse_session(path: &Path) -> Result<Option<Session>> {
     }))
 }
 
-fn read_records(path: &Path) -> Result<Vec<TraceRecord>> {
-    let file = File::open(path).with_context(|| format!("opening trace {}", path.display()))?;
-    let mut reader = BufReader::new(file);
+/// A trace's records. An incomplete last line, left by a run that is still
+/// going or was killed, is dropped.
+fn parse_records(path: &Path, text: &str) -> Result<Vec<TraceRecord>> {
     let mut records = Vec::new();
-    let mut line_index = 0;
-    loop {
-        let mut line = String::new();
-        let bytes_read = reader
-            .read_line(&mut line)
-            .with_context(|| format!("reading {}", path.display()))?;
-        if bytes_read == 0 {
-            break;
-        }
-        line_index += 1;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let value: Value = match serde_json::from_str(&line) {
+        let value: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(_) if !line.ends_with('\n') => break,
             Err(error) => {
                 return Err(error)
-                    .with_context(|| format!("decoding {} line {}", path.display(), line_index));
+                    .with_context(|| format!("decoding {} line {}", path.display(), index + 1));
             }
         };
         records.push(TraceRecord {
@@ -834,10 +863,6 @@ mod tests {
 
     #[test]
     fn renders_exact_context_continuity_and_generic_evidence() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace_dir = temp.path().join("r01-adaptive-test/traces");
-        std::fs::create_dir_all(&trace_dir).unwrap();
-        let trace = trace_dir.join("run.jsonl");
         let records = [
             json!({"timestamp":"2026-01-01T00:00:00Z","kind":"run.started","payload":{"model":"qwen"}}),
             json!({"timestamp":"2026-01-01T00:00:01Z","kind":"llm.context_assembly.ledger","payload":{"turn":1,"llm_call_depth":0,"utilization":0.1}}),
@@ -850,34 +875,27 @@ mod tests {
             json!({"timestamp":"2026-01-01T00:00:04Z","kind":"agent.validation.repair_hard_failed","payload":{}}),
             json!({"timestamp":"2026-01-01T00:00:05Z","kind":"run.finished","payload":{"final_summary":"DONE"}}),
         ];
-        std::fs::write(
+        let trace: String = records.iter().map(|record| format!("{record}\n")).collect();
+        let evidence = parse_evidence(
+            Path::new("evidence.json"),
+            &json!({"schema_version":EVIDENCE_SCHEMA,"sessions":[{"label":"r01-adaptive-test","reward":"1","passed":2,"failed":0,"output":"PASSED"}]}).to_string(),
+        )
+        .unwrap();
+        let session = traced_session(
+            Path::new("r01-adaptive-test/traces/run.jsonl"),
             &trace,
-            records
-                .iter()
-                .map(|record| format!("{record}\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
-        let evidence = temp.path().join("evidence.json");
-        std::fs::write(
             &evidence,
-            json!({"schema_version":EVIDENCE_SCHEMA,"sessions":[{"label":"r01-adaptive-test","reward":"1","passed":2,"failed":0,"output":"PASSED"}]}).to_string(),
         )
-        .unwrap();
-        let output = temp.path().join("transcript.html");
+        .unwrap()
+        .expect("the trace records a run");
+        assert_eq!(session.evidence.output, "PASSED");
 
-        let summary = render_transcript(RenderTranscriptConfig {
-            inputs: vec![trace_dir],
-            output: output.clone(),
-            title: "Test </script>".to_string(),
-            evidence_file: Some(evidence),
-        })
-        .unwrap();
+        let (html, summary) =
+            render_sessions(vec![session], "transcript.html".into(), "Test </script>").unwrap();
 
         assert_eq!(summary.session_count, 1);
         assert_eq!(summary.model_call_count, 2);
         assert_eq!(summary.exact_request_snapshot_count, 2);
-        let html = std::fs::read_to_string(output).unwrap();
         assert!(html.starts_with("<!doctype html>"));
         assert!(html.contains("Causal exchange timeline"));
         assert!(html.contains("\\/script>"));
@@ -900,11 +918,9 @@ mod tests {
 
     #[test]
     fn rejects_unknown_evidence_schema() {
-        let temp = tempfile::tempdir().unwrap();
-        let evidence = temp.path().join("evidence.json");
-        std::fs::write(&evidence, r#"{"schema_version":"unknown","sessions":[]}"#).unwrap();
+        let evidence = r#"{"schema_version":"unknown","sessions":[]}"#;
 
-        let error = load_evidence(Some(&evidence)).unwrap_err();
+        let error = parse_evidence(Path::new("evidence.json"), evidence).unwrap_err();
 
         assert!(
             error
@@ -915,18 +931,12 @@ mod tests {
 
     #[test]
     fn ignores_an_incomplete_final_trace_record() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run.jsonl");
-        std::fs::write(
-            &trace,
-            concat!(
-                "{\"timestamp\":\"2026-01-01T00:00:00Z\",\"kind\":\"run.started\",\"payload\":{}}\n",
-                "{\"timestamp\":\"2026-01-01T00:00:01Z\",\"kind\":\"llm.stream.progress\"",
-            ),
-        )
-        .unwrap();
+        let trace = concat!(
+            "{\"timestamp\":\"2026-01-01T00:00:00Z\",\"kind\":\"run.started\",\"payload\":{}}\n",
+            "{\"timestamp\":\"2026-01-01T00:00:01Z\",\"kind\":\"llm.stream.progress\"",
+        );
 
-        let records = read_records(&trace).unwrap();
+        let records = parse_records(Path::new("run.jsonl"), trace).unwrap();
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].kind, "run.started");
@@ -934,11 +944,7 @@ mod tests {
 
     #[test]
     fn rejects_a_malformed_complete_trace_record() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run.jsonl");
-        std::fs::write(&trace, "{not-json}\n").unwrap();
-
-        let error = read_records(&trace).unwrap_err();
+        let error = parse_records(Path::new("run.jsonl"), "{not-json}\n").unwrap_err();
 
         assert!(error.to_string().contains("line 1"));
     }

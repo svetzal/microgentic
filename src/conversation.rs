@@ -2,13 +2,13 @@
 use crate::agent::{AgentRunConfig, AgentRunSummary, Provider};
 pub(crate) use crate::context_snapshot::ContextSnapshot;
 use crate::context_snapshot::RequestFacts;
+use crate::project_io::{ProjectFiles, RunIo};
 use anyhow::{Context, Result, bail};
 use mojentic::llm::gateway::ReasoningEffort;
 use mojentic::llm::models::{LlmMessage, MessageRole};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
@@ -106,16 +106,13 @@ pub(crate) struct SessionState {
     context_window: Option<crate::context_window::ContextWindow>,
 }
 
-pub(crate) fn load_saved(path: &Path) -> Result<SessionState> {
-    let file = std::fs::File::open(path)
+const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) fn load_saved(files: &dyn ProjectFiles, path: &Path) -> Result<SessionState> {
+    let bytes = files
+        .read_up_to(path, MAX_STATE_BYTES as u64 + 1)
         .with_context(|| format!("reading saved conversation {}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 64 * 1024 * 1024 {
-        bail!("conversation state exceeds the 64 MiB limit");
-    }
-    let state: SessionState =
-        serde_json::from_slice(&bytes).context("reading conversation state")?;
+    let state = decode_state(&bytes)?;
     if state.schema_version != "microgentic_conversation.v1" {
         bail!("unsupported saved conversation version");
     }
@@ -123,13 +120,23 @@ pub(crate) fn load_saved(path: &Path) -> Result<SessionState> {
     Ok(state)
 }
 
-pub(crate) fn save_saved(path: &Path, state: &SessionState) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("session parent")?)?;
-    serde_json::to_writer(&mut file, state)?;
-    file.write_all(b"\n")?;
-    file.as_file().sync_all()?;
-    file.persist(path).context("saving conversation state")?;
-    Ok(())
+fn decode_state(bytes: &[u8]) -> Result<SessionState> {
+    if bytes.len() > MAX_STATE_BYTES {
+        bail!("conversation state exceeds the 64 MiB limit");
+    }
+    serde_json::from_slice(bytes).context("reading conversation state")
+}
+
+pub(crate) fn save_saved(
+    files: &dyn ProjectFiles,
+    path: &Path,
+    state: &SessionState,
+) -> Result<()> {
+    let mut content = serde_json::to_vec(state)?;
+    content.push(b'\n');
+    files
+        .replace(path, &content)
+        .context("saving conversation state")
 }
 
 #[derive(Debug)]
@@ -193,28 +200,22 @@ pub(crate) fn message_document(message: String) -> String {
 
 impl ConversationRun {
     fn open(
+        io: &RunIo,
         path: &Path,
         config: &AgentRunConfig,
         prompt: String,
         events: UnboundedSender<ConversationEvent>,
     ) -> Result<Self> {
-        let root = std::env::current_dir()?.canonicalize()?;
+        let root = io.files().canonicalize(&(io.working_dir)()?)?;
         let parent = path
             .parent()
             .context("session state needs a parent directory")?;
-        if parent.canonicalize()?.starts_with(&root) {
+        if io.files().canonicalize(parent)?.starts_with(&root) {
             bail!("conversation state must be outside the project directory");
         }
-        let mut state = match std::fs::File::open(path) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                file.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-                if bytes.len() > 64 * 1024 * 1024 {
-                    bail!("conversation state exceeds the 64 MiB limit");
-                }
-                serde_json::from_slice::<SessionState>(&bytes)
-                    .context("reading conversation state")?
-            }
+        let saved = io.files().read_up_to(path, MAX_STATE_BYTES as u64 + 1);
+        let mut state = match saved {
+            Ok(bytes) => decode_state(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => SessionState {
                 schema_version: "microgentic_conversation.v1".into(),
                 root: root.clone(),
@@ -520,11 +521,11 @@ impl ConversationRun {
         }
     }
 
-    fn save(&self, path: &Path, error: Option<String>) -> Result<()> {
+    fn save(&self, files: &dyn ProjectFiles, path: &Path, error: Option<String>) -> Result<()> {
         let mut state = self.state.lock().expect("conversation mutex poisoned");
         state.last_error = error;
         state.resume_notice = false;
-        save_saved(path, &state)
+        save_saved(files, path, &state)
     }
 }
 
@@ -635,9 +636,10 @@ pub(crate) async fn run_worker(
     path: PathBuf,
     config_path: Option<PathBuf>,
 ) -> Result<()> {
-    let _worker = crate::sessions::Lease::worker(&path)?;
+    let io = RunIo::current();
+    let _worker = crate::sessions::Lease::worker(io.files(), &path)?;
     let (events, mut receiver) = unbounded_channel();
-    let conversation = Arc::new(ConversationRun::open(&path, &config, prompt, events)?);
+    let conversation = Arc::new(ConversationRun::open(&io, &path, &config, prompt, events)?);
     conversation
         .state
         .lock()
@@ -681,7 +683,7 @@ pub(crate) async fn run_worker(
                 (!summary.outcome.is_success()).then(|| summary.outcome.to_string())
             })
         });
-    let saved = conversation.save(&path, continuity_warning);
+    let saved = conversation.save(io.files(), &path, continuity_warning);
     match (&result, &saved) {
         (Ok(summary), Ok(())) => conversation.emit(ConversationEvent::Finished {
             summary: json!(summary),

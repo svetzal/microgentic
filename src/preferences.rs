@@ -1,8 +1,8 @@
 //! User-facing defaults only; run policy remains in the existing runtime.
 use crate::agent::Provider;
+use crate::project_io::{ProjectFiles, RunIo};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,12 +97,21 @@ pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
 }
 
 pub fn load(path: &Path) -> Result<Option<Preferences>> {
-    let text = match std::fs::read_to_string(path) {
+    load_in(RunIo::current().files(), path)
+}
+
+fn load_in(files: &dyn ProjectFiles, path: &Path) -> Result<Option<Preferences>> {
+    let text = match files.read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
-    let config: Preferences = serde_json::from_str(&text).with_context(|| {
+    parse(path, &text).map(Some)
+}
+
+/// The preferences in a configuration file's text; `path` is for messages.
+fn parse(path: &Path, text: &str) -> Result<Preferences> {
+    let config: Preferences = serde_json::from_str(text).with_context(|| {
         format!(
             "invalid configuration {}; repair this JSON file, then retry microgentic setup",
             path.display()
@@ -111,23 +120,29 @@ pub fn load(path: &Path) -> Result<Option<Preferences>> {
     config
         .validate()
         .with_context(|| format!("invalid configuration {}", path.display()))?;
-    Ok(Some(config))
+    Ok(config)
 }
 
 pub fn save(path: &Path, preferences: &Preferences) -> Result<()> {
-    preferences.validate()?;
+    save_in(RunIo::current().files(), path, preferences)
+}
+
+fn save_in(files: &dyn ProjectFiles, path: &Path, preferences: &Preferences) -> Result<()> {
+    let text = serialize(preferences)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut file, preferences)?;
-    file.write_all(b"\n")?;
-    file.as_file().sync_all()?;
-    file.persist(path)
-        .with_context(|| format!("saving {}", path.display()))?;
-    Ok(())
+    files.create_dir_all(parent)?;
+    files
+        .replace(path, text.as_bytes())
+        .with_context(|| format!("saving {}", path.display()))
+}
+
+/// The text of a configuration file holding valid `preferences`.
+fn serialize(preferences: &Preferences) -> Result<String> {
+    preferences.validate()?;
+    Ok(serde_json::to_string_pretty(preferences)? + "\n")
 }
 
 pub fn state_root() -> Result<PathBuf> {
@@ -148,56 +163,73 @@ pub fn state_root() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_io::memory::MemoryProject;
 
     #[test]
     fn save_is_reusable_and_model_default_effort_stays_unset() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        assert!(load(&path).unwrap().is_none());
-        save(&path, &Preferences::default()).unwrap();
-        let mut prefs = load(&path).unwrap().unwrap();
+        let files = MemoryProject::new();
+        let path = files.path().join("config.json");
+        assert!(load_in(&files, &path).unwrap().is_none());
+        save_in(&files, &path, &Preferences::default()).unwrap();
+        let mut prefs = load_in(&files, &path).unwrap().unwrap();
         assert!(prefs.reasoning_effort.is_none());
         prefs.provider = Provider::Ollama;
         prefs.model = "my-model".into();
         prefs.reasoning_effort = Some("low".into());
-        save(&path, &prefs).unwrap();
-        assert_eq!(load(&path).unwrap().unwrap().model, "my-model");
+        save_in(&files, &path, &prefs).unwrap();
+        assert_eq!(load_in(&files, &path).unwrap().unwrap().model, "my-model");
         prefs.reasoning_effort = Some("unsupported".into());
-        assert!(save(&path, &prefs).is_err());
+        assert!(save_in(&files, &path, &prefs).is_err());
         assert_eq!(
-            load(&path).unwrap().unwrap().reasoning_effort.as_deref(),
+            load_in(&files, &path)
+                .unwrap()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
             Some("low")
         );
     }
 
     #[test]
     fn model_interaction_limit_round_trips_and_rejects_zero() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        save(&path, &Preferences::default()).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let files = MemoryProject::new();
+        let path = files.path().join("config.json");
+        save_in(&files, &path, &Preferences::default()).unwrap();
+        let text = files.read_to_string(&path).unwrap();
         assert!(!text.contains("max_model_interactions"), "{text}");
-        assert_eq!(load(&path).unwrap().unwrap().max_model_interactions, None);
+        assert_eq!(
+            load_in(&files, &path)
+                .unwrap()
+                .unwrap()
+                .max_model_interactions,
+            None
+        );
         let prefs = Preferences {
             max_model_interactions: Some(140),
             ..Default::default()
         };
-        save(&path, &prefs).unwrap();
+        save_in(&files, &path, &prefs).unwrap();
         assert_eq!(
-            load(&path).unwrap().unwrap().max_model_interactions,
+            load_in(&files, &path)
+                .unwrap()
+                .unwrap()
+                .max_model_interactions,
             Some(140)
         );
         let zero = Preferences {
             max_model_interactions: Some(0),
             ..Default::default()
         };
-        let error = save(&path, &zero).unwrap_err().to_string();
+        let error = save_in(&files, &path, &zero).unwrap_err().to_string();
         assert!(
             error.contains("max_model_interactions must be greater than zero"),
             "{error}"
         );
         assert_eq!(
-            load(&path).unwrap().unwrap().max_model_interactions,
+            load_in(&files, &path)
+                .unwrap()
+                .unwrap()
+                .max_model_interactions,
             Some(140)
         );
     }

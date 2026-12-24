@@ -1,8 +1,8 @@
+use crate::project_io::{AppendFile, ProjectFiles, RunIo};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 /// Where trace lines go: the run's file, or memory for tests that do no I/O.
 #[derive(Debug)]
 enum Sink {
-    File(File),
+    File(Box<dyn AppendFile>),
     #[cfg(test)]
     Memory(Vec<u8>),
 }
@@ -48,17 +48,23 @@ pub struct TraceRecorder {
 
 impl TraceRecorder {
     pub fn create(dir: &Path) -> Result<Self> {
-        Self::create_for_conversation(dir, None, false)
+        Self::create_in(RunIo::current().files(), dir)
+    }
+
+    pub(crate) fn create_in(files: &dyn ProjectFiles, dir: &Path) -> Result<Self> {
+        Self::create_for_conversation(files, dir, None, false)
     }
 
     pub(crate) fn create_for_conversation(
+        files: &dyn ProjectFiles,
         dir: &Path,
         conversation: Option<Arc<crate::conversation::ConversationRun>>,
         natural_replies: bool,
     ) -> Result<Self> {
-        std::fs::create_dir_all(dir)
+        files
+            .create_dir_all(dir)
             .with_context(|| format!("creating trace directory {}", dir.display()))?;
-        let (path, file) = create_unique_trace(dir, Utc::now())?;
+        let (path, file) = create_unique_trace(files, dir, Utc::now())?;
         Ok(Self {
             path,
             sink: Mutex::new(Sink::File(file)),
@@ -221,10 +227,14 @@ fn trace_file_name(started: DateTime<Utc>, attempt: usize) -> String {
 /// Each name is claimed with an exclusive create, so runs that start at the
 /// same instant, in this process or another, each get their own file and
 /// never wait.
-fn create_unique_trace(dir: &Path, started: DateTime<Utc>) -> Result<(PathBuf, File)> {
+fn create_unique_trace(
+    files: &dyn ProjectFiles,
+    dir: &Path,
+    started: DateTime<Utc>,
+) -> Result<(PathBuf, Box<dyn AppendFile>)> {
     for attempt in 0..MAX_TRACE_NAME_ATTEMPTS {
         let path = dir.join(trace_file_name(started, attempt));
-        match OpenOptions::new().create_new(true).append(true).open(&path) {
+        match files.create_new(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -270,6 +280,7 @@ pub fn error_payload(error: &anyhow::Error) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_io::{DiskFiles, memory::MemoryProject};
     use chrono::TimeZone;
     use std::collections::BTreeSet;
 
@@ -278,25 +289,11 @@ mod tests {
             + chrono::Duration::nanoseconds(123_456_789)
     }
 
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    }
-
-    #[tokio::test]
-    async fn an_in_memory_recorder_reads_back_its_events_in_order() {
+    #[test]
+    fn an_in_memory_recorder_reads_back_its_events_in_order() {
         let recorder = TraceRecorder::in_memory();
-        // A credential scope keeps redaction away from the environment.
-        crate::recovery::TEST_CREDENTIALS
-            .scope(Vec::new(), async {
-                recorder.event("run.started", json!({"turn": 1})).unwrap();
-                recorder.event("run.finished", json!({"turn": 2})).unwrap();
-            })
-            .await;
+        recorder.event("run.started", json!({"turn": 1})).unwrap();
+        recorder.event("run.finished", json!({"turn": 2})).unwrap();
         let events: Vec<(Value, Value)> = recorder
             .recorded_jsonl()
             .lines()
@@ -328,9 +325,9 @@ mod tests {
     /// creation order.
     #[test]
     fn runs_at_the_same_instant_get_distinct_files_in_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = MemoryProject::new();
         let created: Vec<PathBuf> = (0..12)
-            .map(|_| create_unique_trace(dir.path(), instant()).unwrap().0)
+            .map(|_| create_unique_trace(&dir, dir.path(), instant()).unwrap().0)
             .collect();
         let unique: BTreeSet<&PathBuf> = created.iter().collect();
         assert_eq!(unique.len(), 12, "{created:?}");
@@ -338,32 +335,31 @@ mod tests {
         let mut sorted = created.clone();
         sorted.sort();
         assert_eq!(sorted, created);
-        assert_eq!(
-            names(dir.path())[11],
-            "run-20261017T093005.123456789Z_11.jsonl"
-        );
+        assert_eq!(dir.read_dir(dir.path()).unwrap(), created);
+        assert!(created[11].ends_with("run-20261017T093005.123456789Z_11.jsonl"));
     }
 
     /// A name that is taken is never truncated or appended to.
     #[test]
     fn an_existing_trace_is_never_overwritten() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = MemoryProject::new();
         let taken = dir.path().join(trace_file_name(instant(), 0));
-        std::fs::write(&taken, "prior evidence\n").unwrap();
-        let (path, mut file) = create_unique_trace(dir.path(), instant()).unwrap();
+        dir.write(&taken, "prior evidence\n").unwrap();
+        let (path, mut file) = create_unique_trace(&dir, dir.path(), instant()).unwrap();
         writeln!(file, "new run").unwrap();
         assert_ne!(path, taken);
-        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "prior evidence\n");
+        assert_eq!(dir.read_to_string(&taken).unwrap(), "prior evidence\n");
     }
 
     /// Recorders created back to back, and from many threads at once, in
     /// one directory all succeed with their own files.
     #[test]
+    #[ignore = "integration: exclusive file creation"]
     fn rapid_and_concurrent_recorders_share_a_directory() {
         let dir = tempfile::tempdir().unwrap();
         let sequential: Vec<PathBuf> = (0..20)
             .map(|_| {
-                TraceRecorder::create(dir.path())
+                TraceRecorder::create_in(&DiskFiles, dir.path())
                     .unwrap()
                     .path()
                     .to_path_buf()
@@ -373,7 +369,7 @@ mod tests {
             let handles: Vec<_> = (0..16)
                 .map(|_| {
                     scope.spawn(|| {
-                        let recorder = TraceRecorder::create(dir.path()).unwrap();
+                        let recorder = TraceRecorder::create_in(&DiskFiles, dir.path()).unwrap();
                         recorder.event("run.started", json!({})).unwrap();
                         recorder.path().to_path_buf()
                     })
@@ -386,7 +382,7 @@ mod tests {
         });
         let all: BTreeSet<PathBuf> = sequential.iter().chain(&concurrent).cloned().collect();
         assert_eq!(all.len(), 36);
-        assert_eq!(names(dir.path()).len(), 36);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 36);
         for path in &concurrent {
             let text = std::fs::read_to_string(path).unwrap();
             assert_eq!(text.lines().count(), 1, "{}: {text}", path.display());

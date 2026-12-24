@@ -596,29 +596,28 @@ mod tests {
     /// the placeholder baked into that fixture.
     const SAMPLE_GOAL: &str = "SAMPLE_GOAL_PLACEHOLDER";
 
-    fn fixture(relative_path: &str) -> String {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("fixtures/prompts")
-            .join(relative_path);
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()))
+    /// A committed prompt, read when the tests are compiled.
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!("../../fixtures/prompts/", $name))
+        };
     }
 
     #[test]
     fn system_guidance_matches_committed_fixture_byte_for_byte() {
-        assert_eq!(system_prompt(), fixture("system.txt"));
+        assert_eq!(system_prompt(), fixture!("system.txt"));
     }
 
     #[test]
     fn run_guidance_matches_committed_fixture_byte_for_byte() {
-        assert_eq!(run_prompt(SAMPLE_GOAL), fixture("run.txt"));
+        assert_eq!(run_prompt(SAMPLE_GOAL), fixture!("run.txt"));
     }
 
     #[test]
     fn post_write_nudge_after_empty_turn_matches_committed_fixture() {
         assert_eq!(
             post_write_validation_nudge(false),
-            fixture("post_write_nudge_after_empty_turn.txt")
+            fixture!("post_write_nudge_after_empty_turn.txt")
         );
     }
 
@@ -626,13 +625,13 @@ mod tests {
     fn post_write_nudge_after_final_text_matches_committed_fixture() {
         assert_eq!(
             post_write_validation_nudge(true),
-            fixture("post_write_nudge.txt")
+            fixture!("post_write_nudge.txt")
         );
     }
 
     #[test]
     fn repair_ladder_suffix_matches_committed_fixture() {
-        assert_eq!(REPAIR_LADDER_SUFFIX, fixture("repair.txt"));
+        assert_eq!(REPAIR_LADDER_SUFFIX, fixture!("repair.txt"));
     }
 
     #[test]
@@ -640,9 +639,9 @@ mod tests {
         // Parity/determinism: calling twice must produce identical text,
         // matching the same committed fixture both times.
         assert_eq!(system_prompt(), system_prompt());
-        assert_eq!(system_prompt(), fixture("system.txt"));
+        assert_eq!(system_prompt(), fixture!("system.txt"));
         assert_eq!(run_prompt(SAMPLE_GOAL), run_prompt(SAMPLE_GOAL));
-        assert_eq!(run_prompt(SAMPLE_GOAL), fixture("run.txt"));
+        assert_eq!(run_prompt(SAMPLE_GOAL), fixture!("run.txt"));
     }
 
     #[test]

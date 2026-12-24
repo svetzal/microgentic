@@ -1,7 +1,8 @@
 //! Read-only stash inventories. Object IDs survive reflog index renumbering.
+use crate::project_io::{CommandRequest, ProjectCommands, RunIo};
 use serde::Serialize;
+use std::process::Output;
 use std::{collections::BTreeMap, path::Path, time::Duration};
-use tokio::process::Command;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -15,38 +16,50 @@ pub enum Inventory {
 }
 
 /// Run one read-only Git command with a timeout and no optional locks.
-pub(crate) async fn git(root: &Path, args: &[&str]) -> Option<std::process::Output> {
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .env("LC_ALL", "C")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()
+pub(crate) async fn git(
+    commands: &dyn ProjectCommands,
+    root: &Path,
+    args: &[&str],
+) -> Option<Output> {
+    let mut request = CommandRequest::new("git", args).in_directory(root);
+    request.env = vec![("LC_ALL", "C"), ("GIT_OPTIONAL_LOCKS", "0")];
+    tokio::time::timeout(Duration::from_secs(10), commands.run(request))
+        .await
+        .ok()?
+        .ok()
 }
 
 pub async fn capture(root: &Path) -> Inventory {
-    let Some(repo) = git(root, &["rev-parse", "--absolute-git-dir"]).await else {
+    capture_in(RunIo::current().project.commands.as_ref(), root).await
+}
+
+pub(crate) async fn capture_in(commands: &dyn ProjectCommands, root: &Path) -> Inventory {
+    let Some(repository) = git(commands, root, &["rev-parse", "--absolute-git-dir"]).await else {
         return Inventory::Unknown;
     };
-    if !repo.status.success() {
-        return if String::from_utf8_lossy(&repo.stderr).contains("not a git repository") {
+    let stashes = if repository.status.success() {
+        git(commands, root, &["stash", "list", "--format=%H"]).await
+    } else {
+        None
+    };
+    inventory_from_output(repository, stashes)
+}
+
+/// The inventory in what `git rev-parse --absolute-git-dir` and then
+/// `git stash list --format=%H` printed; `None` when the list did not run.
+fn inventory_from_output(repository: Output, stashes: Option<Output>) -> Inventory {
+    if !repository.status.success() {
+        return if String::from_utf8_lossy(&repository.stderr).contains("not a git repository") {
             Inventory::NotRepository
         } else {
             Inventory::Unknown
         };
     }
-    let Some(stashes) = git(root, &["stash", "list", "--format=%H"]).await else {
+    let Some(stashes) = stashes else {
         return Inventory::Unknown;
     };
     let (Ok(directory), Ok(ids)) = (
-        String::from_utf8(repo.stdout),
+        String::from_utf8(repository.stdout),
         String::from_utf8(stashes.stdout),
     ) else {
         return Inventory::Unknown;
@@ -169,6 +182,7 @@ pub fn entry_prompt(inventory: &Inventory) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_io::memory::Reply;
     fn known(ids: &[&str]) -> Inventory {
         Inventory::Captured {
             git_directory: "/repo/.git".into(),
@@ -193,7 +207,57 @@ mod tests {
         assert!(!compare(&Inventory::NotRepository, &Inventory::NotRepository).blocks_done());
         assert!(compare(&Inventory::NotRepository, &known(&["a"])).blocks_done());
     }
+    #[test]
+    fn git_output_becomes_an_inventory_or_stays_unknown() {
+        let directory = || Reply::exit(0).stdout("/repo/.git\n").output();
+        let listed = |ids: &str| {
+            inventory_from_output(directory(), Some(Reply::exit(0).stdout(ids).output()))
+        };
+        let (short, long) = ("a1".repeat(20), "b2".repeat(32));
+        assert_eq!(listed(""), known(&[]));
+        assert_eq!(
+            listed(&format!("{short}\n{long}\n")),
+            known(&[&short, &long])
+        );
+        for malformed in ["stash@{0}\n".to_owned(), "g1".repeat(20), "a1".repeat(19)] {
+            assert_eq!(listed(&malformed), Inventory::Unknown, "{malformed}");
+        }
+        assert_eq!(inventory_from_output(directory(), None), Inventory::Unknown);
+        assert_eq!(
+            inventory_from_output(directory(), Some(Reply::exit(1).output())),
+            Inventory::Unknown
+        );
+        let not_utf8 = Output {
+            stdout: vec![0xff],
+            ..Reply::exit(0).output()
+        };
+        assert_eq!(
+            inventory_from_output(directory(), Some(not_utf8)),
+            Inventory::Unknown
+        );
+        let empty = Reply::exit(0).stdout("\n").output();
+        assert_eq!(
+            inventory_from_output(empty, Some(Reply::exit(0).output())),
+            Inventory::Unknown
+        );
+    }
+
+    #[test]
+    fn only_a_missing_repository_is_reported_as_one() {
+        let failed =
+            |stderr: &str| inventory_from_output(Reply::exit(128).stderr(stderr).output(), None);
+        assert_eq!(
+            failed("fatal: not a git repository (or any of the parent directories): .git\n"),
+            Inventory::NotRepository
+        );
+        assert_eq!(
+            failed("fatal: detected dubious ownership in repository\n"),
+            Inventory::Unknown
+        );
+    }
+
     #[tokio::test]
+    #[ignore = "integration: git"]
     async fn real_inventory_preserves_stashes_and_recognizes_resolution() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

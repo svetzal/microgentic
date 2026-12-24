@@ -25,7 +25,10 @@ fn progress(
 
 fn baseline(wire: Wire) {
     let workspace = Workspace::new();
-    std::fs::write(workspace.base.join("task.md"), "Finish with DONE.\n").unwrap();
+    workspace
+        .files
+        .write(workspace.base.join("task.md"), "Finish with DONE.\n")
+        .unwrap();
     let mut chunks = vec![];
     if wire == Wire::Ollama {
         chunks.extend([progress(1, 0, 0, false), progress(2, 0, 20, false)]);
@@ -96,13 +99,15 @@ fn baseline(wire: Wire) {
     assert_eq!(report["final_summary"], "DONE");
     assert_eq!(report["max_model_interactions"], 1);
     let trace_path = std::path::Path::new(report["trace_file"].as_str().unwrap());
-    let traces: Vec<_> = std::fs::read_dir(trace_path.parent().unwrap())
+    let traces: Vec<_> = workspace
+        .files
+        .read_dir(trace_path.parent().unwrap())
         .unwrap()
-        .map(|entry| entry.unwrap().path())
+        .into_iter()
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
         .collect();
     assert_eq!(traces, [trace_path]);
-    let trace = std::fs::read_to_string(trace_path).unwrap();
+    let trace = workspace.files.read_to_string(trace_path).unwrap();
     let events: Vec<Value> = trace
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -223,13 +228,19 @@ fn baseline(wire: Wire) {
         {
             assert_eq!(&sample[key], value, "throughput field {key}");
         }
-        let persisted =
-            std::fs::read_to_string(workspace.base.join("model-throughput.jsonl")).unwrap();
+        let persisted = workspace
+            .files
+            .read_to_string(workspace.base.join("model-throughput.jsonl"))
+            .unwrap();
         assert_eq!(persisted.lines().count(), 1);
         assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), *sample);
     } else {
         assert_eq!(kinds, ["llm.stream.thinking", "agent.stream.chunk"]);
-        assert!(!workspace.base.join("model-throughput.jsonl").exists());
+        assert!(
+            !workspace
+                .files
+                .exists(workspace.base.join("model-throughput.jsonl"))
+        );
     }
     let thinking = telemetry
         .iter()

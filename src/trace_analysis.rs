@@ -340,6 +340,11 @@ pub fn analyze_trace(path: impl AsRef<Path>) -> Result<TraceAnalysis> {
     let path = path.as_ref();
     let content =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    analyze_trace_text(path, &content)
+}
+
+/// Analyze a trace file's text; `path` names it in the result and messages.
+pub(crate) fn analyze_trace_text(path: &Path, content: &str) -> Result<TraceAnalysis> {
     let mut analysis = TraceAnalysis {
         trace_file: path.to_path_buf(),
         status: "unknown".to_string(),
@@ -1053,13 +1058,20 @@ fn pressure_rank(band: &str) -> u8 {
 mod tests {
     use super::*;
 
+    /// A committed trace, read when the tests are compiled.
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!("../fixtures/traces/", $name))
+        };
+    }
+
+    fn analyze(trace: &str) -> TraceAnalysis {
+        analyze_trace_text(Path::new("run-test.jsonl"), trace).unwrap()
+    }
+
     #[test]
     fn analyzes_context_assembly_trace_events() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-test.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-06-11T00:00:00Z","kind":"run.started","payload":{"model":"qwen","goal_file":"/tmp/task.md","max_tool_iterations":50,"context_window_tokens":1000,"packet_type":"narrow-patch","expected_output_tokens":2048,"assembly_policy":"append_summarized_tool_transcript"}}
+        let trace = r#"{"timestamp":"2026-06-11T00:00:00Z","kind":"run.started","payload":{"model":"qwen","goal_file":"/tmp/task.md","max_tool_iterations":50,"context_window_tokens":1000,"packet_type":"narrow-patch","expected_output_tokens":2048,"assembly_policy":"append_summarized_tool_transcript"}}
 {"timestamp":"2026-06-11T00:00:01Z","kind":"llm.context_assembly.ledger","payload":{"estimated_tokens":100,"utilization":0.10,"pressure_band":"green","delta_chars_from_previous_call":null,"assembly_policy":"append_summarized_tool_transcript"}}
 {"timestamp":"2026-06-11T00:00:01Z","kind":"llm.provider_request.assembled","payload":{"schema_version":"provider_request.v1","turn":1,"llm_call_depth":0,"messages":[]}}
 {"timestamp":"2026-06-11T00:00:02Z","kind":"llm.context_assembly.appended","payload":{"component":"tool_result","message_chars":400}}
@@ -1071,11 +1083,9 @@ mod tests {
 {"timestamp":"2026-06-11T00:00:04Z","kind":"llm.stream.metrics","payload":{"eval_count":200,"tokens_per_second":4.5,"packet_type":"narrow-patch","expected_output_tokens":2048}}
 {"timestamp":"2026-06-11T00:00:05Z","kind":"tool.shell_command","payload":{"command":"cargo test","validation_probe":true,"status":101,"success":false,"repair_required":{"active":true}}}
 {"timestamp":"2026-06-11T00:00:06Z","kind":"run.finished","payload":{"final_summary":"DONE"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert_eq!(analysis.status, "finished");
         assert_eq!(analysis.model.as_deref(), Some("qwen"));
@@ -1109,21 +1119,15 @@ mod tests {
 
     #[test]
     fn analyzes_normalized_response_tool_call_coverage_and_batch_size() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-response-tools.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-08-21T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
+        let trace = r#"{"timestamp":"2026-08-21T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
 {"timestamp":"2026-08-21T00:00:01Z","kind":"llm.stream.tool_calls_completed","payload":{"tool_call_count":3}}
 {"timestamp":"2026-08-21T00:00:01Z","kind":"llm.response.tool_call.normalized","payload":{"response_index":0,"arguments_complete":true}}
 {"timestamp":"2026-08-21T00:00:01Z","kind":"llm.response.tool_call.normalized","payload":{"response_index":1,"arguments_complete":false}}
 {"timestamp":"2026-08-21T00:00:01Z","kind":"llm.response.tool_call.normalized","payload":{"response_index":2,"arguments_complete":true}}
 {"timestamp":"2026-08-21T00:00:02Z","kind":"run.finished","payload":{"final_summary":"DONE"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert_eq!(analysis.response_tool_call_batch_count, 1);
         assert_eq!(analysis.reported_response_tool_call_count, 3);
@@ -1135,21 +1139,15 @@ mod tests {
 
     #[test]
     fn analyzes_semantic_context_selection_metrics() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-semantic-context.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-08-06T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
+        let trace = r#"{"timestamp":"2026-08-06T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
 {"timestamp":"2026-08-06T00:00:01Z","kind":"semantic_context.analysis.started","payload":{"analyzer_model":"curator","candidate_count":3}}
 {"timestamp":"2026-08-06T00:00:02Z","kind":"semantic_context.analysis.completed","payload":{"duration_ms":875}}
 {"timestamp":"2026-08-06T00:00:02Z","kind":"semantic_context.policy.evaluated","payload":{"accepted":true,"selected_ids":["format","api"],"injected_chars":640,"violations":[]}}
 {"timestamp":"2026-08-06T00:00:02Z","kind":"semantic_context.injected","payload":{"selected_ids":["format","api"],"injected_chars":680}}
 {"timestamp":"2026-08-06T00:00:03Z","kind":"run.finished","payload":{"final_summary":"DONE"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert!(analysis.semantic_context_enabled);
         assert_eq!(
@@ -1169,22 +1167,16 @@ mod tests {
 
     #[test]
     fn analyzes_native_initial_context_and_semantic_advisory_metrics() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-initial-context.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-08-06T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
+        let trace = r#"{"timestamp":"2026-08-06T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
 {"timestamp":"2026-08-06T00:00:01Z","kind":"initial_context.catalog.resolved","payload":{"required_ids":["policy"],"selectable_ids":["format"],"excluded_ids":["private"]}}
 {"timestamp":"2026-08-06T00:00:01Z","kind":"semantic_advisory.requested","payload":{"advisory_kind":"initial_context_selection","model":"small"}}
 {"timestamp":"2026-08-06T00:00:02Z","kind":"semantic_advisory.completed","payload":{"advisory_kind":"initial_context_selection","duration_ms":425}}
 {"timestamp":"2026-08-06T00:00:02Z","kind":"initial_context.policy.evaluated","payload":{"accepted":true,"required_ids":["policy"],"advisory_selected_ids":["format"],"excluded_ids":["private"],"total_guidance_chars":420,"violations":[]}}
 {"timestamp":"2026-08-06T00:00:02Z","kind":"initial_context.assembled","payload":{"catalog_enabled":true,"required_ids":["policy"],"advisory_selected_ids":["format"],"excluded_ids":["private"],"guidance_chars":420,"worker_message_chars":900,"components":[{"id":"policy"},{"id":"format"}]}}
 {"timestamp":"2026-08-06T00:00:03Z","kind":"run.finished","payload":{"final_summary":"DONE"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert_eq!(analysis.semantic_advisory_call_count, 1);
         assert_eq!(
@@ -1208,22 +1200,16 @@ mod tests {
 
     #[test]
     fn analyzes_acceptance_ledger_coverage_and_staleness() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-acceptance-ledger.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-09-01T00:00:00Z","kind":"run.started","payload":{"model":"worker","acceptance_ledger":true}}
+        let trace = r#"{"timestamp":"2026-09-01T00:00:00Z","kind":"run.started","payload":{"model":"worker","acceptance_ledger":true}}
 {"timestamp":"2026-09-01T00:00:01Z","kind":"acceptance_ledger.planned","payload":{"entry_count":3,"authority":"coverage_only"}}
 {"timestamp":"2026-09-01T00:00:02Z","kind":"acceptance_ledger.delivered","payload":{"entry_count":3,"entry_ids":["req-a","req-b","inter-ab"]}}
 {"timestamp":"2026-09-01T00:00:03Z","kind":"tool.submit_acceptance_evidence","payload":{"accepted_ids":["req-a","req-b"],"mutation_epoch":2,"incomplete_ids":["inter-ab"],"coverage_complete":false,"authority":"coverage_only"}}
 {"timestamp":"2026-09-01T00:00:04Z","kind":"tool.submit_acceptance_evidence","payload":{"accepted_ids":["inter-ab"],"mutation_epoch":2,"incomplete_ids":[],"coverage_complete":true,"authority":"coverage_only"}}
 {"timestamp":"2026-09-01T00:00:05Z","kind":"acceptance_ledger.done_rejected","payload":{"turn":4,"ledger":{"mutation_epoch":3,"incomplete_ids":["req-a","req-b","inter-ab"]},"authority":"coverage_only"}}
 {"timestamp":"2026-09-01T00:00:06Z","kind":"run.finished","payload":{"final_summary":"unfinished"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert!(analysis.acceptance_ledger_enabled);
         assert_eq!(analysis.acceptance_ledger_entry_count, 3);
@@ -1246,19 +1232,13 @@ mod tests {
 
     #[test]
     fn analyzes_reasoning_checkpoint_continuity_evidence() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-reasoning-checkpoint.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-09-01T00:00:00Z","kind":"run.started","payload":{"model":"worker","reasoning_checkpoint_tokens":8192}}
+        let trace = r#"{"timestamp":"2026-09-01T00:00:00Z","kind":"run.started","payload":{"model":"worker","reasoning_checkpoint_tokens":8192}}
 {"timestamp":"2026-09-01T00:00:01Z","kind":"agent.reasoning_checkpoint.captured","payload":{"retained_chars":32768,"retained_estimated_tokens":8192,"omitted_prefix_chars":5000,"retained_sha256":"abc123"}}
 {"timestamp":"2026-09-01T00:00:02Z","kind":"agent.reasoning_checkpoint.delivered","payload":{"retained_chars":32768,"retained_estimated_tokens":8192,"omitted_prefix_chars":5000,"retained_sha256":"abc123"}}
 {"timestamp":"2026-09-01T00:00:03Z","kind":"run.finished","payload":{"final_summary":"DONE"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert_eq!(analysis.reasoning_checkpoint_tokens, Some(8192));
         assert!(analysis.reasoning_checkpoint_enabled);
@@ -1281,18 +1261,12 @@ mod tests {
 
     #[test]
     fn analyzes_native_contract_probe_delivery() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-contract-probes.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-08-07T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
+        let trace = r#"{"timestamp":"2026-08-07T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
 {"timestamp":"2026-08-07T00:00:01Z","kind":"agent.contract.probes.delivered","payload":{"probe_ids":["boundary","artifact"],"command_probe_ids":["boundary"],"assertion_probe_ids":["artifact"],"worker_message_chars":2400}}
 {"timestamp":"2026-08-07T00:00:02Z","kind":"run.finished","payload":{"final_summary":"DONE"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert_eq!(analysis.contract_probe_delivery_count, 1);
         assert_eq!(
@@ -1312,18 +1286,12 @@ mod tests {
 
     #[test]
     fn analyzes_semantic_advisory_preflight_rejection() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-advisory-rejected.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-08-06T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
+        let trace = r#"{"timestamp":"2026-08-06T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
 {"timestamp":"2026-08-06T00:00:01Z","kind":"semantic_advisory.rejected","payload":{"advisory_kind":"failure_classification","model":"small","reason":"input_budget_exceeded","error":"request exceeds budget"}}
 {"timestamp":"2026-08-06T00:00:01Z","kind":"run.failed","payload":{"stage":"semantic_advisory","error":"request exceeds budget"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert_eq!(analysis.semantic_advisory_call_count, 0);
         assert_eq!(analysis.semantic_advisory_rejection_count, 1);
@@ -1341,19 +1309,13 @@ mod tests {
 
     #[test]
     fn analyzes_semantic_context_failure_as_failed_run() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-semantic-context-failed.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-08-06T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
+        let trace = r#"{"timestamp":"2026-08-06T00:00:00Z","kind":"run.started","payload":{"model":"worker"}}
 {"timestamp":"2026-08-06T00:00:01Z","kind":"semantic_context.analysis.started","payload":{"analyzer_model":"curator","candidate_count":2}}
 {"timestamp":"2026-08-06T00:00:02Z","kind":"semantic_context.analysis.failed","payload":{"duration_ms":700,"error":"structured output decode failed"}}
 {"timestamp":"2026-08-06T00:00:02Z","kind":"run.failed","payload":{"stage":"semantic_context","error":"structured output decode failed"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert_eq!(analysis.status, "failed");
         assert_eq!(analysis.outcome, RunOutcome::Failed);
@@ -1364,15 +1326,9 @@ mod tests {
         );
     }
 
-    fn fixture_path(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("fixtures/traces")
-            .join(name)
-    }
-
     #[test]
     fn classifies_a_passing_run() {
-        let analysis = analyze_trace(fixture_path("pass.jsonl")).unwrap();
+        let analysis = analyze(fixture!("pass.jsonl"));
 
         assert_eq!(analysis.outcome, RunOutcome::Pass);
         assert_eq!(analysis.status, "finished");
@@ -1382,7 +1338,7 @@ mod tests {
 
     #[test]
     fn classifies_a_repair_then_pass_run() {
-        let analysis = analyze_trace(fixture_path("validation_repair_pass.jsonl")).unwrap();
+        let analysis = analyze(fixture!("validation_repair_pass.jsonl"));
 
         assert_eq!(analysis.outcome, RunOutcome::ValidationRepairPass);
         assert_eq!(analysis.status, "finished");
@@ -1393,7 +1349,7 @@ mod tests {
 
     #[test]
     fn classifies_an_action_boundary_stop() {
-        let analysis = analyze_trace(fixture_path("action_boundary_stop.jsonl")).unwrap();
+        let analysis = analyze(fixture!("action_boundary_stop.jsonl"));
 
         assert_eq!(analysis.outcome, RunOutcome::ActionBoundaryStop);
         assert_eq!(analysis.status, "finished");
@@ -1402,7 +1358,7 @@ mod tests {
 
     #[test]
     fn classifies_a_hidden_only_no_action_stop() {
-        let analysis = analyze_trace(fixture_path("hidden_only_no_action_stop.jsonl")).unwrap();
+        let analysis = analyze(fixture!("hidden_only_no_action_stop.jsonl"));
 
         assert_eq!(analysis.outcome, RunOutcome::HiddenOnlyNoActionStop);
         assert_eq!(analysis.status, "finished");
@@ -1411,7 +1367,7 @@ mod tests {
 
     #[test]
     fn classifies_an_environment_invalid_validation() {
-        let analysis = analyze_trace(fixture_path("environment_invalid_validation.jsonl")).unwrap();
+        let analysis = analyze(fixture!("environment_invalid_validation.jsonl"));
 
         assert_eq!(analysis.outcome, RunOutcome::EnvironmentInvalidValidation);
         assert_eq!(analysis.status, "finished");
@@ -1421,19 +1377,13 @@ mod tests {
 
     #[test]
     fn hard_stop_precedes_incidental_validation_success() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-hard-stopped.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-08-08T00:00:00Z","kind":"run.started","payload":{}}
+        let trace = r#"{"timestamp":"2026-08-08T00:00:00Z","kind":"run.started","payload":{}}
 {"timestamp":"2026-08-08T00:00:01Z","kind":"agent.validation_probe.observed","payload":{"command":"python3 --version","status":0,"success":true}}
 {"timestamp":"2026-08-08T00:00:02Z","kind":"agent.validation.repair_hard_failed","payload":{}}
 {"timestamp":"2026-08-08T00:00:03Z","kind":"run.finished","payload":{"final_summary":"repair stopped"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert_eq!(analysis.outcome, RunOutcome::HardStopped);
         assert_eq!(analysis.harness_completion, HarnessCompletion::HardStopped);
@@ -1441,7 +1391,7 @@ mod tests {
 
     #[test]
     fn surfaces_harness_provenance_from_run_started() {
-        let analysis = analyze_trace(fixture_path("action_boundary_stop.jsonl")).unwrap();
+        let analysis = analyze(fixture!("action_boundary_stop.jsonl"));
 
         let source_state = analysis
             .harness_source_state
@@ -1455,17 +1405,11 @@ mod tests {
 
     #[test]
     fn classifies_missing_git_provenance() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("run-no-provenance.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-07-17T00:00:00Z","kind":"run.started","payload":{"model":"qwen","harness_source_state":{"manifest_dir":"/repo","git_head":null,"git_dirty":null,"source_state_note":"not a git checkout or git unavailable"}}}
+        let trace = r#"{"timestamp":"2026-07-17T00:00:00Z","kind":"run.started","payload":{"model":"qwen","harness_source_state":{"manifest_dir":"/repo","git_head":null,"git_dirty":null,"source_state_note":"not a git checkout or git unavailable"}}}
 {"timestamp":"2026-07-17T00:00:01Z","kind":"run.finished","payload":{"final_summary":"DONE"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
         let source_state = analysis
             .harness_source_state
             .expect("null git fields still deserialize into a present HarnessSourceState");
@@ -1479,8 +1423,8 @@ mod tests {
 
     #[test]
     fn analyzer_output_is_deterministic_across_invocations() {
-        let first = analyze_trace(fixture_path("validation_repair_pass.jsonl")).unwrap();
-        let second = analyze_trace(fixture_path("validation_repair_pass.jsonl")).unwrap();
+        let first = analyze(fixture!("validation_repair_pass.jsonl"));
+        let second = analyze(fixture!("validation_repair_pass.jsonl"));
 
         assert_eq!(
             serde_json::to_string_pretty(&first).unwrap(),
@@ -1490,7 +1434,7 @@ mod tests {
 
     #[test]
     fn populates_canonical_milestones_for_a_passing_run() {
-        let analysis = analyze_trace(fixture_path("pass.jsonl")).unwrap();
+        let analysis = analyze(fixture!("pass.jsonl"));
 
         let first_tool_call = analysis.first_tool_call.expect("first tool call recorded");
         assert_eq!(first_tool_call.evidence_event, "tool.write_file");
@@ -1531,7 +1475,7 @@ mod tests {
 
     #[test]
     fn classifies_hard_stop_reason_for_action_boundary() {
-        let analysis = analyze_trace(fixture_path("action_boundary_stop.jsonl")).unwrap();
+        let analysis = analyze(fixture!("action_boundary_stop.jsonl"));
 
         let hard_stop = analysis.hard_stop.expect("hard stop recorded");
         assert_eq!(hard_stop.reason, HardStopReason::ActionBoundary);
@@ -1547,7 +1491,7 @@ mod tests {
 
     #[test]
     fn classifies_hard_stop_reason_for_hidden_only_no_action() {
-        let analysis = analyze_trace(fixture_path("hidden_only_no_action_stop.jsonl")).unwrap();
+        let analysis = analyze(fixture!("hidden_only_no_action_stop.jsonl"));
 
         let hard_stop = analysis.hard_stop.expect("hard stop recorded");
         assert_eq!(hard_stop.reason, HardStopReason::HiddenOnlyNoAction);
@@ -1557,9 +1501,9 @@ mod tests {
 
     #[test]
     fn classifies_thinking_only_stream_hard_stop_before_run_failure() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("fixtures/traces_slice6/thinking_only_stream_stop.jsonl");
-        let analysis = analyze_trace(path).unwrap();
+        let analysis = analyze(include_str!(
+            "../fixtures/traces_slice6/thinking_only_stream_stop.jsonl"
+        ));
         let hard_stop = analysis.hard_stop.expect("hard stop recorded");
         assert_eq!(hard_stop.reason, HardStopReason::ThinkingOnlyStream);
         assert_eq!(hard_stop.reason.as_str(), "thinking_only_stream");
@@ -1572,7 +1516,7 @@ mod tests {
 
     #[test]
     fn classifies_an_environment_stop_from_exit_127() {
-        let analysis = analyze_trace(fixture_path("environment_invalid_validation.jsonl")).unwrap();
+        let analysis = analyze(fixture!("environment_invalid_validation.jsonl"));
 
         let environment_stop = analysis
             .environment_stop
@@ -1588,7 +1532,7 @@ mod tests {
 
     #[test]
     fn classifies_an_explicit_manual_stop() {
-        let analysis = analyze_trace(fixture_path("manual_stop.jsonl")).unwrap();
+        let analysis = analyze(fixture!("manual_stop.jsonl"));
 
         let manual_stop = analysis.manual_stop.expect("manual stop recorded");
         assert_eq!(
@@ -1605,7 +1549,7 @@ mod tests {
 
     #[test]
     fn legacy_trace_with_only_a_terminal_summary_leaves_evidence_explicitly_absent() {
-        let analysis = analyze_trace(fixture_path("legacy_missing_evidence.jsonl")).unwrap();
+        let analysis = analyze(fixture!("legacy_missing_evidence.jsonl"));
 
         assert!(analysis.first_tool_call.is_none());
         assert!(analysis.first_productive_action.is_none());
@@ -1630,8 +1574,7 @@ mod tests {
 
     #[test]
     fn explicit_independent_validation_event_sets_the_typed_fact() {
-        let analysis =
-            analyze_trace(fixture_path("independent_validation_observed.jsonl")).unwrap();
+        let analysis = analyze(fixture!("independent_validation_observed.jsonl"));
 
         assert_eq!(
             analysis.independent_validation,
@@ -1641,18 +1584,12 @@ mod tests {
 
     #[test]
     fn analyzes_declared_probe_lifecycle_phases() {
-        let temp = tempfile::tempdir().unwrap();
-        let trace = temp.path().join("probe-phases.jsonl");
-        std::fs::write(
-            &trace,
-            r#"{"timestamp":"2026-08-07T00:00:00Z","kind":"agent.validation_probe.phase_observed","payload":{"probe_id":"boundary","phase":"ready","stream":"stdout","evidence":{"phase":"ready","workers":2}}}
+        let trace = r#"{"timestamp":"2026-08-07T00:00:00Z","kind":"agent.validation_probe.phase_observed","payload":{"probe_id":"boundary","phase":"ready","stream":"stdout","evidence":{"phase":"ready","workers":2}}}
 {"timestamp":"2026-08-07T00:00:01Z","kind":"agent.validation_probe.phase_observed","payload":{"probe_id":"boundary","phase":"signal_sent","stream":"stdout","evidence":{"phase":"signal_sent","signal":"SIGINT"}}}
 {"timestamp":"2026-08-07T00:00:02Z","kind":"agent.validation_probe.phase_invalid","payload":{"probe_id":"boundary","reason":"invalid JSON"}}
-"#,
-        )
-        .unwrap();
+"#;
 
-        let analysis = analyze_trace(&trace).unwrap();
+        let analysis = analyze(trace);
 
         assert_eq!(analysis.declared_probe_phase_counts["ready"], 1);
         assert_eq!(analysis.declared_probe_phase_counts["signal_sent"], 1);
@@ -1662,8 +1599,8 @@ mod tests {
 
     #[test]
     fn canonical_measurement_fields_round_trip_deterministically() {
-        let first = analyze_trace(fixture_path("pass.jsonl")).unwrap();
-        let second = analyze_trace(fixture_path("pass.jsonl")).unwrap();
+        let first = analyze(fixture!("pass.jsonl"));
+        let second = analyze(fixture!("pass.jsonl"));
 
         assert_eq!(
             serde_json::to_string_pretty(&first).unwrap(),

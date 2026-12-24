@@ -9,6 +9,7 @@ use crate::agent_file::{self, AgentFile};
 use crate::conversation::SessionState;
 use crate::guidance::{Discovery, Scope, Status};
 use crate::preferences::Preferences;
+use crate::project_io::DiskFiles;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -198,12 +199,12 @@ impl CommandIo for SystemCommandIo {
 
     fn load_conversation(&mut self, path: &Path) -> anyhow::Result<Option<SessionState>> {
         path.exists()
-            .then(|| crate::conversation::load_saved(path))
+            .then(|| crate::conversation::load_saved(&DiskFiles, path))
             .transpose()
     }
 
     fn save_conversation(&mut self, path: &Path, state: &SessionState) -> anyhow::Result<()> {
-        crate::conversation::save_saved(path, state)
+        crate::conversation::save_saved(&DiskFiles, path, state)
     }
 }
 

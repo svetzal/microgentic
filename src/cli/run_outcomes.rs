@@ -23,10 +23,11 @@ fn contract_case(name: &str) -> Value {
 /// The run's terminal trace event carries the same outcome as the summary,
 /// and its identifying fields match the named case of the contract that the
 /// benchmark classifier reads (benchmarks/fixtures/terminal_outcome_contract.json).
-fn assert_terminal_contract(case: &str, summary: &Value) {
+fn assert_terminal_contract(workspace: &Workspace, case: &str, summary: &Value) {
     let expected = contract_case(case);
     let trace = std::path::PathBuf::from(summary["trace_file"].as_str().expect("trace path"));
-    let terminal = trace_records(&trace)
+    let terminal = workspace
+        .trace_records(&trace)
         .into_iter()
         .rfind(|record| record["kind"] == "run.finished" || record["kind"] == "run.failed")
         .expect("a terminal trace event");
@@ -99,7 +100,10 @@ fn task(
 }
 
 fn write_task(workspace: &Workspace, text: &str) {
-    std::fs::write(workspace.base.join("task.md"), text).expect("writing task.md");
+    workspace
+        .files
+        .write(workspace.base.join("task.md"), text)
+        .expect("writing task.md");
 }
 
 fn replied(wire: Wire) {
@@ -109,7 +113,7 @@ fn replied(wire: Wire) {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let summary = summary(&output);
     assert_eq!(summary["outcome"], json!({"kind": "replied"}));
-    let trace = trace_records(std::path::Path::new(
+    let trace = workspace.trace_records(std::path::Path::new(
         summary["trace_file"].as_str().unwrap(),
     ));
     let terminal = trace
@@ -147,7 +151,7 @@ fn done(wire: Wire) {
         summary(&output)["outcome"],
         contract_case("done")["outcome"]
     );
-    assert_terminal_contract("done", &summary(&output));
+    assert_terminal_contract(&workspace, "done", &summary(&output));
     assert_eq!(diagnostic(&output), None, "{}", stderr(&output));
 
     let output = task(legacy_binary(), &["run"], &provider, &workspace, &[]);
@@ -188,7 +192,7 @@ fn failed(wire: Wire) {
         ))
         .unwrap_or_else(|| panic!("unexpected diagnostic: {line}"));
     assert!(
-        std::path::Path::new(evidence).is_file(),
+        workspace.files.is_file(evidence),
         "the evidence path is the trace: {evidence}"
     );
 
@@ -201,7 +205,7 @@ fn failed(wire: Wire) {
         outcome["reason"] = json!(FAIL_TEXT);
         outcome
     });
-    assert_terminal_contract("failed", &json);
+    assert_terminal_contract(&workspace, "failed", &json);
     assert_eq!(
         diagnostic(&output).as_deref(),
         Some(
@@ -228,7 +232,7 @@ fn failed(wire: Wire) {
         outcome
     });
     // Benchmark adapters read the same contract from the benchmark trace.
-    assert_terminal_contract("failed", &summary(&output));
+    assert_terminal_contract(&workspace, "failed", &summary(&output));
     assert_eq!(diagnostic(&output), None, "{}", stderr(&output));
 
     let output = task(legacy_binary(), &["run"], &provider, &workspace, &[]);
@@ -282,7 +286,7 @@ fn withheld_by_validation(wire: Wire) {
     );
     assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
     let outcome = &summary(&output)["outcome"];
-    assert_terminal_contract("withheld_validation", &summary(&output));
+    assert_terminal_contract(&workspace, "withheld_validation", &summary(&output));
     assert_eq!(workspace.read("greeting.py"), "print('Hello there')\n");
     assert_eq!(
         outcome["detail"],
@@ -334,7 +338,7 @@ fn a_new_stash_before_done_exits_four_as_withheld_by_the_stash_gate() {
     );
     assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
     let outcome = &summary(&output)["outcome"];
-    assert_terminal_contract("withheld_stash", &summary(&output));
+    assert_terminal_contract(&workspace, "withheld_stash", &summary(&output));
     let json = summary(&output);
     assert_eq!(
         diagnostic(&output),
@@ -356,12 +360,7 @@ fn a_new_stash_before_done_exits_four_as_withheld_by_the_stash_gate() {
         "the stash, DONE, then DONE again"
     );
     // The stash the model made is left for the user, never dropped.
-    let stashes = std::process::Command::new("git")
-        .args(["stash", "list"])
-        .current_dir(&workspace.project)
-        .output()
-        .expect("git stash list");
-    assert_eq!(String::from_utf8_lossy(&stashes.stdout).lines().count(), 1);
+    assert_eq!(workspace.files.commands.git_stashes().len(), 1);
 }
 
 /// A declared probe the model never runs withholds DONE.
@@ -369,18 +368,20 @@ fn a_new_stash_before_done_exits_four_as_withheld_by_the_stash_gate() {
 fn an_unrun_probe_before_done_exits_four_as_withheld_by_the_probe_gate() {
     let workspace = Workspace::new();
     let contract = workspace.base.join("contract.json");
-    std::fs::write(
-        &contract,
-        json!({
-            "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
-            "guidance": "Finish.",
-            "read_scope": ["./**"],
-            "write_scope": ["./**"],
-            "probes": [{"id": "check", "command": "true"}],
-        })
-        .to_string(),
-    )
-    .expect("writing the contract");
+    workspace
+        .files
+        .write(
+            &contract,
+            json!({
+                "profile": {"id": "terminal_work", "version": "terminal_work_profile.v1"},
+                "guidance": "Finish.",
+                "read_scope": ["./**"],
+                "write_scope": ["./**"],
+                "probes": [{"id": "check", "command": "true"}],
+            })
+            .to_string(),
+        )
+        .expect("writing the contract");
     let provider = ScriptedGateway::replying(Wire::Omlx, vec![content("DONE")]);
     let output = task(
         microgentic(),
@@ -397,7 +398,7 @@ fn an_unrun_probe_before_done_exits_four_as_withheld_by_the_probe_gate() {
     );
     assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
     let outcome = &summary(&output)["outcome"];
-    assert_terminal_contract("withheld_probes", &summary(&output));
+    assert_terminal_contract(&workspace, "withheld_probes", &summary(&output));
     let json = summary(&output);
     assert_eq!(
         diagnostic(&output),
@@ -439,7 +440,7 @@ fn iteration_budget(wire: Wire) {
     );
     assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
     let outcome = &summary(&output)["outcome"];
-    assert_terminal_contract("iteration_budget", &summary(&output));
+    assert_terminal_contract(&workspace, "iteration_budget", &summary(&output));
     assert_eq!(outcome["detail"], "2 turns used; last: Still looking.");
     assert_eq!(
         provider.request_count(),
@@ -474,7 +475,7 @@ fn repeated_empty_responses_exit_five_as_an_empty_response_hard_stop() {
     let output = task(microgentic(), &["run"], &provider, &workspace, &["--json"]);
     assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
     let outcome = &summary(&output)["outcome"];
-    assert_terminal_contract("empty_response", &summary(&output));
+    assert_terminal_contract(&workspace, "empty_response", &summary(&output));
     let json = summary(&output);
     assert_eq!(
         diagnostic(&output),
