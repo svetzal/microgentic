@@ -76,6 +76,17 @@ cargo test --all-features --test termination -- --ignored
 cargo test --all-features --test microgentic_cli -- --ignored
 ```
 
+Unix input polling runs in process with
+`cargo test --locked --all-features --lib tui::input::tests`.
+`interrupted_wait_only_spends_the_remaining_timeout_and_returns_idle` and
+`typed_input_is_ready_on_the_first_poll` use scripted poll results and
+simulated time. Run the executable terminal input and hang-up checks on demand:
+
+```sh
+cargo test --locked --all-features --test tui tui_opens_without_a_provider_and_restores_the_terminal -- --ignored --exact
+cargo test --locked --all-features --test tui tui_ends_when_its_terminal_hangs_up -- --ignored --exact
+```
+
 To run just the real agent reload and conversation-file persistence check:
 
 ```sh

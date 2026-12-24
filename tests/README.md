@@ -191,7 +191,9 @@ excluded from repository test invocation.
 | --- | --- |
 | `cli::command_line::the_conversation_without_a_terminal_points_at_run_and_exits_one` | The dispatcher receives "no terminal" as a value and fails with the run diagnostic, empty stdout and status 1. The executable's own status is in the integration suite. |
 | `tools::tests::timed_out_{declared_probe,shell_command}_kills_descendant_process_group` | Integration tests. Descendant FIFO readiness precedes manual 999 ms + 1 ms advancement. Exact one-second diagnostic, released-survivor marker absence and writer EOF prove group cleanup; no sleep. |
-| `tui::input::tests::an_empty_pipe_is_idle_until_the_timeout` | Injected monotonic instants and poll gateway require 30 ms, then 18 ms after interruption; real empty pipe remains idle under a zero-duration readiness check. |
+| `tui::input::tests::interrupted_wait_only_spends_the_remaining_timeout_and_returns_idle` | The scripted poll checks the supplied descriptor and `POLLIN` on both calls. After 12 ms of simulated time and an interruption, the budgets are exactly 30 ms and 18 ms. A poll with no events returns `Idle`. |
+| `tui::input::tests::typed_input_is_ready_on_the_first_poll` | The scripted poll receives the supplied descriptor, `POLLIN` and 30 ms. One readable result returns `Ready`. |
+| `tui::input::tests::a_hang_up_closes_even_with_bytes_waiting` | The scripted wait returns `Closed` for a hang-up, including when the same poll reports readable bytes. |
 | `trace::tests::runs_at_the_same_instant_get_distinct_files_in_order` | Fixed timestamp, twelve unique files and exact creation/name order; no throughput threshold. |
 | Executable signal, TUI and FIFO support | Real signal/group delivery, descriptor readiness, FIFO gates and terminal restoration retained. `tokio::net::unix::pipe` in the two test providers is Tokio's FIFO API, not a socket; explicit FifoReceiver/FifoSender aliases identify it. Existing condition-variable deadlines are missing-event watchdogs, not behavioral elapsed-time criteria. |
 
@@ -640,6 +642,16 @@ bytes (`paint`) with `vt100`. The time is a value the test passes in. The loop
 reads the real clock once per turn and passes it on; the former
 `MICROGENTIC_TUI_CLOCK` file clock is removed. Nothing in these tests opens a
 terminal, starts a process, reads the environment or touches a file.
+
+Run the Unix input wait cases in process with scripted polls and simulated
+time. The ignored executable journeys exercise actual terminal input and
+hang-up wiring on demand.
+
+```sh
+cargo test --locked --all-features --lib tui::input::tests
+cargo test --locked --all-features --test tui tui_opens_without_a_provider_and_restores_the_terminal -- --ignored --exact
+cargo test --locked --all-features --test tui tui_ends_when_its_terminal_hangs_up -- --ignored --exact
+```
 
 `tests/tui.rs` keeps the journeys that need the real terminal or a real
 worker process, as integration tests. It still uses `src/tui_test_provider.rs`
