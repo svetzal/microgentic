@@ -121,6 +121,19 @@ models for routine checks. Preserve model patience and let the runtime own stop
 policy during live runs. Local-model comparisons stay within Qwen unless the
 user requests otherwise.
 
+The collection-validation gate uses in-memory Git and checker responses. Run
+its opt-in integration suite from the repository root with Python, Git, a
+writable temporary directory, Node.js, and the experiment's pinned TypeScript
+parser. Set `MICROGENTIC_TEST_JS_CHECKER` to the checker command as a JSON array
+and set `MICROGENTIC_TYPESCRIPT_PATH` if Node needs an explicit parser path.
+
+```sh
+PYTHONPATH=benchmarks python3 -m unittest collection_validation_integration
+```
+
+See [collection validation](benchmarks/collection-validation.md) for setup and
+the case mapping. CI and the required gates run only the in-memory suite.
+
 ## Local install and CI
 
 Install locally with Cargo, not by waiting for a published release:

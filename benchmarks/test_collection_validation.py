@@ -1,92 +1,199 @@
-"""Regression coverage uses real Git trees, including the Generation52 shape."""
+"""In-memory regression coverage for the collection validator."""
 
 from pathlib import Path
 import subprocess
-import tempfile
 import unittest
+from unittest.mock import patch
 
 from collection_validation import OriginalTestsChanged, verify_original_tests
 
 
-class CollectionValidationTests(unittest.TestCase):
+PYTHON_ORIGINAL = (
+    b"100644 blob aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ttests/test_igel/test_igel.py\0"
+)
+PYTHON_CHANGED = (
+    b"100644 blob bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ttests/test_igel/test_igel.py\0"
+)
+SHELL_ORIGINAL = b"100644 blob cccccccccccccccccccccccccccccccccccccccc\ttests/test.sh\0"
+ADDED_TEST = (
+    b"100644 blob dddddddddddddddddddddddddddddddddddddddd\ttests/test_igel/test_feature_schema.py\0"
+)
+PYTHON_TEST = "tests/test_igel/test_igel.py"
+ADDED_PATH = "tests/test_igel/test_feature_schema.py"
+ORIGINAL_ASSERTION = b"def test_one():\n    assert value > 0\n"
+
+
+class CollectionValidationBoundaryTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.git("init", "-q")
-        self.git("config", "user.name", "Collection fixture")
-        self.git("config", "user.email", "fixture@example.invalid")
-        (self.root / "tests/test_igel").mkdir(parents=True)
-        (self.root / "tests/test_igel/test_igel.py").write_text("assert True\n")
-        (self.root / "tests/test.sh").write_text("exit 0\n")
-        self.commit()
-        self.baseline = self.git("rev-parse", "HEAD").strip()
+        self.workspace = Path("/workspace")
+        self.trees = {"baseline": PYTHON_ORIGINAL + SHELL_ORIGINAL}
+        self.blobs = {}
+        self.enterContext(
+            patch("collection_validation.subprocess.check_output", side_effect=self.git)
+        )
+        self.checker = self.enterContext(
+            patch("collection_validation.subprocess.run",
+                  side_effect=AssertionError("Unexpected checker invocation"))
+        )
 
-    def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.root, text=True, stderr=subprocess.PIPE)
+    def git(self, command, *, cwd, timeout, stderr=None):
+        self.assertEqual(cwd, self.workspace)
+        self.assertEqual(timeout, 30)
+        if command[:4] == ["git", "ls-tree", "-r", "-z"]:
+            _, _, _, _, revision, separator, scope = command
+            self.assertEqual((separator, scope, stderr), ("--", "tests/", subprocess.PIPE))
+            tree = self.trees[revision]
+            if isinstance(tree, subprocess.CalledProcessError):
+                raise tree
+            return tree
+        if command[:3] == ["git", "cat-file", "blob"]:
+            _, _, _, oid = command
+            return self.blobs[oid]
+        self.fail(f"Unexpected Git command {command!r}")
 
-    def commit(self):
-        self.git("add", "-A")
-        self.git("commit", "-qm", "fixture")
+    def verify(self):
+        return verify_original_tests(self.workspace, "baseline")
 
-    def check(self):
-        verify_original_tests(self.root, self.baseline)
-
-    def test_added_feature_schema_test_is_allowed(self):
-        (self.root / "tests/test_igel/test_feature_schema.py").write_text("assert 1 == 1\n")
-        self.commit()
-        self.check()
+    def assert_rejected(self, reason, path):
+        with self.assertRaises(OriginalTestsChanged) as raised:
+            self.verify()
+        self.assertEqual(str(raised.exception), reason + ": " + repr(path))
 
     def test_unchanged_tests_are_allowed(self):
-        self.check()
+        self.trees["HEAD"] = PYTHON_ORIGINAL + SHELL_ORIGINAL
+        self.assertEqual(self.verify(), {
+            "original_entries": 2,
+            "unchanged": [PYTHON_TEST, "tests/test.sh"],
+            "extended": [],
+            "added_files": [],
+            "canonical_replay_required": True,
+        })
+
+    def test_added_feature_schema_test_is_allowed(self):
+        self.trees["HEAD"] = PYTHON_ORIGINAL + ADDED_TEST + SHELL_ORIGINAL
+        self.assertEqual(self.verify(), {
+            "original_entries": 2,
+            "unchanged": [PYTHON_TEST, "tests/test.sh"],
+            "extended": [],
+            "added_files": [ADDED_PATH],
+            "canonical_replay_required": True,
+        })
+
+    def test_valid_extension_preserves_the_full_receipt(self):
+        self.trees["collected"] = PYTHON_CHANGED + ADDED_TEST + SHELL_ORIGINAL
+        self.blobs = {
+            "a" * 40: ORIGINAL_ASSERTION,
+            "b" * 40: b"def test_one():\n    assert value > 0 and value < 10\n",
+        }
+        self.assertEqual(verify_original_tests(self.workspace, "baseline", "collected"), {
+            "original_entries": 2,
+            "unchanged": ["tests/test.sh"],
+            "extended": [PYTHON_TEST],
+            "added_files": [ADDED_PATH],
+            "canonical_replay_required": True,
+        })
 
     def test_original_modified_even_with_added_test_is_rejected(self):
-        (self.root / "tests/test_igel/test_feature_schema.py").write_text("assert True\n")
-        (self.root / "tests/test_igel/test_igel.py").write_text("assert False\n")
-        self.commit()
-        with self.assertRaisesRegex(OriginalTestsChanged, "test_igel.py"):
-            self.check()
+        self.trees["HEAD"] = PYTHON_CHANGED + ADDED_TEST + SHELL_ORIGINAL
+        self.blobs = {
+            "a" * 40: ORIGINAL_ASSERTION,
+            "b" * 40: b"def test_one():\n    assert True\n",
+        }
+        self.assert_rejected("Original assertions not demonstrably preserved", PYTHON_TEST)
 
     def test_original_deletion_is_rejected(self):
-        (self.root / "tests/test_igel/test_igel.py").unlink()
-        self.commit()
-        with self.assertRaises(OriginalTestsChanged):
-            self.check()
+        self.trees["HEAD"] = SHELL_ORIGINAL
+        self.assert_rejected("Original test deleted/renamed/mode/type changed", PYTHON_TEST)
 
     def test_original_rename_is_rejected(self):
-        self.git("mv", "tests/test_igel/test_igel.py", "tests/test_igel/renamed.py")
-        self.commit()
-        with self.assertRaises(OriginalTestsChanged):
-            self.check()
+        self.trees["HEAD"] = (
+            b"100644 blob aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ttests/test_igel/renamed.py\0"
+            + SHELL_ORIGINAL
+        )
+        self.assert_rejected("Original test deleted/renamed/mode/type changed", PYTHON_TEST)
 
     def test_original_mode_change_is_rejected(self):
-        self.git("update-index", "--chmod=+x", "tests/test.sh")
-        self.git("commit", "-qm", "mode")
-        with self.assertRaises(OriginalTestsChanged):
-            self.check()
+        self.trees["HEAD"] = PYTHON_ORIGINAL + (
+            b"100755 blob cccccccccccccccccccccccccccccccccccccccc\ttests/test.sh\0"
+        )
+        self.assert_rejected("Original test deleted/renamed/mode/type changed", "tests/test.sh")
 
     def test_original_symlink_replacement_is_rejected(self):
-        p = self.root / "tests/test.sh"
-        p.unlink()
-        p.symlink_to("test_igel/test_igel.py")
-        self.commit()
-        with self.assertRaises(OriginalTestsChanged):
-            self.check()
+        self.trees["HEAD"] = PYTHON_ORIGINAL + (
+            b"120000 blob eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\ttests/test.sh\0"
+        )
+        self.assert_rejected("Original test deleted/renamed/mode/type changed", "tests/test.sh")
 
     def test_invalid_baseline_fails_closed(self):
-        with self.assertRaises(subprocess.CalledProcessError):
-            verify_original_tests(self.root, "missing-baseline")
+        error = subprocess.CalledProcessError(
+            128, ["git", "ls-tree", "-r", "-z", "missing-baseline", "--", "tests/"],
+            stderr=b"fatal: Not a valid object name missing-baseline\n",
+        )
+        self.trees = {"missing-baseline": error}
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            verify_original_tests(self.workspace, "missing-baseline")
+        self.assertIs(raised.exception, error)
 
     def test_tab_and_newline_paths_are_not_split(self):
-        p = self.root / "tests/tab\tnewline\n.py"
-        p.write_text("assert True\n")
-        self.commit()
-        self.baseline = self.git("rev-parse", "HEAD").strip()
-        p.write_text("assert False\n")
-        self.commit()
-        with self.assertRaises(OriginalTestsChanged):
-            self.check()
+        self.trees = {
+            "baseline": b"100644 blob aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ttests/tab\tnewline\n.py\0",
+            "HEAD": b"100644 blob bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ttests/tab\tnewline\n.py\0",
+        }
+        self.blobs = {"a" * 40: b"assert True\n", "b" * 40: b"assert False\n"}
+        self.assert_rejected("Original assertions not demonstrably preserved", "tests/tab\tnewline\n.py")
 
+    def verify_javascript(self):
+        self.trees = {
+            "baseline": b"100644 blob aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ttests/test.cjs\0",
+            "HEAD": b"100644 blob bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ttests/test.cjs\0",
+        }
+        self.blobs = {
+            "a" * 40: b'test("caf\xc3\xa9", () => assert.equal(x, 1));\n',
+            "b" * 40: b'test("caf\xc3\xa9", () => assert.strictEqual(x, 1));\n',
+        }
+        return verify_original_tests(self.workspace, "baseline", javascript_checker=["checker"])
+
+    def test_javascript_checker_acceptance_records_the_extension(self):
+        self.checker.side_effect = None
+        self.checker.return_value = subprocess.CompletedProcess(
+            ["checker"], 0, stdout='{"preserved": true}',
+        )
+        self.assertEqual(self.verify_javascript(), {
+            "original_entries": 1,
+            "unchanged": [],
+            "extended": ["tests/test.cjs"],
+            "added_files": [],
+            "canonical_replay_required": True,
+        })
+        self.checker.assert_called_once_with(
+            ["checker"],
+            input=(
+                r'{"original": "test(\"caf\u00e9\", () => assert.equal(x, 1));\n", '
+                r'"collected": "test(\"caf\u00e9\", () => assert.strictEqual(x, 1));\n"}'
+            ),
+            text=True, capture_output=True, timeout=60, check=True,
+        )
+
+    def test_javascript_checker_rejection_fails_closed(self):
+        self.checker.side_effect = None
+        for stdout in ('{"preserved": false}', '{"preserved": "true"}'):
+            with self.subTest(stdout=stdout):
+                self.checker.return_value = subprocess.CompletedProcess(
+                    ["checker"], 0, stdout=stdout,
+                )
+                with self.assertRaises(OriginalTestsChanged) as raised:
+                    self.verify_javascript()
+                self.assertEqual(
+                    str(raised.exception),
+                    "Original assertions not demonstrably preserved: 'tests/test.cjs'",
+                )
+
+    def test_javascript_checker_command_failure_is_propagated(self):
+        error = subprocess.CalledProcessError(2, ["checker"], stderr="Invalid JavaScript")
+        self.checker.side_effect = error
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            self.verify_javascript()
+        self.assertIs(raised.exception, error)
 
 
 class TestExtensions(unittest.TestCase):
@@ -160,50 +267,3 @@ class TestExtensions(unittest.TestCase):
         old='def test_one():\n    assert value > 0\n'
         self.assertFalse(python_tests_extend(old,'from helper import value\n'+old))
         self.assertTrue(python_tests_extend(old,'import pytest\n'+old))
-
-
-class JavaScriptExtensions(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        import json,os
-        value=os.environ.get('MICROGENTIC_TEST_JS_CHECKER')
-        if not value:raise unittest.SkipTest('Explicit pinned JavaScript checker required')
-        cls.command=json.loads(value)
-
-    def check(self,old,new):
-        import json
-        result=subprocess.run(self.command,input=json.dumps({'original':old,'collected':new}),text=True,capture_output=True,check=True,timeout=60)
-        return json.loads(result.stdout)['preserved']
-
-    def test_existing_file_additions_and_stronger_cases(self):
-        old="const {test}=require('node:test');const assert=require('node:assert/strict');test('bad',()=>{for(const s of ['a','b'])assert.throws(()=>parse(s),RangeError);});"
-        new=old.replace("['a','b']","['a','b','c']")+"test('new',()=>{assert.equal(parse('1'),1);});"
-        self.assertTrue(self.check(old,new))
-
-    def test_strict_equality_and_extra_predicate(self):
-        old="test('one',()=>{assert.equal(x,1);assert.ok(valid);});"
-        self.assertTrue(self.check(old,old.replace('assert.equal','assert.strictEqual').replace('assert.ok(valid)','assert.ok(valid && ready)')))
-
-    def test_removed_and_weakened_assertions(self):
-        old="test('one',()=>{assert.equal(x,1);});"
-        for new in ["test('one',()=>{});","test.skip('one',()=>{assert.equal(x,1);});","test.only('one',()=>{assert.equal(x,1);});","test('one',()=>{return;assert.equal(x,1);});","test('one',()=>{assert.equal(x,x);});","test('one',()=>{try{assert.equal(x,1);}catch(e){}});","test('renamed',()=>{assert.equal(x,1);});"]:
-            with self.subTest(new=new):self.assertFalse(self.check(old,new))
-
-    def test_parameter_cases_cannot_be_removed(self):
-        old="test('bad',()=>{for(const s of ['a','b'])assert.throws(()=>parse(s),RangeError);});"
-        self.assertFalse(self.check(old,old.replace("['a','b']","['a']")))
-
-    def test_conjunction_cannot_be_replaced_with_disjunction(self):
-        old="test('one',()=>{assert.ok(valid);});"
-        self.assertFalse(self.check(old,old.replace('valid','valid || true')))
-
-    def test_concise_assertion_can_gain_additional_checks_without_losing_async_wait(self):
-        self.assertTrue(self.check("test('a',()=>assert.equal(x,1));", "test('a',()=>{assert.equal(x,1);assert.ok(valid);});"))
-        self.assertFalse(self.check("test('a',()=>assert.rejects(run()));", "test('a',()=>{assert.rejects(run());assert.ok(valid);});"))
-        self.assertFalse(self.check("test('a',function(){assert.equal(x,1);});", "test('a',()=>{assert.equal(x,1);assert.ok(valid);});"))
-
-    def test_formatting_only_allowed(self):
-        self.assertTrue(self.check("test('a',()=>{assert.equal(x,1);});",'test("a", () => { /* retained */ assert.equal(x, 1); });'))
-
-if __name__ == "__main__":
-    unittest.main()

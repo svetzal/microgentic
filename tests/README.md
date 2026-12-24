@@ -779,6 +779,21 @@ python3 -m unittest discover -s benchmarks -p 'test_terminal_outcome.py'
 mdbook build book
 ```
 
+The collection-validation gate supplies literal Git tree records, blob contents,
+and checker results to the production validator through subprocess doubles.
+The opt-in suite exercises real Git wiring and the JavaScript parser. From the
+repository root, run it with Python, Git, a writable temporary directory, Node.js,
+and the experiment's pinned TypeScript parser. Set
+`MICROGENTIC_TEST_JS_CHECKER` to the checker command as a JSON array and
+`MICROGENTIC_TYPESCRIPT_PATH` if the parser needs an explicit module path.
+
+```sh
+PYTHONPATH=benchmarks python3 -m unittest collection_validation_integration
+```
+
+See [collection validation](../benchmarks/collection-validation.md) for the
+checker setup and the mapping from former I/O cases to their current tests.
+
 Also build `cargo build --locked --release --all-features --bins` and inspect
 both binaries for absence of `MICROGENTIC_TUI_SCRIPT` and
 `MICROGENTIC_TERMINATION_SCRIPT` to check release exclusion.
