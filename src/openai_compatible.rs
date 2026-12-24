@@ -2,8 +2,8 @@
 //! oMLX gateway.
 //!
 //! Mojentic has no gateway for either server. Both speak OpenAI chat
-//! completions under `/v1`, as oMLX does, so this adapter lets the oMLX gateway
-//! build each request and then rewrites the JSON body for the server's dialect.
+//! completions under `/v1`, as oMLX does, so this adapter builds an oMLX-style
+//! request and rewrites the JSON body for the server's dialect.
 //! [`rewrite_body`] is the whole difference between the three servers on the
 //! wire. Mojentic's recovery engine sends the request and reads the reply as
 //! an oMLX reply.
@@ -15,13 +15,15 @@ use async_trait::async_trait;
 use futures::Stream;
 use mojentic::error::{MojenticError, Result};
 use mojentic::llm::gateway::{
-    CompletionConfig, LlmGateway, ModelContextWindow, ReasoningEffort, StreamChunk,
+    CompletionConfig, LlmGateway, ModelContextWindow, ReasoningEffort, ResponseFormat, StreamChunk,
 };
+use mojentic::llm::gateways::openai_messages_adapter::adapt_messages_to_openai_with_reasoning;
 use mojentic::llm::gateways::{OmlxConfig, OmlxGateway};
 use mojentic::llm::models::{LlmGatewayResponse, LlmMessage};
 use mojentic::llm::recovery::{RecoveryGateway, RecoveryPolicy, RecoveryProvider};
 use mojentic::llm::stream_events::{StreamEventError, StreamEventStream};
 use mojentic::llm::tools::LlmTool;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -121,8 +123,20 @@ pub(crate) fn rewrite_body(dialect: Dialect, mut body: Value) -> Value {
 /// `dialect`, for the provider-request trace. The controls pass through
 /// [`rewrite_body`], so the trace records what the wire carries.
 pub(crate) fn provider_controls(dialect: Dialect, config: &CompletionConfig) -> Value {
-    // The same mapping as the oMLX gateway's request body.
     let mut body = json!({"stream": true});
+    add_completion_controls(&mut body, config);
+    let mut controls = rewrite_body(dialect, body);
+    if let Some(fields) = controls.as_object_mut() {
+        fields.remove("stream");
+        fields.insert(
+            "context_window_source".into(),
+            json!("server_model_configuration"),
+        );
+    }
+    controls
+}
+
+fn add_completion_controls(body: &mut Value, config: &CompletionConfig) {
     if let Some(max_tokens) = config.max_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
@@ -135,15 +149,6 @@ pub(crate) fn provider_controls(dialect: Dialect, config: &CompletionConfig) -> 
         Some(effort) => body["reasoning_effort"] = json!(effort),
         None => {}
     }
-    let mut controls = rewrite_body(dialect, body);
-    if let Some(fields) = controls.as_object_mut() {
-        fields.remove("stream");
-        fields.insert(
-            "context_window_source".into(),
-            json!("server_model_configuration"),
-        );
-    }
-    controls
 }
 
 /// The context window of `model` in the reply of LM Studio's native
@@ -191,6 +196,29 @@ fn endpoint(
     )
 }
 
+struct ProviderClients {
+    omlx: OmlxGateway,
+    client: reqwest::Client,
+}
+
+enum ProviderHttp {
+    Live(ProviderClients),
+    #[cfg(test)]
+    PrepareOnly,
+}
+
+impl ProviderHttp {
+    fn live_clients(&self) -> &ProviderClients {
+        match self {
+            Self::Live(clients) => clients,
+            #[cfg(test)]
+            Self::PrepareOnly => {
+                panic!("test accessed live provider clients")
+            }
+        }
+    }
+}
+
 /// Gateway for a vLLM or LM Studio server.
 ///
 /// Completions go through Mojentic's recovery engine, which takes each request
@@ -200,8 +228,7 @@ fn endpoint(
 /// send the oMLX request form.
 pub(crate) struct OpenAiCompatibleGateway {
     dialect: Dialect,
-    inner: OmlxGateway,
-    client: reqwest::Client,
+    http: ProviderHttp,
     host: String,
     api_key: Option<String>,
     /// Bounds a request that does not stream. The worker sets no bound, like
@@ -213,14 +240,26 @@ impl OpenAiCompatibleGateway {
     /// A gateway for the server at `host` (without `/v1`). `api_key` is sent
     /// as a bearer token; no header is sent without one.
     pub(crate) fn new(dialect: Dialect, host: String, api_key: Option<String>) -> Self {
-        Self {
-            dialect,
-            inner: OmlxGateway::with_config(OmlxConfig {
+        let http = ProviderHttp::Live(ProviderClients {
+            omlx: OmlxGateway::with_config(OmlxConfig {
                 host: host.clone(),
                 api_key: api_key.clone(),
                 timeout: Some(TIMEOUT),
             }),
             client: reqwest::Client::new(),
+        });
+        Self::with_http(dialect, host, api_key, http)
+    }
+
+    fn with_http(
+        dialect: Dialect,
+        host: String,
+        api_key: Option<String>,
+        http: ProviderHttp,
+    ) -> Self {
+        Self {
+            dialect,
+            http,
             host,
             api_key,
             non_streaming_timeout: None,
@@ -239,9 +278,40 @@ impl OpenAiCompatibleGateway {
 
     /// This gateway for callers outside the worker: one attempt per request,
     /// and ten minutes for a request that does not stream.
-    pub(crate) fn direct(mut self) -> Result<RecoveryGateway<Self>> {
+    pub(crate) fn direct(self) -> Result<RecoveryGateway<Self>> {
+        RecoveryGateway::new(self.with_direct_timeout(), RecoveryPolicy::default())
+    }
+
+    fn with_direct_timeout(mut self) -> Self {
         self.non_streaming_timeout = Some(TIMEOUT);
-        RecoveryGateway::new(self, RecoveryPolicy::default())
+        self
+    }
+
+    fn chat_request(&self, url: impl reqwest::IntoUrl) -> Result<reqwest::Request> {
+        let url = url.into_url()?;
+        let key = self.api_key.as_deref().filter(|key| !key.trim().is_empty());
+        let bearer = key
+            .map(|key| HeaderValue::from_str(&format!("Bearer {key}")))
+            .transpose();
+        if let Ok(bearer) = bearer
+            && url.username().is_empty()
+            && url.password().is_none()
+        {
+            let mut request = reqwest::Request::new(reqwest::Method::POST, url);
+            if let Some(mut bearer) = bearer {
+                bearer.set_sensitive(true);
+                request.headers_mut().insert(AUTHORIZATION, bearer);
+            }
+            return Ok(request);
+        }
+
+        // Keep Reqwest's handling of credentials embedded in the URL and its
+        // original request-building error for a malformed bearer value.
+        let mut request = self.http.live_clients().client.post(url);
+        if let Some(key) = key {
+            request = request.bearer_auth(key);
+        }
+        Ok(request.build()?)
     }
 
     fn refusal(&self) -> MojenticError {
@@ -253,7 +323,12 @@ impl OpenAiCompatibleGateway {
 
     async fn lmstudio_models(&self) -> Result<Value> {
         let url = format!("{}/api/v1/models", self.host.trim_end_matches('/'));
-        let mut request = self.client.get(url).timeout(METADATA_TIMEOUT);
+        let mut request = self
+            .http
+            .live_clients()
+            .client
+            .get(url)
+            .timeout(METADATA_TIMEOUT);
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
         }
@@ -272,13 +347,19 @@ impl OpenAiCompatibleGateway {
 #[async_trait]
 impl LlmGateway for OpenAiCompatibleGateway {
     fn stream_clock(&self) -> std::sync::Arc<dyn mojentic::llm::stream_timing::StreamClock> {
-        self.inner.stream_clock()
+        self.http.live_clients().omlx.stream_clock()
     }
 
     async fn get_model_context_window(&self, model: &str) -> Result<Option<ModelContextWindow>> {
         match self.dialect {
             // vLLM reports `max_model_len` in `/v1/models`, as oMLX does.
-            Dialect::Vllm => self.inner.get_model_context_window(model).await,
+            Dialect::Vllm => {
+                self.http
+                    .live_clients()
+                    .omlx
+                    .get_model_context_window(model)
+                    .await
+            }
             // LM Studio's `/v1/models` has no window; its native API does.
             Dialect::Lmstudio => Ok(lmstudio_context_window(
                 &self.lmstudio_models().await?,
@@ -308,11 +389,15 @@ impl LlmGateway for OpenAiCompatibleGateway {
     }
 
     async fn get_available_models(&self) -> Result<Vec<String>> {
-        self.inner.get_available_models().await
+        self.http.live_clients().omlx.get_available_models().await
     }
 
     async fn calculate_embeddings(&self, text: &str, model: Option<&str>) -> Result<Vec<f32>> {
-        self.inner.calculate_embeddings(text, model).await
+        self.http
+            .live_clients()
+            .omlx
+            .calculate_embeddings(text, model)
+            .await
     }
 
     fn complete_stream<'a>(
@@ -350,19 +435,49 @@ impl RecoveryProvider for OpenAiCompatibleGateway {
         schema: Option<Value>,
         stream: bool,
     ) -> Result<reqwest::Request> {
-        let mut request = self
-            .inner
-            .prepare_recovery(model, messages, tools, config, schema, stream)?;
-        let body = request
-            .body()
-            .and_then(reqwest::Body::as_bytes)
-            .ok_or_else(|| MojenticError::GatewayError("chat request has no body".into()))?;
-        let body = rewrite_body(self.dialect, serde_json::from_slice(body)?);
-        // The oMLX gateway sets no Content-Length; the client derives it from
-        // the body when it sends the request.
+        config.validate_reasoning()?;
+        let mut body = json!({
+            "model": model,
+            "messages": adapt_messages_to_openai_with_reasoning(messages, true)?,
+            "stream": stream
+        });
+        add_completion_controls(&mut body, config);
+        if let Some(temperature) = config.temperature {
+            body["temperature"] = json!(temperature);
+        }
+        if let Some(top_p) = config.top_p {
+            body["top_p"] = json!(top_p);
+        }
+        if let Some(top_k) = config.top_k {
+            body["top_k"] = json!(top_k);
+        }
+        let format = schema.map(|schema| ResponseFormat::JsonObject {
+            schema: Some(schema),
+        });
+        if let Some(format) = format.as_ref().or(config.response_format.as_ref()) {
+            body["response_format"] = match format {
+                ResponseFormat::Text => json!({"type": "text"}),
+                ResponseFormat::JsonObject { schema: None } => json!({"type": "json_object"}),
+                ResponseFormat::JsonObject {
+                    schema: Some(schema),
+                } => json!({
+                    "type": "json_schema", "json_schema": {"name": "response", "schema": schema}
+                }),
+            };
+        }
+        if let Some(tools) = tools {
+            let descriptors: Vec<_> = tools.iter().map(|tool| tool.descriptor()).collect();
+            body["tools"] = serde_json::to_value(descriptors)?;
+        }
+
+        let url = format!("{}/v1/chat/completions", self.host.trim_end_matches('/'));
+        let mut request = self.chat_request(url)?;
+        // Preserve the JSON round trip from the oMLX body into the dialect rewrite.
+        let body = serde_json::from_slice(&serde_json::to_vec(&body)?)?;
+        let body = rewrite_body(self.dialect, body);
         request
             .headers_mut()
-            .remove(reqwest::header::CONTENT_LENGTH);
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         *request.body_mut() = Some(serde_json::to_vec(&body)?.into());
         if !stream {
             *request.timeout_mut() = self.non_streaming_timeout;
@@ -376,6 +491,19 @@ mod tests {
     use super::*;
 
     const DIALECTS: [Dialect; 2] = [Dialect::Vllm, Dialect::Lmstudio];
+
+    fn prepare_only_gateway(
+        dialect: Dialect,
+        host: &str,
+        api_key: Option<&str>,
+    ) -> OpenAiCompatibleGateway {
+        OpenAiCompatibleGateway::with_http(
+            dialect,
+            host.into(),
+            api_key.map(str::to_owned),
+            ProviderHttp::PrepareOnly,
+        )
+    }
 
     /// A body as the oMLX gateway writes it, with fields no dialect may touch.
     fn omlx_body(stream: bool) -> Value {
@@ -601,10 +729,11 @@ mod tests {
             ),
             (Dialect::Lmstudio, json!({"reasoning_effort": "none"})),
         ] {
-            let gateway = OpenAiCompatibleGateway::new(
-                dialect,
-                "http://server.test:9000/".into(),
-                Some("sentinel-key".into()),
+            let gateway =
+                prepare_only_gateway(dialect, "http://server.test:9000/", Some("sentinel-key"));
+            assert_eq!(
+                gateway.recovery_provider(),
+                mojentic::llm::recovery::Provider::Omlx
             );
             let request = prepared(&gateway, true);
             assert_eq!(request.method(), reqwest::Method::POST);
@@ -612,50 +741,79 @@ mod tests {
                 request.url().as_str(),
                 "http://server.test:9000/v1/chat/completions"
             );
-            assert_eq!(
-                request.headers()[reqwest::header::AUTHORIZATION],
-                "Bearer sentinel-key"
-            );
-            assert_eq!(
-                request.headers()[reqwest::header::CONTENT_TYPE],
-                "application/json"
-            );
-            assert!(
-                !request
-                    .headers()
-                    .contains_key(reqwest::header::CONTENT_LENGTH)
+            assert_eq!(request.headers().len(), 2);
+            assert_eq!(request.headers()[AUTHORIZATION], "Bearer sentinel-key");
+            assert!(request.headers()[AUTHORIZATION].is_sensitive());
+            assert_eq!(request.headers()[CONTENT_TYPE], "application/json");
+            let non_streaming_body = with(
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "temperature": 1.0,
+                    "max_tokens": 128,
+                    "stream": false
+                }),
+                controls,
             );
             assert_eq!(
                 body(&request),
                 with(
-                    json!({
-                        "model": "m",
-                        "messages": [{"role": "user", "content": "Hi"}],
-                        "temperature": 1.0,
-                        "max_tokens": 128,
-                        "stream": true,
-                        "stream_options": {"include_usage": true}
-                    }),
-                    controls
-                )
+                    non_streaming_body.clone(),
+                    json!({"stream": true, "stream_options": {"include_usage": true}}),
+                ),
             );
-            assert_eq!(body(&prepared(&gateway, false))["stream"], false);
-            assert!(
-                body(&prepared(&gateway, false))
-                    .get("stream_options")
-                    .is_none()
-            );
+            let non_streaming = prepared(&gateway, false);
+            assert_eq!(non_streaming.method(), request.method());
+            assert_eq!(non_streaming.url(), request.url());
+            assert_eq!(non_streaming.headers(), request.headers());
+            assert_eq!(body(&non_streaming), non_streaming_body);
         }
     }
 
     #[test]
     fn no_authorization_header_is_sent_without_a_key() {
         for dialect in DIALECTS {
-            let gateway = OpenAiCompatibleGateway::new(dialect, "http://server.test".into(), None);
-            assert!(
-                !prepared(&gateway, true)
-                    .headers()
-                    .contains_key(reqwest::header::AUTHORIZATION)
+            for key in [None, Some(" \t")] {
+                let gateway = prepare_only_gateway(dialect, "http://server.test", key);
+                let request = prepared(&gateway, true);
+                assert_eq!(request.headers().len(), 1);
+                assert_eq!(request.headers()[CONTENT_TYPE], "application/json");
+            }
+        }
+    }
+
+    #[test]
+    fn the_prepared_request_preserves_history_sampling_tools_and_schema() {
+        for dialect in DIALECTS {
+            let gateway = prepare_only_gateway(dialect, "http://server.test", None);
+            let messages = [LlmMessage::assistant("Hello").with_reasoning("kept")];
+            let config = CompletionConfig {
+                num_ctx: Some(8192),
+                top_p: Some(0.75),
+                top_k: Some(16),
+                response_format: Some(ResponseFormat::Text),
+                ..Default::default()
+            };
+            let schema = json!({"type": "object"});
+            let request = gateway
+                .prepare_recovery("m", &messages, Some(&[]), &config, Some(schema), false)
+                .unwrap();
+            assert_eq!(
+                body(&request),
+                json!({
+                    "model": "m",
+                    "messages": [
+                        {"role": "assistant", "content": "Hello", "reasoning_content": "kept"}
+                    ],
+                    "top_p": 0.75,
+                    "top_k": 16,
+                    "tools": [],
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {"name": "response", "schema": {"type": "object"}}
+                    },
+                    "stream": false
+                }),
             );
         }
     }
@@ -663,46 +821,58 @@ mod tests {
     #[test]
     fn only_a_direct_request_that_does_not_stream_has_a_timeout() {
         for dialect in DIALECTS {
-            let worker = OpenAiCompatibleGateway::new(dialect, "http://server.test".into(), None);
+            let worker = prepare_only_gateway(dialect, "http://server.test", None);
             assert_eq!(prepared(&worker, false).timeout(), None);
             assert_eq!(prepared(&worker, true).timeout(), None);
-            let direct = OpenAiCompatibleGateway {
-                non_streaming_timeout: Some(TIMEOUT),
-                ..worker
-            };
-            assert_eq!(prepared(&direct, false).timeout(), Some(&TIMEOUT));
+            let direct = worker.with_direct_timeout();
+            assert_eq!(
+                prepared(&direct, false).timeout(),
+                Some(&Duration::from_secs(600))
+            );
             assert_eq!(prepared(&direct, true).timeout(), None);
         }
     }
 
-    #[tokio::test]
-    async fn completions_outside_recovery_are_refused_before_any_request() {
+    #[test]
+    fn completions_outside_recovery_are_refused_before_any_request() {
         use futures::StreamExt;
-        let gateway =
-            OpenAiCompatibleGateway::new(Dialect::Vllm, "http://server.test".into(), None);
-        let messages = [LlmMessage::user("Hi")];
-        let config = CompletionConfig::default();
-        let expected = "LLM gateway error: vLLM completions need Mojentic recovery to apply the request dialect";
-        let error = gateway
-            .complete("m", &messages, None, &config)
-            .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), expected);
-        let error = gateway
-            .complete_json("m", &messages, json!({}), &config)
-            .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), expected);
-        let mut stream = gateway.complete_stream("m", &messages, None, &config);
-        assert_eq!(
-            stream.next().await.unwrap().unwrap_err().to_string(),
-            expected
-        );
-        assert!(stream.next().await.is_none());
-        assert!(matches!(
-            gateway.complete_stream_events("m", &messages, &config),
-            Err(StreamEventError::RequestFailed(_))
-        ));
+        futures::executor::block_on(async {
+            for (dialect, name) in [(Dialect::Vllm, "vLLM"), (Dialect::Lmstudio, "LM Studio")] {
+                let gateway = prepare_only_gateway(dialect, "http://server.test", None);
+                let messages = [LlmMessage::user("Hi")];
+                let config = CompletionConfig::default();
+                let expected = format!(
+                    "LLM gateway error: {name} completions need Mojentic recovery to apply the request dialect"
+                );
+                let error = gateway
+                    .complete("m", &messages, None, &config)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                let error = gateway
+                    .complete_json("m", &messages, json!({}), &config)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                let error = gateway
+                    .complete_json_response("m", &messages, json!({}), &config)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                let mut stream = gateway.complete_stream("m", &messages, None, &config);
+                assert_eq!(
+                    stream.next().await.unwrap().unwrap_err().to_string(),
+                    expected
+                );
+                assert!(stream.next().await.is_none());
+                let Err(StreamEventError::RequestFailed(error)) =
+                    gateway.complete_stream_events("m", &messages, &config)
+                else {
+                    panic!("expected the stream event request to be refused");
+                };
+                assert_eq!(error.to_string(), expected);
+            }
+        });
     }
 
     #[test]

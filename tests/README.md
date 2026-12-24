@@ -23,9 +23,8 @@ Files and commands go through the gateways in `src/project_io.rs`. Its `memory`
 module holds the in-memory project and the scripted commands that the gate's
 tests use. Symbolic links exist only in the integration tests.
 
-One read remains in the gate, inside a dependency: building a `reqwest` client
-loads the system's CA certificates. The `openai_compatible` tests and the
-recovery caller tests build one. They send no request.
+The recovery caller tests still construct a `reqwest` client, which loads the
+system's CA certificates. They send no request.
 
 ## Trace recording
 
@@ -293,10 +292,27 @@ Characterization of every case remaining before this migration:
 | `qwen_profile_rejects_high_before_connecting` | `qwen_profile_rejects_high_before_gateway_invocation`: actual dispatch returns unsupported-profile error for both providers, with no gateway request or metadata discovery. The driver returns the real error rather than fabricating an outcome/status. | Connection-refused sentinel address and subprocess error printing. |
 | `ollama_worker_preserves_native_reasoning_and_records_provider_controls` | Same full three-request reasoning matrix and effort test retain off/on behavior, exact model/context/output/temperature/effort, literal tool IDs and separate Ollama trace-control assertions. | NDJSON decoding, `thinking` wire name and absence of oMLX-only wire fields. |
 
-vLLM and LM Studio reach their servers through `src/openai_compatible.rs`, which
-rewrites the request body the oMLX gateway builds. Its unit tests fix the pure
-body rewrite for each dialect, the prepared request (URL, bearer header, body,
-timeout) without sending it, the trace controls, and the LM Studio window
+vLLM and LM Studio use `src/openai_compatible.rs` to prepare their requests
+for Mojentic recovery. These tests use the production
+`RecoveryProvider::prepare_recovery` and `LlmGateway` entry points with live
+clients disabled. They run in process without constructing an HTTP client
+or loading certificates.
+
+- `the_prepared_request_carries_the_dialect_body_to_the_chat_endpoint`
+  checks the POST URL, exact headers, and full JSON in both streaming modes.
+- `no_authorization_header_is_sent_without_a_key` covers absent and blank
+  credentials.
+- `the_prepared_request_preserves_history_sampling_tools_and_schema` covers
+  assistant reasoning history, sampling options, explicit empty tools and
+  schema precedence.
+- `only_a_direct_request_that_does_not_stream_has_a_timeout` checks the
+  600-second direct timeout and the unbounded worker and streaming requests.
+- `completions_outside_recovery_are_refused_before_any_request` checks text,
+  JSON, JSON with evidence, chunk streaming and event streaming refusals for
+  both providers.
+
+Run them with `cargo test --locked --all-features --lib openai_compatible::tests`.
+The adapter also tests the body rewrite, trace controls and LM Studio window
 parser. `vllm_baseline_records_the_controls_of_its_dialect`,
 `lmstudio_baseline_records_the_controls_of_its_dialect` and the two
 `an_everyday_run_discovers_the_context_window_*` cases drive the dispatcher
