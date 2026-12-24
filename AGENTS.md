@@ -93,6 +93,15 @@ To run just the real agent reload and conversation-file persistence check:
 cargo test --locked --all-features --test tui tui_session_commands_use_the_real_files -- --ignored --exact
 ```
 
+The `trace::tests::public_recorder_writes_scripted_timestamps_and_events_in_order`
+and `trace::tests::public_recorders_number_collisions_and_preserve_the_existing_trace`
+tests drive the public recorder with in-memory project files and scripted UTC
+times. Run the real-filesystem exclusive-create check on demand:
+
+```sh
+cargo test --locked --all-features --lib trace::tests::rapid_and_concurrent_recorders_share_a_directory -- --ignored --exact
+```
+
 Even there, make no real network connections: use the socket-free gateway
 doubles, FIFO/readiness handshakes instead of settling delays, and no
 wall-clock thresholds as behavioral evidence. Use Rust tests and the existing

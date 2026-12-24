@@ -27,6 +27,23 @@ One read remains in the gate, inside a dependency: building a `reqwest` client
 loads the system's CA certificates. The `openai_compatible` tests and the
 recovery caller tests build one. They send no request.
 
+## Trace recording
+
+The tests in `trace::tests` use a fixed clock by default. Two tests drive
+`TraceRecorder::create` with in-memory project files and scripted UTC times.
+
+| Test | Coverage |
+| --- | --- |
+| `public_recorder_writes_scripted_timestamps_and_events_in_order` | The literal nanosecond filename and ordered JSONL records with the exact timestamp, kind, and payload from `event` and `value_event`. |
+| `public_recorders_number_collisions_and_preserve_the_existing_trace` | Literal numbered filenames, creation order in the directory listing, and the original bytes of a pre-existing trace after another recorder writes an event. |
+
+The opt-in filesystem test uses the fixed clock so that sequential and
+concurrent recorders contend for names at the same instant.
+
+```sh
+cargo test --locked --all-features --lib trace::tests::rapid_and_concurrent_recorders_share_a_directory -- --ignored --exact
+```
+
 ## CLI contract intake
 
 | Former `tests/microgentic_cli.rs` case | In-process replacement |

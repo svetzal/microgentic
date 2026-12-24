@@ -7,10 +7,13 @@ use std::path::Component;
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// The `RunIo` an in-process command-line or recovery test scoped, if any.
+tokio::task_local! { pub(crate) static RUN_IO: RunIo; }
+
+/// The `RunIo` an in-process test scoped, if any.
 pub(crate) fn scoped() -> Option<RunIo> {
-    crate::outcome_test_io::ACTIVE
-        .try_with(|io| io.run_io.clone())
+    RUN_IO
+        .try_with(Clone::clone)
+        .or_else(|_| crate::outcome_test_io::ACTIVE.try_with(|io| io.run_io.clone()))
         .or_else(|_| crate::recovery_test_io::ACTIVE.try_with(|io| io.run_io.clone()))
         .ok()
 }

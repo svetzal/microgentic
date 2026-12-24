@@ -8,6 +8,29 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
+tokio::task_local! {
+    static TRACE_TIMES: std::cell::RefCell<std::vec::IntoIter<DateTime<Utc>>>;
+}
+
+#[cfg(not(test))]
+fn trace_now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+#[cfg(test)]
+fn trace_now() -> DateTime<Utc> {
+    // Tests without a time script still have a fixed clock.
+    TRACE_TIMES
+        .try_with(|times| {
+            times
+                .borrow_mut()
+                .next()
+                .expect("trace time script exhausted")
+        })
+        .unwrap_or(DateTime::UNIX_EPOCH)
+}
+
 /// Where trace lines go: the run's file, or memory for tests that do no I/O.
 #[derive(Debug)]
 enum Sink {
@@ -64,7 +87,7 @@ impl TraceRecorder {
         files
             .create_dir_all(dir)
             .with_context(|| format!("creating trace directory {}", dir.display()))?;
-        let (path, file) = create_unique_trace(files, dir, Utc::now())?;
+        let (path, file) = create_unique_trace(files, dir, trace_now())?;
         Ok(Self {
             path,
             sink: Mutex::new(Sink::File(file)),
@@ -116,7 +139,7 @@ impl TraceRecorder {
         let credential_redacted =
             crate::recovery::redact_value(&mut payload, &crate::recovery::credentials());
         let record = TraceEvent {
-            timestamp: Utc::now(),
+            timestamp: trace_now(),
             kind,
             payload,
             credential_redacted: credential_redacted.then_some(true),
@@ -280,13 +303,60 @@ pub fn error_payload(error: &anyhow::Error) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_io::{DiskFiles, memory::MemoryProject};
+    use crate::project_io::{
+        DiskFiles,
+        memory::{MemoryProject, RUN_IO},
+    };
     use chrono::TimeZone;
+    use std::cell::RefCell;
     use std::collections::BTreeSet;
 
     fn instant() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 10, 17, 9, 30, 5).unwrap()
             + chrono::Duration::nanoseconds(123_456_789)
+    }
+
+    fn with_trace_times<T>(
+        project: &MemoryProject,
+        times: Vec<DateTime<Utc>>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        RUN_IO.sync_scope(project.run_io(), || {
+            TRACE_TIMES.sync_scope(RefCell::new(times.into_iter()), run)
+        })
+    }
+
+    #[test]
+    fn public_recorder_writes_scripted_timestamps_and_events_in_order() {
+        let project = MemoryProject::new();
+        let dir = project.path().join("traces");
+        let times = vec![
+            instant(),
+            instant() + chrono::Duration::nanoseconds(1),
+            instant() + chrono::Duration::nanoseconds(2),
+        ];
+        let path = with_trace_times(&project, times, || {
+            let recorder = TraceRecorder::create(&dir).unwrap();
+            recorder.event("run.started", json!({"turn": 1})).unwrap();
+            recorder
+                .value_event("run.finished", json!({"turn": 2}))
+                .unwrap();
+            recorder.path().to_path_buf()
+        });
+        assert_eq!(path, dir.join("run-20261017T093005.123456789Z.jsonl"));
+        let events: Vec<Value> = project
+            .read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            events,
+            [
+                json!({"timestamp": "2026-10-17T09:30:05.123456790Z", "kind": "run.started", "payload": {"turn": 1}}),
+                json!({"timestamp": "2026-10-17T09:30:05.123456791Z", "kind": "run.finished", "payload": {"turn": 2}}),
+            ]
+        );
     }
 
     #[test]
@@ -310,45 +380,37 @@ mod tests {
     }
 
     #[test]
-    fn names_carry_nanoseconds_and_number_later_attempts() {
+    fn public_recorders_number_collisions_and_preserve_the_existing_trace() {
+        let project = MemoryProject::new();
+        let dir = project.path();
+        let taken = dir.join("run-20261017T093005.123456789Z.jsonl");
+        let prior = b"{\"prior\":true}\r\n";
+        project.write(&taken, prior).unwrap();
+
+        let created: Vec<PathBuf> = with_trace_times(&project, vec![instant(); 12], || {
+            let first = TraceRecorder::create(dir).unwrap();
+            first.event("run.started", json!({})).unwrap();
+            std::iter::once(first.path().to_path_buf())
+                .chain((0..10).map(|_| TraceRecorder::create(dir).unwrap().path().to_path_buf()))
+                .collect()
+        });
+
         assert_eq!(
-            trace_file_name(instant(), 0),
-            "run-20261017T093005.123456789Z.jsonl"
+            created[0],
+            dir.join("run-20261017T093005.123456789Z_01.jsonl")
         );
         assert_eq!(
-            trace_file_name(instant(), 1),
-            "run-20261017T093005.123456789Z_01.jsonl"
+            created[1],
+            dir.join("run-20261017T093005.123456789Z_02.jsonl")
         );
-    }
-
-    /// Runs that start at the same instant each get their own file, in
-    /// creation order.
-    #[test]
-    fn runs_at_the_same_instant_get_distinct_files_in_order() {
-        let dir = MemoryProject::new();
-        let created: Vec<PathBuf> = (0..12)
-            .map(|_| create_unique_trace(&dir, dir.path(), instant()).unwrap().0)
-            .collect();
-        let unique: BTreeSet<&PathBuf> = created.iter().collect();
-        assert_eq!(unique.len(), 12, "{created:?}");
-        // Name order is creation order, so transcripts keep run order.
-        let mut sorted = created.clone();
-        sorted.sort();
-        assert_eq!(sorted, created);
-        assert_eq!(dir.read_dir(dir.path()).unwrap(), created);
-        assert!(created[11].ends_with("run-20261017T093005.123456789Z_11.jsonl"));
-    }
-
-    /// A name that is taken is never truncated or appended to.
-    #[test]
-    fn an_existing_trace_is_never_overwritten() {
-        let dir = MemoryProject::new();
-        let taken = dir.path().join(trace_file_name(instant(), 0));
-        dir.write(&taken, "prior evidence\n").unwrap();
-        let (path, mut file) = create_unique_trace(&dir, dir.path(), instant()).unwrap();
-        writeln!(file, "new run").unwrap();
-        assert_ne!(path, taken);
-        assert_eq!(dir.read_to_string(&taken).unwrap(), "prior evidence\n");
+        assert_eq!(
+            created[10],
+            dir.join("run-20261017T093005.123456789Z_11.jsonl")
+        );
+        assert_eq!(project.read(&taken).unwrap(), prior);
+        // A sorted directory listing reflects creation order and contains each file once.
+        let expected: Vec<_> = std::iter::once(taken).chain(created).collect();
+        assert_eq!(project.read_dir(dir).unwrap(), expected);
     }
 
     /// Recorders created back to back, and from many threads at once, in
