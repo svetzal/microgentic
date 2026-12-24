@@ -135,12 +135,28 @@ class CollectionValidationBoundaryTests(unittest.TestCase):
         self.assertIs(raised.exception, error)
 
     def test_tab_and_newline_paths_are_not_split(self):
+        path = "tests/tab\tnewline\n.py"
         self.trees = {
             "baseline": b"100644 blob aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ttests/tab\tnewline\n.py\0",
             "HEAD": b"100644 blob bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ttests/tab\tnewline\n.py\0",
         }
-        self.blobs = {"a" * 40: b"assert True\n", "b" * 40: b"assert False\n"}
-        self.assert_rejected("Original assertions not demonstrably preserved", "tests/tab\tnewline\n.py")
+        self.blobs = {
+            "a" * 40: ORIGINAL_ASSERTION,
+            "b" * 40: b"def test_one():\n    assert value > 0 and value < 10\n",
+            "c" * 40: b"def test_one():\n    assert False\n",
+        }
+        self.assertEqual(self.verify(), {
+            "original_entries": 1,
+            "unchanged": [],
+            "extended": [path],
+            "added_files": [],
+            "canonical_replay_required": True,
+        })
+
+        self.trees["HEAD"] = (
+            b"100644 blob cccccccccccccccccccccccccccccccccccccccc\ttests/tab\tnewline\n.py\0"
+        )
+        self.assert_rejected("Original assertions not demonstrably preserved", path)
 
     def verify_javascript(self):
         self.trees = {
