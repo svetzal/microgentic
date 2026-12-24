@@ -27,6 +27,12 @@ One read remains in the gate, inside a dependency: building a `reqwest` client
 loads the system's CA certificates. The `openai_compatible` tests and the
 recovery caller tests build one. They send no request.
 
+## CLI contract intake
+
+| Former `tests/microgentic_cli.rs` case | In-process replacement |
+| --- | --- |
+| `prompt_must_match_an_authoritative_contract_before_a_run_is_created` | `cli::command_line::mismatched_contract_prompt_is_rejected_before_creating_the_trace_directory` drives `microgentic run` through CLI parsing and dispatch. The real dispatch error carries the contract-authority diagnostic and maps to exit status 1. The exact explicit trace path remains absent, including as an empty directory, and the gateway receives no provider request. |
+
 ## Recovery caller boundary and worker characterization
 
 Stacey's revised 2026-10-19 boundary supersedes the earlier retirement of

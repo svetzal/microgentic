@@ -1,6 +1,7 @@
 //! The command line's own decisions, in process: argument grammar, help,
 //! intake validation, process status and setup's settings. Nothing here opens
 //! a file, reads the environment, starts a process or needs a terminal.
+use super::test_support::{ScriptedGateway, Wire, Workspace, execute_input_result, microgentic};
 use super::*;
 
 fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -61,6 +62,53 @@ fn failures_without_an_outcome_end_with_status_one() {
     assert_eq!(error_status(&anyhow::anyhow!("disk full"), false), 1);
     let error = usage_error("--dir must name a project directory");
     assert_eq!(error_status(&error, false), 2);
+}
+
+#[test]
+fn mismatched_contract_prompt_is_rejected_before_creating_the_trace_directory() {
+    let workspace = Workspace::new();
+    workspace.write(
+        "contract.json",
+        r#"{"guidance":"original prompt","probes":[]}"#,
+    );
+    let trace_dir = workspace.base.join("requested-traces");
+    let gateway = ScriptedGateway::turns(Wire::Omlx, vec![]);
+
+    let result = execute_input_result(
+        microgentic(),
+        &[
+            "run",
+            "--prompt",
+            "changed prompt",
+            "--experiment",
+            workspace.project.to_str().unwrap(),
+            "--contract",
+            "contract.json",
+            "--trace-dir",
+            trace_dir.to_str().unwrap(),
+            "--provider",
+            gateway.wire().name(),
+        ],
+        &gateway,
+        &workspace,
+        b"",
+    );
+
+    let error = result
+        .err()
+        .expect("the mismatched prompt must be rejected");
+    assert_eq!(
+        format!("{error:#}"),
+        "--prompt must exactly match --contract guidance; the contract is authoritative"
+    );
+    assert_eq!(error_status(&error, false), 1);
+    assert!(
+        !workspace.files.exists(&trace_dir),
+        "the explicitly requested trace directory must remain absent: {}",
+        trace_dir.display()
+    );
+    assert!(gateway.requests().is_empty());
+    assert!(gateway.metadata_models().is_empty());
 }
 
 #[test]
