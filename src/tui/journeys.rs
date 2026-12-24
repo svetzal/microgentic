@@ -69,14 +69,6 @@ fn scripted_reply(
     }
 }
 
-/// The parts the event loop owns, without the terminal or the clock.
-struct Conversation {
-    view: View,
-    session: Session,
-    active: Option<ActiveRun>,
-    shell: Option<shell::ShellRun>,
-}
-
 impl Conversation {
     fn new(session: Session) -> Self {
         Self {
@@ -156,6 +148,10 @@ impl Screen {
             palette,
         )
         .unwrap();
+        Self::from_bytes(bytes, (columns, lines))
+    }
+
+    fn from_bytes(bytes: Vec<u8>, (columns, lines): (u16, u16)) -> Self {
         let mut parser = vt100::Parser::new(
             std::num::NonZeroU16::new(lines).unwrap(),
             std::num::NonZeroU16::new(columns).unwrap(),
@@ -799,9 +795,8 @@ async fn exchange_refreshes_git(
     const INITIAL_BAR: &str = " 🤖 test-model  🧠 low  📁 project  🌿 main ●1 …2 ↑3 ↓4";
 
     let mut conversation = Conversation::new(session(ROOT, "test-model"));
-    let screen = |conversation: &Conversation| {
-        compose(&conversation.view, &conversation.session, 0, WIDE.0, WIDE.1)
-    };
+    // Crossterm's colour formatter consults the environment.
+    let mut redraw = Redraw::new(Palette { colour: false });
     let mut io = MemoryIo::default();
     let (initial_git, result) = pending_result();
     let initial_task = result.abort_handle();
@@ -819,9 +814,11 @@ async fn exchange_refreshes_git(
         }),
     )
     .await;
-    conversation.session.finish_git_refresh().await;
-    let initial = screen(&conversation);
-    assert_eq!(initial.rest.row_text(initial.bar_row), INITIAL_BAR);
+    let initial = exchange_frame(&mut conversation, &mut redraw, &mut io)
+        .await
+        .expect("the initial turn must emit a frame");
+    let bar_row = usize::from(WIDE.1 - 2);
+    assert_eq!(initial.rows()[bar_row], INITIAL_BAR);
 
     let (send_event, events) = unbounded_channel();
     let (worker, result) = pending_result();
@@ -833,21 +830,11 @@ async fn exchange_refreshes_git(
     let (git, result) = pending_result();
     let git_task = result.abort_handle();
     io.git_result = Some(result);
-    advance_exchange(
-        &mut conversation.view,
-        &mut conversation.session,
-        &mut conversation.active,
-        &mut io,
-    )
-    .await
-    .unwrap();
+    let working = exchange_frame(&mut conversation, &mut redraw, &mut io)
+        .await
+        .expect("the streamed reply must emit a frame");
     assert_eq!(io.git_requests, [Path::new(ROOT)]);
-    assert!(
-        screen(&conversation)
-            .rest
-            .find("I edited the project.")
-            .is_some()
-    );
+    assert!(working.contains("I edited the project."));
 
     if let Some(event) = final_event {
         send_event.send(event).unwrap();
@@ -862,25 +849,47 @@ async fn exchange_refreshes_git(
         }),
     )
     .await;
-    advance_exchange(
-        &mut conversation.view,
-        &mut conversation.session,
-        &mut conversation.active,
-        &mut io,
-    )
-    .await
-    .unwrap();
-
-    conversation.session.finish_git_refresh().await;
-    let pending = screen(&conversation);
-    assert!(pending.rest.find(completion_label).is_some());
-    assert_eq!(pending.rest.row_text(pending.bar_row), INITIAL_BAR);
+    let pending = exchange_frame(&mut conversation, &mut redraw, &mut io)
+        .await
+        .expect("exchange completion must emit a frame");
+    assert!(pending.contains(completion_label));
+    assert_eq!(pending.rows()[bar_row], INITIAL_BAR);
+    assert_eq!(io.git_requests, [Path::new(ROOT), Path::new(ROOT)]);
+    assert!(
+        exchange_frame(&mut conversation, &mut redraw, &mut io)
+            .await
+            .is_none(),
+        "an idle turn with Git still pending must emit no frame"
+    );
 
     release_result(git, git_task, updated_git).await;
-    conversation.session.finish_git_refresh().await;
-    let updated = screen(&conversation);
-    assert_eq!(updated.rest.row_text(updated.bar_row), updated_bar);
+    let updated = exchange_frame(&mut conversation, &mut redraw, &mut io)
+        .await
+        .expect("the idle turn that receives the Git result must emit a frame");
+    assert_eq!(updated.rows()[bar_row], updated_bar);
     assert_eq!(io.git_requests, [Path::new(ROOT), Path::new(ROOT)]);
+}
+
+async fn exchange_frame(
+    conversation: &mut Conversation,
+    redraw: &mut Redraw,
+    io: &mut MemoryIo,
+) -> Option<Screen> {
+    let mut emitted = None;
+    conversation
+        .turn(
+            redraw,
+            Duration::ZERO,
+            io,
+            || Ok(WIDE),
+            |bytes| {
+                emitted = Some(bytes.to_vec());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    emitted.map(|bytes| Screen::from_bytes(bytes, WIDE))
 }
 
 #[tokio::test(start_paused = true)]

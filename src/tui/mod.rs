@@ -838,9 +838,6 @@ async fn run_session(
         }
         view.status = ready_for_next();
     }
-    let mut active: Option<ActiveRun> = None;
-    let mut shell_run = None;
-    let mut last_draw = None;
     // The one real clock: every turn reads it once and passes the time on.
     let epoch = std::time::Instant::now();
     let (columns, lines) = terminal::size()?;
@@ -851,14 +848,21 @@ async fn run_session(
             columns,
             lines,
         );
+    let mut conversation = Conversation {
+        view,
+        session,
+        active: None,
+        shell: None,
+    };
+    let mut redraw = Redraw::new(palette);
     let outcome: Result<()> = async {
         loop {
             let now = epoch.elapsed();
             if leaving.load(Ordering::Relaxed) {
-                if let Some(run) = &shell_run {
+                if let Some(run) = &conversation.shell {
                     shell::ShellRun::cancel(run);
                 }
-                if let Some(run) = &mut active {
+                if let Some(run) = &mut conversation.active {
                     if !run.cancelled {
                         interrupt(run);
                     }
@@ -866,78 +870,9 @@ async fn run_session(
                     break;
                 }
             }
-            advance_exchange(&mut view, &mut session, &mut active, &mut SystemCommandIo).await?;
-            if let Some(run) = &active {
-                view.status = Status::new(
-                    Phase::Working,
-                    format!(
-                        "{} · {}s · Ctrl-C to cancel",
-                        if run.cancelled {
-                            "Cancellation requested"
-                        } else {
-                            &run.activity
-                        },
-                        now.saturating_sub(run.started).as_secs()
-                    ),
-                );
-            }
-            if shell_run
-                .as_ref()
-                .is_some_and(|run| run.result.is_finished())
-            {
-                shell::finish(&mut view, &mut shell_run, &mut session).await;
-            }
-            finish_model_listing(&mut view, &mut session).await;
-            session.finish_git_refresh().await;
-            session.finish_guidance_refresh().await;
-            // The spinner frame joins the signature only while a call runs, and
-            // the launch frame only while the animation plays, about 30 fps.
-            let frame = spinner_frame(&view, now);
-            let launch = launch_elapsed(&mut view, now);
-            let signature = (
-                launch.map(|elapsed| elapsed.as_millis() / LAUNCH_FRAME.as_millis()),
-                frame,
-                (
-                    session.settings.model.clone(),
-                    session.settings.reasoning_effort.clone(),
-                    session.git.clone(),
-                    session.guidance_count(),
-                    session.agent.as_ref().map(|agent| agent.name.clone()),
-                    view.context,
-                ),
-                view.history.revision,
-                (view.input.clone(), view.shell_mode),
-                view.scroll,
-                view.status.clone(),
-                view.panel.clone(),
-                (
-                    view.context_panel.visible,
-                    view.context_panel.revision,
-                    view.context_panel.scroll(),
-                ),
-                terminal::size()?,
-            );
-            if last_draw.as_ref() != Some(&signature) {
-                let size = terminal::size()?;
-                draw(&paint(
-                    &view,
-                    &session,
-                    frame.unwrap_or(0),
-                    launch,
-                    size,
-                    palette,
-                )?)?;
-                last_draw = Some(signature);
-            }
-            // The loop sleeps here. A run or an animation needs frequent
-            // turns; an idle screen needs only its signal flag checked.
-            let wait = if launch.is_some() {
-                LAUNCH_FRAME
-            } else if active.is_some() || shell_run.is_some() || frame.is_some() {
-                BUSY_WAIT
-            } else {
-                IDLE_WAIT
-            };
+            let wait = conversation
+                .turn(&mut redraw, now, &mut SystemCommandIo, terminal::size, draw)
+                .await?;
             if input::wait(wait)? == input::Wait::Closed {
                 anyhow::bail!("the terminal closed; the conversation ended");
             }
@@ -956,10 +891,10 @@ async fn run_session(
             let event = event::read()?;
             let size = terminal::size()?;
             let flow = handle_event(
-                &mut view,
-                &mut session,
-                &mut active,
-                &mut shell_run,
+                &mut conversation.view,
+                &mut conversation.session,
+                &mut conversation.active,
+                &mut conversation.shell,
                 event,
                 size,
                 epoch.elapsed(),
@@ -972,12 +907,139 @@ async fn run_session(
     }
     .await;
     signal.abort();
-    if let Some(mut run) = active {
+    if let Some(mut run) = conversation.active {
         interrupt(&mut run);
         // A display/input error still lets the runtime settle its own cancellation.
         let _ = run.result.await;
     }
     outcome
+}
+
+struct Conversation {
+    view: View,
+    session: Session,
+    active: Option<ActiveRun>,
+    shell: Option<shell::ShellRun>,
+}
+
+struct Redraw {
+    palette: Palette,
+    last_draw: Option<FrameSignature>,
+}
+
+impl Redraw {
+    fn new(palette: Palette) -> Self {
+        Self {
+            palette,
+            last_draw: None,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FrameSignature {
+    launch_tick: Option<u128>,
+    spinner: Option<usize>,
+    model: String,
+    reasoning_effort: Option<String>,
+    git: Option<status_bar::GitStatus>,
+    guidance_count: usize,
+    agent: Option<String>,
+    context: Option<ContextUsage>,
+    history_revision: usize,
+    input: String,
+    shell_mode: bool,
+    scroll: usize,
+    status: Status,
+    panel: Option<Panel>,
+    context_panel: (bool, u64, usize),
+    size: (u16, u16),
+}
+
+impl Conversation {
+    /// Poll pending work and emit a frame when the visible state changes.
+    async fn turn(
+        &mut self,
+        redraw: &mut Redraw,
+        now: Duration,
+        io: &mut impl CommandIo,
+        mut terminal_size: impl FnMut() -> std::io::Result<(u16, u16)>,
+        emit: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<Duration> {
+        let Self {
+            view,
+            session,
+            active,
+            shell,
+        } = self;
+        advance_exchange(view, session, active, io).await?;
+        if let Some(run) = active {
+            view.status = Status::new(
+                Phase::Working,
+                format!(
+                    "{} · {}s · Ctrl-C to cancel",
+                    if run.cancelled {
+                        "Cancellation requested"
+                    } else {
+                        &run.activity
+                    },
+                    now.saturating_sub(run.started).as_secs()
+                ),
+            );
+        }
+        if shell.as_ref().is_some_and(|run| run.result.is_finished()) {
+            shell::finish(view, shell, session).await;
+        }
+        finish_model_listing(view, session).await;
+        session.finish_git_refresh().await;
+        session.finish_guidance_refresh().await;
+
+        // Track animation frames only while an animation plays.
+        let frame = spinner_frame(view, now);
+        let launch = launch_elapsed(view, now);
+        let signature = FrameSignature {
+            launch_tick: launch.map(|elapsed| elapsed.as_millis() / LAUNCH_FRAME.as_millis()),
+            spinner: frame,
+            model: session.settings.model.clone(),
+            reasoning_effort: session.settings.reasoning_effort.clone(),
+            git: session.git.clone(),
+            guidance_count: session.guidance_count(),
+            agent: session.agent.as_ref().map(|agent| agent.name.clone()),
+            context: view.context,
+            history_revision: view.history.revision,
+            input: view.input.clone(),
+            shell_mode: view.shell_mode,
+            scroll: view.scroll,
+            status: view.status.clone(),
+            panel: view.panel.clone(),
+            context_panel: (
+                view.context_panel.visible,
+                view.context_panel.revision,
+                view.context_panel.scroll(),
+            ),
+            size: terminal_size()?,
+        };
+        if redraw.last_draw.as_ref() != Some(&signature) {
+            emit(&paint(
+                view,
+                session,
+                frame.unwrap_or(0),
+                launch,
+                terminal_size()?,
+                redraw.palette,
+            )?)?;
+            redraw.last_draw = Some(signature);
+        }
+
+        // A run or animation needs frequent turns. An idle screen can wait.
+        Ok(if launch.is_some() {
+            LAUNCH_FRAME
+        } else if active.is_some() || shell.is_some() || frame.is_some() {
+            BUSY_WAIT
+        } else {
+            IDLE_WAIT
+        })
+    }
 }
 
 async fn advance_exchange(
