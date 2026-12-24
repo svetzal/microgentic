@@ -1,10 +1,23 @@
 import json
 import unittest
-from pathlib import Path
 
 from terminal_outcome import classify_terminal, outcome_label
 
-CONTRACT = Path(__file__).parent / 'fixtures' / 'terminal_outcome_contract.json'
+# The Rust test gate checks these bytes against fixtures/terminal_outcome_contract.json.
+CONTRACT_JSON = r"""{
+  "schema_version": "microgentic_terminal_outcome_contract.v1",
+  "description": "Typed outcomes that Microgentic writes in its terminal trace event, and the label benchmarks/terminal_outcome.py gives each. src/cli/run_outcomes.rs checks that the CLI writes these outcomes; benchmarks/test_terminal_outcome.py checks the labels. Only the identifying fields are listed; detail and reason text varies by run.",
+  "cases": [
+    {"name": "done", "terminal_kind": "run.finished", "outcome": {"kind": "done"}, "label": "done"},
+    {"name": "failed", "terminal_kind": "run.finished", "outcome": {"kind": "failed"}, "label": "fail"},
+    {"name": "withheld_validation", "terminal_kind": "run.finished", "outcome": {"kind": "withheld", "gate": "validation"}, "label": "withheld_validation"},
+    {"name": "withheld_stash", "terminal_kind": "run.finished", "outcome": {"kind": "withheld", "gate": "stash"}, "label": "withheld_stash"},
+    {"name": "withheld_probes", "terminal_kind": "run.finished", "outcome": {"kind": "withheld", "gate": "probes"}, "label": "withheld_probes"},
+    {"name": "iteration_budget", "terminal_kind": "run.finished", "outcome": {"kind": "hard_stop", "cause": "iteration_budget"}, "label": "outer_turn_limit"},
+    {"name": "empty_response", "terminal_kind": "run.finished", "outcome": {"kind": "hard_stop", "cause": "empty_response"}, "label": "empty_response_stop"}
+  ]
+}
+"""
 
 
 class TerminalOutcomeTests(unittest.TestCase):
@@ -41,7 +54,7 @@ class StructuredOutcomeTests(unittest.TestCase):
 
     def test_every_contract_case_gets_its_label(self):
         # The same contract src/cli/run_outcomes.rs verifies through the CLI.
-        contract=json.loads(CONTRACT.read_text())
+        contract=json.loads(CONTRACT_JSON)
         self.assertEqual(contract['schema_version'],'microgentic_terminal_outcome_contract.v1')
         for case in contract['cases']:
             with self.subTest(case['name']):

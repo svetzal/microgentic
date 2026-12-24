@@ -403,9 +403,12 @@ the real tool dispatch. Expected terminal kinds and identifying outcome fields
 come from `benchmarks/fixtures/terminal_outcome_contract.json`, version
 `microgentic_terminal_outcome_contract.v1`: `done`, `failed`,
 `withheld_validation`, `withheld_stash`, `withheld_probes`, `iteration_budget`,
-and `empty_response`. The Python consumer verifies the same cases and labels;
-its existing tests retain old untyped traces, optional detail/reason fields,
-unknown outcomes and error handling.
+and `empty_response`. The Python consumer passes each named case from its
+embedded copy to `classify_terminal` and checks the exact label. The required
+Rust test gate uses compile-time inclusion to compare the Python literal byte
+for byte with the canonical fixture. Both suites use in-memory data at test
+runtime. The Python suite also covers old untyped traces, optional detail/reason
+fields, unknown outcomes and error handling.
 
 The gateway is installed with a Tokio task-local scope, including metadata
 discovery. Unexpected advisory, listing and embedding requests fail in the

@@ -2,11 +2,28 @@
 //! at a task-scoped LlmGateway double; no sockets, servers, or Python harnesses.
 use super::test_support::*;
 use serde_json::{Value, json};
+
+const TERMINAL_OUTCOME_CONTRACT: &str =
+    include_str!("../../benchmarks/fixtures/terminal_outcome_contract.json");
+
+#[test]
+fn python_consumer_embeds_the_canonical_terminal_outcome_contract() {
+    let python_suite = include_str!("../../benchmarks/test_terminal_outcome.py");
+    let (_, contract_literal) = python_suite
+        .split_once("CONTRACT_JSON = r\"\"\"")
+        .expect("Python suite declares the embedded contract");
+    let (embedded_contract, _) = contract_literal
+        .split_once("\"\"\"")
+        .expect("Python suite terminates the contract literal");
+    assert_eq!(
+        embedded_contract, TERMINAL_OUTCOME_CONTRACT,
+        "copy the canonical JSON into CONTRACT_JSON in benchmarks/test_terminal_outcome.py"
+    );
+}
+
 fn contract_case(name: &str) -> Value {
-    let contract: Value = serde_json::from_str(include_str!(
-        "../../benchmarks/fixtures/terminal_outcome_contract.json"
-    ))
-    .expect("terminal outcome contract JSON");
+    let contract: Value =
+        serde_json::from_str(TERMINAL_OUTCOME_CONTRACT).expect("terminal outcome contract JSON");
     assert_eq!(
         contract["schema_version"],
         "microgentic_terminal_outcome_contract.v1"
