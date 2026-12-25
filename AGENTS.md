@@ -76,6 +76,16 @@ cargo test --all-features --test termination -- --ignored
 cargo test --all-features --test microgentic_cli -- --ignored
 ```
 
+The Unix descendant-timeout checks use a real shell, FIFO readiness, and process
+groups with the private manual test clock. Run both ignored paths on demand:
+
+```sh
+cargo test --locked --all-features --lib tools::tests::descendant_timeout:: -- --ignored
+```
+
+The gate covers both timeout decisions in process with
+`tools::tests::a_shell_command_times_out_at_its_limit_and_not_before`.
+
 Unix input polling runs in process with
 `cargo test --locked --all-features --lib tui::input::tests`.
 `interrupted_wait_only_spends_the_remaining_timeout_and_returns_idle` and

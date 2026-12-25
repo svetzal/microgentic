@@ -6,6 +6,7 @@ use crate::project_io::{DiskFiles, ProjectFiles, RunIo};
 use crate::recovery::{Evidence, RecoveryCompletion};
 use async_trait::async_trait;
 use futures::Stream;
+use mojentic::error::MojenticError;
 use mojentic::llm::models::{LlmGatewayResponse, LlmToolCall};
 use mojentic::llm::recovery::*;
 use mojentic::llm::{CompletionConfig, LlmGateway, LlmMessage, LlmTool};
@@ -740,79 +741,40 @@ async fn public_run_dropped_reasoning_stream_retains_ordered_cancellation_and_ca
     );
 }
 
-// Mojentic 4.0.1 exposes inspection and keeps Failure construction private.
-// This fixture rejects request preparation before HTTP dispatch. Building
-// RecoveryGateway still initializes reqwest and reads proxy configuration.
-impl RecoveryProvider for Gateway {
-    fn recovery_provider(&self) -> Provider {
-        Provider::Omlx
-    }
-    fn prepare_recovery(
-        &self,
-        model: &str,
-        _: &[LlmMessage],
-        _: Option<&[Box<dyn LlmTool>]>,
-        _: &CompletionConfig,
-        _: Option<Value>,
-        _: bool,
-    ) -> mojentic::Result<reqwest::Request> {
-        // Retain a concrete cause through public error APIs, without HTTP.
-        // This supplies caller evidence; it does not verify provider decoding.
-        if model == "fixture-output-limit" {
-            return Err(mojentic::error::MojenticError::IoError(
-                std::io::Error::other(CompletionDecodeError::Length),
-            ));
-        }
-        Err(mojentic::error::MojenticError::GatewayError(
-            "fixture encoding rejected before transport".into(),
-        ))
-    }
-}
 fn failure(outcome: Outcome, status: Option<u16>, provider: Provider) -> RecoveryError {
-    failure_fixture(outcome, status, provider, "fixture")
+    failure_fixture(
+        outcome,
+        status,
+        provider,
+        MojenticError::GatewayError("fixture encoding rejected before transport".into()),
+    )
 }
+
+fn output_limit_cause() -> MojenticError {
+    MojenticError::IoError(std::io::Error::other(CompletionDecodeError::Length))
+}
+
 fn failure_fixture(
     outcome: Outcome,
     status: Option<u16>,
     provider: Provider,
-    model: &str,
+    cause: MojenticError,
 ) -> RecoveryError {
-    let io = Arc::new(RecoveryIo {
-        run_io: MemoryProject::new().run_io(),
-        tool_root: PathBuf::new(),
-        turns: Mutex::new(VecDeque::new()),
-        requests: Mutex::new(vec![]),
-    });
-    let settings = crate::recovery::RecoverySettings::default();
-    let gateway = io
-        .gateway(
-            crate::recovery::evidence(&io.run_io.project, &settings),
-            &settings,
-        )
-        .unwrap();
-    let gateway = RecoveryGateway::new(gateway, RecoveryPolicy::default()).unwrap();
-    let mut error = futures::executor::block_on(gateway.complete_with_recovery(
-        model,
-        &[],
-        None,
-        &CompletionConfig::default(),
-        &RecoveryCall::default(),
-    ))
-    .err()
-    .unwrap();
-    error.outcome = outcome;
-    error.failure.provider = provider;
-    error.failure.operation = Operation::Streaming;
-    error.failure.category = Category::Http;
-    error.failure.http_status = status;
-    error.failure.phase = Some(Phase::AwaitingHeaders);
-    error.failure.acceptance = Acceptance::Unknown;
-    error.failure.identity = Some(identity());
-    error.failure.classification = Classification {
+    let mut failure =
+        Failure::new(provider, Operation::Streaming, Category::Http).with_cause(cause);
+    failure.http_status = status;
+    failure.phase = Some(Phase::AwaitingHeaders);
+    failure.identity = Some(identity());
+    failure.classification = Classification {
         eligible: true,
         reason: Reason::Transient,
     };
-    error
+    RecoveryError {
+        stream_metrics: None,
+        outcome,
+        failure: Box::new(failure),
+        history: vec![],
+    }
 }
 
 #[tokio::test]
@@ -827,7 +789,7 @@ async fn public_run_output_limit_explains_reasoning_and_partial_output_without_r
                 Outcome::Interrupted,
                 Some(200),
                 provider,
-                "fixture-output-limit",
+                output_limit_cause(),
             );
             error.failure.category = Category::Protocol;
             error.failure.classification = Classification {
@@ -925,7 +887,7 @@ fn output_limit_requires_typed_cause_and_never_overrides_cancellation() {
         Outcome::Cancelled,
         Some(200),
         Provider::Ollama,
-        "fixture-output-limit",
+        output_limit_cause(),
     );
     let error = mojentic::error::MojenticError::Recovery(Box::new(error));
     assert!(crate::completion_failure::OutputLimit::from_error(&error, Some(16_384)).is_none());

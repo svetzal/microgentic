@@ -1314,9 +1314,9 @@ dependencies = [
 
 [[package]]
 name = "mojentic"
-version = "4.0.1"
+version = "4.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7a905c04b9838e4db5b0d6f5e42a9f6f196ad6c73a72b9a059b4a99b6473c93"
+checksum = "0bd6aca8d914ee1fa42b343882f39c53b66a28f956140e2262175a595efaa43b"
 dependencies = [
  "anyhow",
  "async-stream",

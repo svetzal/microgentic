@@ -14,6 +14,7 @@ or OS process is an integration test: it carries
 | `tests/tui.rs` | `cargo test --all-features --test tui -- --ignored` | A pseudo-terminal, the executable, its worker processes, session files and signals |
 | `tests/termination.rs` | `cargo test --all-features --test termination -- --ignored` | The executable, its project commands, named pipes and signals |
 | `tests/microgentic_cli.rs` | `cargo test --all-features --test microgentic_cli -- --ignored` | The executable's exit status and its configuration file |
+| Unix descendant timeouts | `cargo test --locked --all-features --lib tools::tests::descendant_timeout:: -- --ignored` | A shell, `mkfifo`, and process groups |
 | Ignored lib tests | `cargo test --locked --all-features --lib -- --ignored --skip replay_preserved` | A shell, `patch`, Git, named pipes, process groups, symbolic links and file locks |
 
 The two `replay_preserved` lib tests also need a preserved trace, named by
@@ -59,18 +60,14 @@ The task-local gateway and clock exist only under `cfg(test)`. This path does
 not use the older `outcome_test_io` early return. The private completion adapter
 passes production calls straight to Mojentic's existing recovery gateway;
 policy construction is shared, including the actual operator-admission callback.
-No public API, provider contract, runtime, dependency, feature or stop policy changes.
+The build resolves Mojentic 4.0.2, which adds the public `Failure::new` and
+`Failure::with_cause` constructors for callers such as Microgentic.
 
 The double emits Mojentic lifecycle-bearing completions and wire-observer
-inputs in process. Some cases construct an opaque `Failure` by calling
-`RecoveryGateway::complete_with_recovery` with an adapter that rejects request
-preparation. With the locked Mojentic 4.0.1, `RecoveryGateway::new` has already
-built a reqwest 0.13.5 client and read system proxy configuration, including
-environment variables. The preparation rejection precedes recovery-engine
-execution and HTTP dispatch. These cases still have a process-environment
-dependency during failure construction. The registered harnesses in
-`fixtures/recovery/` and `fixtures/progress/` remain unchanged and are no longer
-invoked by repository tests; `tests/recovery_worker.rs` is removed.
+inputs in process. `failure_fixture` builds each `RecoveryError` from a
+`Failure` value with the same metadata and wrapped causes as the previous
+fixture. The registered harnesses in `fixtures/recovery/` and
+`fixtures/progress/` remain preserved outside repository test execution.
 
 Focused command: `cargo test --locked --lib recovery_test_io`.
 All R labels below name tests in that module:
@@ -96,32 +93,43 @@ All R labels below name tests in that module:
 | R17 | `rejects_an_admission_command_that_never_answers` | 1714 | `reject_pending_admission` calls `failure` before dispatch. The scripted command times out on the injected clock. |
 | R18 | `cancellation_before_terminal_delivery_prevents_completed_tool_execution` | 1809 | Scripted cancellation stops delivery of the completed tool. |
 
-The executable-override regression at line 431 exercises public dispatch with
-a successful scripted completion. The scoped recovery gateway bypasses the
-production provider constructors, signal registration and executable test
-overrides. `RunIo` supplies in-memory project operations, an empty environment
-and a fixed UTC clock. The typed output-limit regression at line 864 reaches
-`failure_fixture` directly before dispatch. The untyped and cancelled
-output-limit checks call the fixture at lines 911 and 924 without entering
-`run_agent`. The ignored real-process admission case at line 1788 also uses
-`reject_pending_admission`.
+The executable-override regression
+`public_run_uses_injected_gateway_without_consulting_executable_overrides`
+exercises public dispatch with a successful scripted completion and environment
+tripwires for both overrides. The scoped recovery gateway selects the injected
+branch before production provider construction, signal registration or overrides.
+`RunIo` supplies in-memory project operations, an empty environment by default
+and a fixed UTC clock. The untyped and cancelled output-limit cases also use the
+in-memory fixture. The separately ignored real-process admission case uses
+`reject_pending_admission` with its real command gateway.
 
-The in-memory failure-construction slice is blocked. Registry Mojentic 4.0.1
-comes from `b0c56fa0550aed5daa478ca9bb88e438a65b90b2`. Both that revision and
-the provider main commit checked for this slice,
-`eb9ec70ae6c8a64524345c0205c186b5dc6162fa`, keep `Failure::new`,
-`with_cause` and `with_boxed_cause` crate-private. Microgentic needs a
-provider revision consumable under normal locked gates and required-gate
-results for a shared versioned executable contract covering construction
-with and without a cause, downcasting through a wrapped cause, serialized and
-debug privacy, and existing recovery behavior. The gate and override-mutation
-results in `.hone-gates.json` apply to the landed override fix at `9863f0a`.
+### Recovery construction contract
 
-On Microgentic base `16459f99f6b24c700625105266446faa7748fae5`, selecting
-the untyped `GatewayError` branch in place of the wrapped
-`CompletionDecodeError::Length` made the public output-limit regression fail
-with `lost output limit diagnosis` (exit 101). Restoring the typed cause
-passed (exit 0). This diagnostic used the existing reqwest-based fixture.
+The required build gate runs
+[`recovery_error_construction.rs`](recovery_error_construction.rs) against the
+locked registry artifact. The compile-time
+[contract](contracts/recovery_error_construction_v1.json) is the exact Mojentic
+`recovery-error-construction-v1` JSON. The test checks its SHA-256
+`55f33ea3df9d84ee38772cd9a50c0e049ba5b817afe0a8b8f00a8303b44272f2` and verifies
+`without_cause`, `direct_typed_cause`, `typed_cause_inside_io_error`,
+`private_text_cause`, and `last_cause_wins`. Each case checks constructor
+defaults, cause inspection and the serialized failure and history. The private
+text case also establishes that the cause remains readable by explicit
+inspection while absent from ordinary serialization, Debug and Display.
+
+The Mojentic 4.0.2 registry artifact identifies provider commit
+`2748baf0ec33edc434c6ac6e55c837524181f12c`. Its release run passed both the
+source tests and extracted-package contract verification.
+[Provider release test job](https://github.com/svetzal/mojentic-ru/actions/runs/51852080099/job/160307277224)
+
+At the public `run_agent` boundary, changing the inner
+`CompletionDecodeError::Length` to text in the same wrapped I/O error made
+`public_run_output_limit_explains_reasoning_and_partial_output_without_replay`
+fail at `lost output limit diagnosis` (exit 101). Restoring the typed cause
+passed (exit 0). The two providers, two stream shapes, no-retry assertion and
+unfinished-tool marker checks use the injected gateway and memory project.
+The consumer revision and gate results are in [the gate record](../.hone-gates.json),
+alongside the earlier verification for `9863f0a`.
 
 The following inventory characterizes every `CASES` entry, including expansion
 of `CREDENTIAL_REGRESSIONS`, `BOUNDARY_CREDENTIALS` and `BOUNDARY_CONTROLS`.
@@ -236,12 +244,13 @@ excluded from repository test invocation.
 | Existing test | Retained deterministic evidence |
 | --- | --- |
 | `cli::command_line::the_conversation_without_a_terminal_points_at_run_and_exits_one` | The dispatcher receives "no terminal" as a value and fails with the run diagnostic, empty stdout and status 1. The executable's own status is in the integration suite. |
-| `tools::tests::timed_out_{declared_probe,shell_command}_kills_descendant_process_group` | Integration tests. Descendant FIFO readiness precedes manual 999 ms + 1 ms advancement. Exact one-second diagnostic, released-survivor marker absence and writer EOF prove group cleanup; no sleep. |
+| `tools::tests::descendant_timeout::timed_out_{declared_probe,shell_command}_kills_descendant_process_group` | Ignored Unix checks in `tests/support/descendant_timeout.rs`. Descendant FIFO readiness precedes manual advancement by 999 ms and then 1 ms. The one-second diagnostic, absence of a released survivor's marker, and writer EOF prove group cleanup. |
+| `tools::tests::a_shell_command_times_out_at_its_limit_and_not_before` | In-memory command never returns. Both the ordinary and declared paths stay pending at 999 ms and report the one-second timeout at 1,000 ms. |
 | `tui::input::tests::interrupted_wait_only_spends_the_remaining_timeout_and_returns_idle` | The scripted poll checks the supplied descriptor and `POLLIN` on both calls. After 12 ms of simulated time and an interruption, the budgets are exactly 30 ms and 18 ms. A poll with no events returns `Idle`. |
 | `tui::input::tests::typed_input_is_ready_on_the_first_poll` | The scripted poll receives the supplied descriptor, `POLLIN` and 30 ms. One readable result returns `Ready`. |
 | `tui::input::tests::a_hang_up_closes_even_with_bytes_waiting` | The scripted wait returns `Closed` for a hang-up, including when the same poll reports readable bytes. |
 | `trace::tests::runs_at_the_same_instant_get_distinct_files_in_order` | Fixed timestamp, twelve unique files and exact creation/name order; no throughput threshold. |
-| Executable signal, TUI and FIFO support | Real signal/group delivery, descriptor readiness, FIFO gates and terminal restoration retained. `tokio::net::unix::pipe` in the two test providers is Tokio's FIFO API, not a socket; explicit FifoReceiver/FifoSender aliases identify it. Existing condition-variable deadlines are missing-event watchdogs, not behavioral elapsed-time criteria. |
+| Executable signal, TUI and FIFO support | The ignored suites exercise real signal and process-group delivery, descriptor readiness, FIFO gates and terminal restoration. Condition-variable deadlines detect missing events. |
 
 The TUI evidence inventory's shell example now names
 `read -r release < tool-control`, matching the actual synchronized journey.
@@ -249,6 +258,71 @@ Production monotonic clocks, signal grace periods and observational command
 strings are not test sleeps. Disabling only the process-group kill makes both
 descendant timeout tests reject the surviving process marker; restoring SIGKILL
 retains the same checks. No new dependency or Tokio feature is needed.
+
+### I/O checker findings and reachability
+
+The Guidelines `use-purpose-specific-test-layers.py` check at
+`265cd013f3bded977157ee91e532711f1d42f152` reported 18 calls before the timeout
+helper move and 14 afterward. The table records all 18 expressions. The
+timeout rows give their former locations and their locations in the ignored
+helper.
+
+The executable overrides require Unix, `termination-test-provider` and the
+`microgentic_termination_test_build` cfg. `build.rs` emits that cfg only when
+Cargo's `PROFILE` is `debug`. The ignored `tests/termination.rs` cases launch
+the executable with `MICROGENTIC_TERMINATION_SCRIPT`. The ignored
+`tests/tui.rs` cases supply `MICROGENTIC_TUI_SCRIPT` when launching the TUI and
+workers. The environment keys select prepared fixture directories.
+
+- `run_agent_entry` reaches `termination_test_provider::override_gateway` and
+  then `tui_test_provider::gateway` only on the native gateway branch. Injected
+  recovery tests take the other branch. The termination override reads the
+  fixture command and opens the control and event FIFOs.
+- The TUI override also serves `ContextWindow::discover` from CLI run and
+  conversation setup, and `sessions::refresh_intent` from the TUI session
+  summary refresh. Its metadata, summary completion and streaming operations
+  touch the fixture directory after the override reads the script variable.
+  Context discovery tests pass a lookup directly to `discover_within` or take
+  the injected outcome gateway. The in-process session tests exercise
+  summarization with an injected gateway.
+- Both ignored timeout cases call `assert_timeout_kills_descendants` with
+  `Some("timeout-probe")` or `None` and enter the same private
+  `ShellCommandTool::shell_effect` as the in-memory test. The integration helper
+  lives under `tests/support/` and is included in the Unix lib test build so it
+  can reuse `shell_effect` and the private clock.
+- `Gateway::complete_stream_with_recovery` constructs the request value in the
+  scripted `Step::Wire` arm and attaches the supplied byte body.
+  `WireObserver::observe` passes `WireEvent::Request` to `Evidence`, which reads
+  the bytes, filters credentials and records the digest and capture through the
+  in-memory project. The URL is fixture data. This path creates no client,
+  opens no connection and sends no request.
+
+| Location | Reported source expression and effect |
+| --- | --- |
+| `src/termination_test_provider.rs:24` | `std::fs::read_to_string(root.join("command"))` reads the ignored termination fixture's command. |
+| `src/termination_test_provider.rs:25` | `OpenOptions::new().read(true).write(true).open(root.join("control"))` opens the termination control FIFO. |
+| `src/termination_test_provider.rs:29` | `OpenOptions::new().write(true).open(root.join("events"))` opens the termination event FIFO. |
+| `src/termination_test_provider.rs:37` | `FifoReceiver::from_owned_fd(control.into())` wraps the already-open termination control FIFO. |
+| `src/termination_test_provider.rs:38` | `FifoSender::from_owned_fd(events.into())` wraps the already-open termination event FIFO. |
+| `src/tui_test_provider.rs:31` | `std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("metadata.jsonl"))` opens the context lookup log. |
+| `src/tui_test_provider.rs:37` | `std::fs::read(self.0.join("metadata.json"))` reads the context lookup reply. |
+| `src/tui_test_provider.rs:57` | `std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("summary_requests.jsonl"))` opens the intent summary request log. |
+| `src/tui_test_provider.rs:64` | `std::fs::read(self.0.join("metadata.json"))` reads the scripted intent summary. |
+| `src/tui_test_provider.rs:123` | `std::process::Command::new("mkfifo").arg(&reply).status()` creates the stream reply FIFO. |
+| `src/tui_test_provider.rs:130` | `std::fs::OpenOptions::new().read(true).write(true).open(&reply)` opens the stream reply FIFO. |
+| `src/tui_test_provider.rs:136` | `std::fs::OpenOptions::new().write(true).open(root.join("requests"))` opens the stream request FIFO. |
+| `src/tui_test_provider.rs:146` | `FifoReceiver::from_owned_fd(reader.into())` wraps the already-open stream reply FIFO. |
+| `src/tools.rs:3643` → `tests/support/descendant_timeout.rs:14` | `tempfile::tempdir()` creates the workspace for each opt-in timeout path. |
+| `src/tools.rs:3646` → `tests/support/descendant_timeout.rs:17` | `std::process::Command::new("mkfifo").arg(temp.path().join(name)).status()` creates its two FIFOs. |
+| `src/tools.rs:3653` → `tests/support/descendant_timeout.rs:24` | `std::fs::OpenOptions::new().read(true).write(true).open(temp.path().join("control"))` opens the timeout control FIFO. |
+| `src/tools.rs:3662` → `tests/support/descendant_timeout.rs:33` | `std::fs::File::open(events)` opens the FIFO that reports descendant readiness and EOF. |
+| `src/recovery_test_io.rs:161` | `reqwest::Request::new(reqwest::Method::POST, "http://unused.invalid/completion".parse().unwrap())` creates the value for the in-memory wire observer. |
+
+The remaining 14 findings call for a bounded Guidelines check amendment.
+Recognize the two executable adapters' feature, debug-profile and ignored-suite
+reachability, classify their FIFO descriptors as local pipes, and distinguish
+the request value constructor from HTTP dispatch. Keep checking actual effects
+reachable from build tests.
 
 ## Recovery prerequisite characterization
 

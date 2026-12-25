@@ -93,5 +93,108 @@
       },
       "observed": "Six existing TUI color assertions failed because Crossterm disabled ANSI colors"
     }
+  },
+  "recovery_fixture_verification": {
+    "origin_main_commit": "c68af41ba3f04cf286fbce28b0bd5902cf746e7c",
+    "preserved_commit": "bd5f4a399e9762de923dc0796b30fd5fe73856be",
+    "consumer_base_commit": "c8533022683a8094ce044913f29a55cc56979b91",
+    "candidate_commit": null,
+    "candidate_source_diff_sha256": "89bbe55dc13e60a6b95dd43f87753e00b7c76ce2824fc10b7549015308a491fc",
+    "candidate_status": "Verified working tree on the consumer base. Foundry owns finalization. The hash covers the binary diff against origin/main including new files and excluding this record.",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "contract": {
+      "version": "recovery-error-construction-v1",
+      "sha256": "55f33ea3df9d84ee38772cd9a50c0e049ba5b817afe0a8b8f00a8303b44272f2",
+      "cases": [
+        "without_cause",
+        "direct_typed_cause",
+        "typed_cause_inside_io_error",
+        "private_text_cause",
+        "last_cause_wins"
+      ],
+      "provider_commit": "2748baf0ec33edc434c6ac6e55c837524181f12c",
+      "provider_package": "mojentic 4.0.2 from crates.io",
+      "provider_release_ci": "https://github.com/svetzal/mojentic-ru/actions/runs/51852080099",
+      "provider_release_result": "success",
+      "provider_verification": "https://github.com/svetzal/mojentic-ru/actions/runs/51852080099/job/160307277224",
+      "provider_verification_steps": [
+        {
+          "conclusion": "success",
+          "name": "Run tests"
+        },
+        {
+          "conclusion": "success",
+          "name": "Verify extracted package contracts offline"
+        }
+      ],
+      "consumer_gate": "test",
+      "consumer_test": "a_caller_builds_each_contract_case_and_reads_back_its_typed_cause",
+      "consumer_exit_code": 0
+    },
+    "output_limit_regression": {
+      "command": "cargo test --locked --all-features --lib recovery_test_io::public_run_output_limit_explains_reasoning_and_partial_output_without_replay -- --exact",
+      "mutation": "Replace CompletionDecodeError::Length inside MojenticError::IoError with an untyped message.",
+      "mutated_exit_code": 101,
+      "mutated_observation": "lost output limit diagnosis",
+      "restored_exit_code": 0
+    },
+    "descendant_timeout_integration": {
+      "command": "cargo test --locked --all-features --lib tools::tests::descendant_timeout:: -- --ignored",
+      "exit_code": 0,
+      "passed": 2
+    },
+    "io_check": {
+      "guidelines_commit": "265cd013f3bded977157ee91e532711f1d42f152",
+      "findings_before_move": 18,
+      "findings_after_move": 14,
+      "status": "The checker still reports the debug-only overrides and the request value. See the call-by-call reachability and requested check amendment in tests/README.md."
+    },
+    "dependency_audit": {
+      "rustsec_commit": "bc59f0e1a3b483937cc168f612e1fee83e0216ec",
+      "cargo_audit": {
+        "version": "0.23.0",
+        "scope": "All 322 resolved direct and transitive Cargo.lock dependencies against 1691 RustSec advisories, including yanked packages.",
+        "exit_code": 1,
+        "findings": [
+          "chrono 0.4.46 is unmaintained (RUSTSEC-2026-0543).",
+          "pin-project-lite 0.2.17 is yanked."
+        ]
+      },
+      "cargo_deny": {
+        "version": "0.22.3",
+        "scope": "Locked all-feature graph across all targets with unmaintained set to all.",
+        "exit_code": 1,
+        "advisories": "Failed with the same unmaintained and yanked findings.",
+        "bans": "Passed with seven duplicate-version warnings.",
+        "sources": "Passed.",
+        "licenses": "270 rejections under the default empty license allowlist. The repository has no cargo-deny license policy."
+      }
+    },
+    "gate_results": {
+      "format": {
+        "exit_code": 0
+      },
+      "clippy": {
+        "exit_code": 0
+      },
+      "test": {
+        "exit_code": 0,
+        "environment": {
+          "NO_COLOR": null
+        }
+      },
+      "release-build": {
+        "exit_code": 0
+      },
+      "collection-tests": {
+        "exit_code": 0
+      },
+      "outcome-reader-tests": {
+        "exit_code": 0
+      },
+      "docs": {
+        "exit_code": 0
+      }
+    }
   }
 }

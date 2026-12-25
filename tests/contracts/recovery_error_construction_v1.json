@@ -1,0 +1,72 @@
+{
+  "version": "recovery-error-construction-v1",
+  "description": "A caller builds a Failure in memory. The cause is available only through inspect_cause. Serialized and debug output never contain private_text.",
+  "private_text": "private-cause-text",
+  "new_failure": {
+    "http_status": null,
+    "provider_code": null,
+    "retry_after": "absent",
+    "provider_request_id": null,
+    "phase": null,
+    "acceptance": "unknown",
+    "progress": {
+      "headers_received": false,
+      "raw_bytes": 0,
+      "observed": {
+        "reasoning_bytes": 0,
+        "content_bytes": 0,
+        "tool_fragments": 0,
+        "completed_tool_calls": 0
+      },
+      "delivered": {
+        "reasoning_bytes": 0,
+        "content_bytes": 0,
+        "tool_fragments": 0,
+        "completed_tool_calls": 0
+      }
+    },
+    "classification": {
+      "eligible": false,
+      "reason": "permanent"
+    },
+    "identity": null,
+    "remote_termination_confirmed": false
+  },
+  "cases": [
+    {
+      "name": "without_cause",
+      "provider": "ollama",
+      "operation": "ordinary",
+      "category": "transport",
+      "cause": "none"
+    },
+    {
+      "name": "direct_typed_cause",
+      "provider": "omlx",
+      "operation": "streaming",
+      "category": "protocol",
+      "cause": "output_limit"
+    },
+    {
+      "name": "typed_cause_inside_io_error",
+      "provider": "ollama",
+      "operation": "streaming",
+      "category": "protocol",
+      "cause": "io_error_with_output_limit"
+    },
+    {
+      "name": "private_text_cause",
+      "provider": "open_ai",
+      "operation": "structured",
+      "category": "http",
+      "cause": "io_error_with_private_text"
+    },
+    {
+      "name": "last_cause_wins",
+      "provider": "omlx",
+      "operation": "streaming",
+      "category": "protocol",
+      "cause": "private_text_then_output_limit"
+    }
+  ]
+}
