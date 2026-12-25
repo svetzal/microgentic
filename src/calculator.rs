@@ -1027,6 +1027,66 @@ fn trim_zeros(text: &str) -> String {
     }
 }
 
+/// The `calculate` tool: a thin shell over [`evaluate_batch`].
+#[derive(Debug, Clone, Default)]
+pub struct CalculateTool;
+
+#[async_trait::async_trait]
+impl mojentic::llm::tools::LlmTool for CalculateTool {
+    async fn run(
+        &self,
+        args: &std::collections::HashMap<String, serde_json::Value>,
+        _ctx: &mojentic::llm::tools::ToolRunCtx,
+    ) -> mojentic::Result<serde_json::Value> {
+        let tool_error = |message: String| mojentic::MojenticError::ToolError(message);
+        let expression = args
+            .get("expression")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                tool_error("pass the arithmetic as a string in \"expression\", such as {\"expression\": \"1474 / 1.1\"}".into())
+            })?;
+        let lines = evaluate_batch(expression).map_err(tool_error)?;
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|line| match &line.outcome {
+                Ok(result) => result.clone(),
+                Err(error) => format!("{}  ->  {error}", line.input),
+            })
+            .collect();
+        // A batch with some good lines still answers; the failing lines say
+        // why. Only a call with no usable result is a tool error.
+        if lines.iter().any(|line| line.outcome.is_ok()) {
+            Ok(serde_json::json!({ "results": rendered }))
+        } else {
+            Err(tool_error(rendered.join("\n")))
+        }
+    }
+
+    fn descriptor(&self) -> mojentic::llm::tools::ToolDescriptor {
+        mojentic::llm::tools::ToolDescriptor {
+            r#type: "function".to_string(),
+            function: mojentic::llm::tools::FunctionDescriptor {
+                name: "calculate".to_string(),
+                description: "Exact arithmetic. Do sums, ratios, percentages and conversions here instead of in your head; models make arithmetic slips. Pass one expression, or several separated by newlines or \";\"; a line such as \"total = 140+90\" names a value for later lines. Supports + - * / // % ^ and parentheses, sqrt abs round floor ceil min max ln log10 log2 exp, and pi e. Other names must be defined that way first. Example: {\"expression\": \"140+90+70\\n1474/1.1\"} returns \"140 + 90 + 70 = 300\" and \"1474 / 1.1 = 1340\".".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "expression": {
+                            "type": "string",
+                            "description": "One or more arithmetic expressions, separated by newlines or \";\"."
+                        }
+                    },
+                    "required": ["expression"]
+                }),
+            },
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn mojentic::llm::tools::LlmTool> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1313,65 +1373,5 @@ mod tests {
             }
             let _ = evaluate_batch(&text);
         }
-    }
-}
-
-/// The `calculate` tool: a thin shell over [`evaluate_batch`].
-#[derive(Debug, Clone, Default)]
-pub struct CalculateTool;
-
-#[async_trait::async_trait]
-impl mojentic::llm::tools::LlmTool for CalculateTool {
-    async fn run(
-        &self,
-        args: &std::collections::HashMap<String, serde_json::Value>,
-        _ctx: &mojentic::llm::tools::ToolRunCtx,
-    ) -> mojentic::Result<serde_json::Value> {
-        let tool_error = |message: String| mojentic::MojenticError::ToolError(message);
-        let expression = args
-            .get("expression")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                tool_error("pass the arithmetic as a string in \"expression\", such as {\"expression\": \"1474 / 1.1\"}".into())
-            })?;
-        let lines = evaluate_batch(expression).map_err(tool_error)?;
-        let rendered: Vec<String> = lines
-            .iter()
-            .map(|line| match &line.outcome {
-                Ok(result) => result.clone(),
-                Err(error) => format!("{}  ->  {error}", line.input),
-            })
-            .collect();
-        // A batch with some good lines still answers; the failing lines say
-        // why. Only a call with no usable result is a tool error.
-        if lines.iter().any(|line| line.outcome.is_ok()) {
-            Ok(serde_json::json!({ "results": rendered }))
-        } else {
-            Err(tool_error(rendered.join("\n")))
-        }
-    }
-
-    fn descriptor(&self) -> mojentic::llm::tools::ToolDescriptor {
-        mojentic::llm::tools::ToolDescriptor {
-            r#type: "function".to_string(),
-            function: mojentic::llm::tools::FunctionDescriptor {
-                name: "calculate".to_string(),
-                description: "Exact arithmetic. Do sums, ratios, percentages and conversions here instead of in your head; models make arithmetic slips. Pass one expression, or several separated by newlines or \";\"; a line such as \"total = 140+90\" names a value for later lines. Supports + - * / // % ^ and parentheses, sqrt abs round floor ceil min max ln log10 log2 exp, and pi e. Other names must be defined that way first. Example: {\"expression\": \"140+90+70\\n1474/1.1\"} returns \"140 + 90 + 70 = 300\" and \"1474 / 1.1 = 1340\".".to_string(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "expression": {
-                            "type": "string",
-                            "description": "One or more arithmetic expressions, separated by newlines or \";\"."
-                        }
-                    },
-                    "required": ["expression"]
-                }),
-            },
-        }
-    }
-
-    fn clone_box(&self) -> Box<dyn mojentic::llm::tools::LlmTool> {
-        Box::new(self.clone())
     }
 }

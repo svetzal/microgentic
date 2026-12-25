@@ -72,7 +72,7 @@ to the user-focused control surface.
 
 - An oMLX, Ollama, vLLM, or LM Studio server with a model installed; Qwen models are the benchmark
   defaults
-- For source builds: Rust 1.99 or later and network access for the locked Mojentic
+- For source builds: Rust 1.101 or later and network access for the locked Mojentic
   Git dependency
 
 ## Configuration

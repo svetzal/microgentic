@@ -14,7 +14,7 @@ The initial version is `0.1.0`. It is an early release under active development.
 Each archive includes `microgentic`, the compatibility executable, the license,
 and `release.json`. The manifest records the source revision and binary checksums.
 `SHA256SUMS` records the archive checksums. Windows and Linux ARM packages remain
-outside the current release matrix. Source builds need Rust 1.99 or later and
+outside the current release matrix. Source builds need Rust 1.101 or later and
 network access to crates.io for the locked dependencies.
 
 ## Cut a release

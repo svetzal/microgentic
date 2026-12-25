@@ -12,6 +12,7 @@ The release workflow publishes each version's section as its GitHub release note
 
 ### Changed
 
+- Building Microgentic from source requires Rust 1.101, the current stable version.
 - Mojentic is 4.0.1. Requests to oMLX, Ollama and OpenAI-compatible servers do not
   change.
 - The test suite that runs on every build and in the gates does no I/O. The
