@@ -12,7 +12,19 @@ use mojentic::llm::gateway::{CompletionConfig, ResponseFormat};
 use mojentic::llm::models::LlmMessage;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::time::Instant;
+
+#[cfg(not(test))]
+fn advisory_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+#[cfg(test)]
+fn advisory_now() -> std::time::Duration {
+    // Tests that do not advance advisory time use a fixed starting point.
+    crate::test_clock::ACTIVE
+        .try_with(|clock| clock.now())
+        .unwrap_or_default()
+}
 
 pub const SEMANTIC_ADVISORY_SCHEMA_VERSION: &str = "semantic_advisory.v1";
 
@@ -61,6 +73,45 @@ pub struct SemanticAdvisoryResponse {
     pub duration_ms: u128,
 }
 
+/// Request a structured proposal and record its outcome in the trace.
+///
+/// The caller must validate the proposal before acting on it.
+///
+/// ```no_run
+/// use adaptive_agent_harness::{
+///     semantic_advisory::{SemanticAdvisoryKind, SemanticAdvisoryRequest, request_semantic_advisory},
+///     trace::TraceRecorder,
+/// };
+/// use mojentic::llm::{LlmGateway, models::LlmMessage};
+/// use serde_json::json;
+///
+/// async fn assess(gateway: &impl LlmGateway, trace: &TraceRecorder) -> anyhow::Result<()> {
+///     let response = request_semantic_advisory(
+///         gateway,
+///         SemanticAdvisoryRequest {
+///             advisory_kind: SemanticAdvisoryKind::SituationAnalysis,
+///             model: "small-model",
+///             messages: &[LlmMessage::user("Summarize the supplied evidence.")],
+///             response_schema: json!({
+///                 "type": "object",
+///                 "properties": {"summary": {"type": "string"}},
+///                 "required": ["summary"]
+///             }),
+///             max_input_chars: 1_000,
+///             max_output_tokens: 64,
+///             temperature: 0.0,
+///             capture_reasoning: false,
+///         },
+///         trace,
+///     ).await?;
+///     // Check the proposal's shape before using the summary.
+///     let summary = response.raw_proposal["summary"]
+///         .as_str()
+///         .ok_or_else(|| anyhow::anyhow!("advisory omitted a string summary"))?;
+///     println!("{summary}");
+///     Ok(())
+/// }
+/// ```
 pub async fn request_semantic_advisory<G: LlmGateway + ?Sized>(
     gateway: &G,
     request: SemanticAdvisoryRequest<'_>,
@@ -128,7 +179,7 @@ pub async fn request_semantic_advisory<G: LlmGateway + ?Sized>(
         }),
     )?;
 
-    let started = Instant::now();
+    let started = advisory_now();
     // Advisory requests always carried Mojentic 2.1's default Ollama context
     // size; keep sending it so provider requests stay identical.
     let completion_config = CompletionConfig {
@@ -179,7 +230,7 @@ pub async fn request_semantic_advisory<G: LlmGateway + ?Sized>(
             .await
             .map_err(anyhow::Error::from)
     };
-    let duration_ms = started.elapsed().as_millis();
+    let duration_ms = (advisory_now() - started).as_millis();
 
     match result {
         Ok(raw_proposal) => {
@@ -226,17 +277,33 @@ pub async fn request_semantic_advisory<G: LlmGateway + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_clock::{ACTIVE, Clock};
     use async_trait::async_trait;
     use mojentic::MojenticError;
     use mojentic::llm::gateway::StreamChunk;
     use mojentic::llm::models::LlmGatewayResponse;
     use mojentic::llm::tools::LlmTool;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     struct ProposalGateway {
-        proposal: Value,
+        result: std::result::Result<Value, &'static str>,
+        clock: Arc<Clock>,
         complete_json_calls: Mutex<usize>,
         requests: Mutex<Vec<Value>>,
+    }
+
+    impl ProposalGateway {
+        fn new(result: std::result::Result<Value, &'static str>) -> Self {
+            let clock = Arc::new(Clock::default());
+            clock.advance(Duration::from_secs(2));
+            Self {
+                result,
+                clock,
+                complete_json_calls: Mutex::new(0),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     #[async_trait]
@@ -261,7 +328,10 @@ mod tests {
             assert_eq!(config.max_tool_iterations, 0);
             *self.complete_json_calls.lock().unwrap() += 1;
             self.requests.lock().unwrap().push(json!({"model": model, "messages": messages, "schema": schema, "completion": format!("{config:?}")}));
-            Ok(self.proposal.clone())
+            self.clock.advance(Duration::from_millis(37));
+            self.result
+                .clone()
+                .map_err(|error| MojenticError::IoError(std::io::Error::other(error)))
         }
 
         async fn get_available_models(&self) -> std::result::Result<Vec<String>, MojenticError> {
@@ -295,15 +365,11 @@ mod tests {
 
     #[tokio::test]
     async fn structured_advisory_preserves_complete_request_and_response() {
-        let gateway = ProposalGateway {
-            proposal: json!({"accepted": true}),
-            complete_json_calls: Mutex::new(0),
-            requests: Mutex::new(Vec::new()),
-        };
+        let gateway = ProposalGateway::new(Ok(json!({"accepted": true})));
         let trace = TraceRecorder::in_memory();
         let messages = [LlmMessage::user("Assess the proposal.")];
         let schema = json!({"type":"object", "properties":{"accepted":{"type":"boolean"}}, "required":["accepted"], "additionalProperties":false});
-        let response = request_semantic_advisory(
+        let request = request_semantic_advisory(
             &gateway,
             SemanticAdvisoryRequest {
                 advisory_kind: SemanticAdvisoryKind::AcceptancePlanning,
@@ -316,10 +382,14 @@ mod tests {
                 capture_reasoning: false,
             },
             &trace,
-        )
-        .await
-        .unwrap();
+        );
+        let response = ACTIVE.scope(gateway.clock.clone(), request).await.unwrap();
         assert_eq!(response.raw_proposal, json!({"accepted":true}));
+        assert_eq!(response.duration_ms, 37);
+        assert_eq!(
+            advisory_event(&trace, "semantic_advisory.completed")["payload"]["duration_ms"],
+            37
+        );
         assert_eq!(
             *gateway.requests.lock().unwrap(),
             [json!({
@@ -330,17 +400,52 @@ mod tests {
         );
     }
 
+    fn advisory_event(trace: &TraceRecorder, kind: &str) -> Value {
+        trace
+            .recorded_jsonl()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["kind"] == kind)
+            .unwrap_or_else(|| panic!("missing trace event {kind}"))
+    }
+
+    #[tokio::test]
+    async fn advisory_failure_records_elapsed_time() {
+        let trace = TraceRecorder::in_memory();
+        let gateway = ProposalGateway::new(Err("scripted provider failure"));
+        let messages = [LlmMessage::user("Assess the proposal.")];
+        let request = request_semantic_advisory(
+            &gateway,
+            SemanticAdvisoryRequest {
+                advisory_kind: SemanticAdvisoryKind::AcceptancePlanning,
+                model: "test-qwen",
+                messages: &messages,
+                response_schema: json!({"type": "object"}),
+                max_input_chars: 1024,
+                max_output_tokens: 256,
+                temperature: 0.2,
+                capture_reasoning: false,
+            },
+            &trace,
+        );
+        let error = ACTIVE
+            .scope(gateway.clock.clone(), request)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("scripted provider failure"));
+        let event = advisory_event(&trace, "semantic_advisory.failed");
+        let payload = &event["payload"];
+        assert_eq!(payload["duration_ms"], 37);
+        assert_eq!(payload["error"], error.to_string());
+    }
+
     #[tokio::test]
     async fn advisory_is_structured_isolated_and_traceable() {
         let trace = TraceRecorder::in_memory();
-        let gateway = ProposalGateway {
-            proposal: json!({"classification": "relevant"}),
-            complete_json_calls: Mutex::new(0),
-            requests: Mutex::new(Vec::new()),
-        };
+        let gateway = ProposalGateway::new(Ok(json!({"classification": "relevant"})));
         let messages = vec![LlmMessage::user("Classify the supplied evidence.")];
 
-        let response = request_semantic_advisory(
+        let request = request_semantic_advisory(
             &gateway,
             SemanticAdvisoryRequest {
                 advisory_kind: SemanticAdvisoryKind::SituationAnalysis,
@@ -353,9 +458,8 @@ mod tests {
                 capture_reasoning: false,
             },
             &trace,
-        )
-        .await
-        .unwrap();
+        );
+        let response = ACTIVE.scope(gateway.clock.clone(), request).await.unwrap();
 
         assert_eq!(response.raw_proposal["classification"], "relevant");
         assert_eq!(*gateway.complete_json_calls.lock().unwrap(), 1);
@@ -368,11 +472,7 @@ mod tests {
     #[tokio::test]
     async fn advisory_rejects_oversized_input_before_calling_provider() {
         let trace = TraceRecorder::in_memory();
-        let gateway = ProposalGateway {
-            proposal: json!({"classification": "relevant"}),
-            complete_json_calls: Mutex::new(0),
-            requests: Mutex::new(Vec::new()),
-        };
+        let gateway = ProposalGateway::new(Ok(json!({"classification": "relevant"})));
         let messages = vec![LlmMessage::user("oversized advisory packet")];
 
         let error = request_semantic_advisory(
