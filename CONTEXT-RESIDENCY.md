@@ -11,8 +11,8 @@ Source baseline: `38f7431`; status updated at `6d028b3`.
 Project guidance (`AGENTS.md` discovery) and agent skills (next)
 both add standing text to every model request. Small models lose quality long
 before their context window is full. The harness already encodes that belief:
-`pressure_band` in `src/agent.rs` reports yellow at 15% utilization, orange at
-25%, and red at 40%. So the useful question is not "does it fit" but "how little
+`pressure_band` in `src/agent/context_ledger.rs` reports yellow at 15%
+utilization, orange at 25%, and red at 40%. So the useful question is not "does it fit" but "how little
 standing context can each turn carry".
 
 Activation decides what enters context. Ejection decides what leaves. With small

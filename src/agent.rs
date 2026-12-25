@@ -1,51 +1,86 @@
+mod context_ledger;
+mod file_observations;
+mod model_call;
 mod progress;
+mod prompts;
 mod run_setup;
+mod runner_activity;
+mod stream_events;
 mod stream_policy;
+mod throughput;
+mod tool_calls;
+mod tool_result_compaction;
 mod turn_policy;
+mod validation_ledger;
 
+pub(crate) use self::context_ledger::{estimate_tokens, message_chars, pressure_band};
+pub(crate) use self::file_observations::{
+    FILE_OBSERVATION_CALL_ID_PREFIX, FILE_OBSERVATION_PREFIX,
+};
+pub(crate) use self::prompts::REASONING_CHECKPOINT_PREFIX;
+pub(crate) use self::tool_result_compaction::TOOL_RESULT_SUMMARY_PREFIX;
+pub(crate) use self::validation_ledger::{
+    normalize_validation_command, validation_command_masks_failure,
+};
+
+use self::context_ledger::{
+    ContextAssemblyInput, ContextAssemblyLedger, context_assembly_ledger, context_snapshot,
+};
+use self::file_observations::coalesce_retained_file_observations;
+use self::model_call::{CallOutcome, ModelCall, StreamContext, TurnStream, consume_model_call};
 use self::progress::{ProgressSource, SystemProgress};
+use self::prompts::{
+    ReasoningCheckpoint, acceptance_ledger_done_rejected_prompt, action_boundary_interrupt_prompt,
+    action_boundary_interrupt_prompt_for_interrupt, action_boundary_no_action_failure_summary,
+    done_rejected_prompt, empty_response_hard_failure_summary, empty_response_prompt,
+    hidden_only_no_action_hard_failure_summary, hidden_only_no_action_prompt,
+    inspection_loop_failure_summary, remove_prior_reasoning_checkpoints,
+    remove_prior_reasoning_checkpoints_preserving, repair_depth_failure_summary,
+    repair_hard_failure_summary, repair_no_action_failure_summary,
+    successful_validation_reply_prompt, validation_repair_action_only_prompt,
+    validation_repair_no_action_prompt, validation_repair_prompt_for_profile,
+};
 use self::run_setup::{
     PreparedRun, Workplace, finish_run, is_action_only_tool, is_repair_tool, prepare_run,
 };
-use self::stream_policy::{
-    ACTION_BOUNDARY_INTENT_HIT_LIMIT, CallProgress, ModelProgressState,
-    NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER, REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT, StreamDecision,
-    StreamLimits, ToolResultFacts, ToolRoundState, TurnTotals,
+use self::stream_policy::{StreamLimits, ToolResultFacts, ToolRoundState, TurnTotals};
+use self::tool_calls::{
+    InspectionLoopTracker, is_meaningful_source_edit, run_response_atomic_line_mutation_batches,
+    run_tool_call,
+};
+use self::tool_result_compaction::{
+    REPAIR_HANDOFF_RAW_TOOL_RESULT_MAX_CHARS, REPAIR_HANDOFF_RAW_TOOL_RESULT_RECENT_COUNT,
+    RETAIN_RAW_TOOL_RESULT_MAX_CHARS, RETAIN_RAW_TOOL_RESULT_RECENT_COUNT, ToolResultCompaction,
+    compact_retained_tool_results,
 };
 use self::turn_policy::{
     CompletionDecision, CompletionFacts, NextTurn, NoAction, ToolSet, TurnDecision, TurnFacts,
     TurnPlan, TurnPlanFacts, action_boundary_no_action, decide_completion, decide_turn,
     needs_stash_check, plan_turn, repair_no_action,
 };
-use crate::acceptance_ledger::{AcceptanceLedgerSnapshot, AcceptanceLedgerSpec};
+use self::validation_ledger::{RequestedValidationLedger, RequestedValidationStatus};
 use crate::openai_compatible::{Dialect, OpenAiCompatibleGateway};
 use crate::outcome::{HardStopCause, RunOutcome, WithheldGate};
-use crate::project_io::{CommandRequest, ProjectCommands, ProjectFiles, RunIo};
-use crate::sha256::sha256_hex;
+use crate::project_io::{ProjectFiles, RunIo};
 use crate::tools::{
     FileFingerprint, SuccessfulValidationSnapshot, ToolPolicySnapshot, ToolScope,
     ValidationRepairSnapshot,
 };
 use crate::trace::TraceRecorder;
 use anyhow::{Context, Result};
-use futures::StreamExt;
-use mojentic::llm::gateway::{ReasoningEffort, ResponseFormat, StreamChunk, StreamMetrics};
+use mojentic::llm::gateway::ReasoningEffort;
 use mojentic::llm::gateways::{OllamaGateway, OmlxGateway};
-use mojentic::llm::models::{LlmMessage, LlmToolCall, MessageRole};
-use mojentic::llm::tools::{LlmTool, ToolRunCtx};
+use mojentic::llm::models::{LlmMessage, MessageRole};
+use mojentic::llm::tools::LlmTool;
 use mojentic::llm::{CompletionConfig, LlmGateway};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
-use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-const APPROX_CHARS_PER_TOKEN: usize = 4;
 /// Request controls Microgentic sends when the caller chooses none. Mojentic
 /// 3.0 omits any unset control, so these keep provider requests identical to
 /// the releases built on Mojentic 2.1, which always sent these values.
@@ -53,33 +88,9 @@ pub(crate) const DEFAULT_TEMPERATURE: f32 = 1.0;
 pub(crate) const DEFAULT_CONTEXT_WINDOW_TOKENS: usize = 32_768;
 pub(crate) const DEFAULT_MAX_TOKENS: usize = 16_384;
 const CONTEXT_INSTRUMENTATION_VERSION: &str = "generation4.context_ledger.v1";
-const DEFAULT_THROUGHPUT_TPS: f64 = 1.0;
-const MODEL_PROGRESS_WARMUP_SECONDS: f64 = 60.0;
-const MODEL_PROGRESS_TOOL_JSON_SLACK_SECONDS: f64 = 120.0;
-const MODEL_PROGRESS_VARIANCE_MULTIPLIER: f64 = 2.0;
-const DEFAULT_PROGRESS_STATUS_INTERVAL_SECONDS: u64 = 30;
-const RUNNER_SAMPLE_TIMEOUT_SECONDS: u64 = 3;
-const MACMON_SAMPLE_TIMEOUT_SECONDS: u64 = 5;
-const RETAIN_RAW_TOOL_RESULT_RECENT_COUNT: usize = 4;
-const RETAIN_RAW_TOOL_RESULT_MAX_CHARS: usize = 6_000;
-const REPAIR_HANDOFF_RAW_TOOL_RESULT_RECENT_COUNT: usize = 2;
-const REPAIR_HANDOFF_RAW_TOOL_RESULT_MAX_CHARS: usize = 3_000;
-pub(crate) const TOOL_RESULT_SUMMARY_PREFIX: &str = "[harness-retained-tool-result-summary]";
-pub(crate) const FILE_OBSERVATION_PREFIX: &str = "[harness-consolidated-file-observation]";
-/// Call IDs the harness gives the read requests it writes when it
-/// consolidates earlier file reads.
-pub(crate) const FILE_OBSERVATION_CALL_ID_PREFIX: &str = "harness-file-observation-";
-const FILE_OBSERVATION_METADATA_PREFIX: &str = "Metadata: ";
-const FILE_OBSERVATION_CONTENT_START: &str = "--- BEGIN LINE-NUMBERED CONTENT ---";
-const FILE_OBSERVATION_CONTENT_END: &str = "--- END LINE-NUMBERED CONTENT ---";
-const FILE_OBSERVATION_CONTENT_MIN_CHARS: usize = 20_000;
-const FILE_OBSERVATION_CONTENT_MAX_CHARS: usize = 120_000;
 const EMPTY_RESPONSE_ESCALATION_TURNS: usize = 3;
 const MAX_VALIDATION_REPAIR_LLM_CALL_DEPTH: usize = 12;
-const ACTION_BOUNDARY_INTENT_BUFFER_CHARS: usize = 4_096;
-const RESPONSE_TOOL_CALL_ARGUMENT_MAX_CHARS: usize = 4_096;
 const ACCEPTANCE_LEDGER_ADVISORY_OUTPUT_TOKENS: usize = 4_096;
-pub(crate) const REASONING_CHECKPOINT_PREFIX: &str = "[harness-reasoning-checkpoint]";
 
 /// Local provider selection; model capabilities remain explicit in Mojentic.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -338,14 +349,6 @@ impl TranscriptPolicy {
             },
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ToolResultCompaction {
-    enabled: bool,
-    raw_recent_count: usize,
-    max_raw_tool_result_chars: usize,
-    preserve_latest_failed_validation: bool,
 }
 
 pub fn default_expected_output_tokens(packet_type: &str) -> usize {
@@ -1750,481 +1753,6 @@ fn is_fail_response(response: &str) -> bool {
     crate::runtime::terminal_token(response) == Some(crate::runtime::TerminalToken::Fail)
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-struct RequestedValidationLedger {
-    #[serde(skip)]
-    profile: crate::profile::ProfileRef,
-    generation: usize,
-    entries: Vec<RequestedValidationEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-struct RequestedValidationEntry {
-    probe_id: Option<String>,
-    command: String,
-    status: RequestedValidationStatus,
-    observed_command: Option<String>,
-    status_code: Option<i32>,
-    generation: Option<usize>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum RequestedValidationStatus {
-    Pending,
-    Passed,
-    Failed,
-    Stale,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-struct RequestedValidationObservation {
-    command: String,
-    matched_requested_command: Option<String>,
-    status: RequestedValidationStatus,
-    status_code: Option<i32>,
-    generation: usize,
-    source_mutation: bool,
-}
-
-impl RequestedValidationLedger {
-    #[cfg(test)]
-    fn new(commands: Vec<String>) -> Self {
-        Self::new_for_profile(commands, crate::profile::ProfileRef::default())
-    }
-
-    #[cfg(test)]
-    fn new_for_profile(commands: Vec<String>, profile: crate::profile::ProfileRef) -> Self {
-        Self {
-            profile,
-            generation: 0,
-            entries: commands
-                .into_iter()
-                .map(|command| RequestedValidationEntry {
-                    probe_id: None,
-                    command,
-                    status: RequestedValidationStatus::Pending,
-                    observed_command: None,
-                    status_code: None,
-                    generation: None,
-                })
-                .collect(),
-        }
-    }
-
-    fn new_for_probes(
-        probes: &[crate::contract::Probe],
-        profile: crate::profile::ProfileRef,
-    ) -> Self {
-        Self {
-            profile,
-            generation: 0,
-            entries: probes
-                .iter()
-                .filter(|probe| !probe.command.is_empty())
-                .map(|probe| RequestedValidationEntry {
-                    probe_id: Some(probe.id.clone()),
-                    command: probe.command.clone(),
-                    status: RequestedValidationStatus::Pending,
-                    observed_command: None,
-                    status_code: None,
-                    generation: None,
-                })
-                .collect(),
-        }
-    }
-
-    fn note_source_mutation(&mut self) {
-        if self.entries.is_empty() {
-            return;
-        }
-        self.generation += 1;
-        for entry in &mut self.entries {
-            if entry.status == RequestedValidationStatus::Passed {
-                entry.status = RequestedValidationStatus::Stale;
-            }
-        }
-    }
-
-    fn observe_tool_result(
-        &mut self,
-        result: &ToolCallRunResult,
-    ) -> Option<RequestedValidationObservation> {
-        let value = serde_json::from_str::<serde_json::Value>(&result.content).ok()?;
-        let source_mutation = value
-            .get("shell_mutation_requires_validation")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-        if source_mutation {
-            self.note_source_mutation();
-        }
-        if value
-            .get("validation_probe")
-            .and_then(serde_json::Value::as_bool)
-            != Some(true)
-        {
-            return source_mutation.then(|| RequestedValidationObservation {
-                command: value
-                    .get("command")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("shell command")
-                    .to_string(),
-                matched_requested_command: None,
-                status: RequestedValidationStatus::Stale,
-                status_code: value
-                    .get("status")
-                    .and_then(serde_json::Value::as_i64)
-                    .and_then(|status| i32::try_from(status).ok()),
-                generation: self.generation,
-                source_mutation,
-            });
-        }
-
-        let command = value
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("validation command")
-            .to_string();
-        let status_code = value
-            .get("status")
-            .and_then(serde_json::Value::as_i64)
-            .and_then(|status| i32::try_from(status).ok());
-        let observed_probe_id = value.get("probe_id").and_then(serde_json::Value::as_str);
-        let matched_index = self.entries.iter().position(|entry| {
-            observed_probe_id.is_some_and(|probe_id| entry.probe_id.as_deref() == Some(probe_id))
-                || validation_matches_requested_command(
-                    &command,
-                    std::slice::from_ref(&entry.command),
-                )
-        });
-        let Some(index) = matched_index else {
-            return Some(RequestedValidationObservation {
-                command,
-                matched_requested_command: None,
-                status: if result.ok && !source_mutation {
-                    RequestedValidationStatus::Passed
-                } else {
-                    RequestedValidationStatus::Failed
-                },
-                status_code,
-                generation: self.generation,
-                source_mutation,
-            });
-        };
-
-        let status = if result.ok
-            && value.get("success").and_then(serde_json::Value::as_bool) == Some(true)
-            && !source_mutation
-        {
-            RequestedValidationStatus::Passed
-        } else {
-            RequestedValidationStatus::Failed
-        };
-        let matched_requested_command = self.entries[index].command.clone();
-        self.entries[index].status = status;
-        self.entries[index].observed_command = Some(command.clone());
-        self.entries[index].status_code = status_code;
-        self.entries[index].generation = Some(self.generation);
-
-        Some(RequestedValidationObservation {
-            command,
-            matched_requested_command: Some(matched_requested_command),
-            status,
-            status_code,
-            generation: self.generation,
-            source_mutation,
-        })
-    }
-
-    fn is_satisfied(&self) -> bool {
-        !self.entries.is_empty()
-            && self.entries.iter().all(|entry| {
-                entry.status == RequestedValidationStatus::Passed
-                    && entry.generation == Some(self.generation)
-            })
-    }
-
-    fn latest_successful_validation(&self) -> Option<SuccessfulValidationSnapshot> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.status == RequestedValidationStatus::Passed
-                    && entry.generation == Some(self.generation)
-            })
-            .map(|entry| SuccessfulValidationSnapshot {
-                command: entry.observed_command.clone().unwrap_or_else(|| {
-                    entry
-                        .probe_id
-                        .as_ref()
-                        .map(|probe_id| format!("probe:{probe_id}"))
-                        .unwrap_or_else(|| entry.command.clone())
-                }),
-                command_family: crate::profile::profile_by_ref(&self.profile)
-                    .expect("ledger profile was validated at contract resolution")
-                    .validation_command_family(&entry.command),
-                status: entry.status_code,
-                total_shell_probes: 0,
-                total_write_operations: self.generation,
-            })
-    }
-
-    fn incomplete_entries(&self) -> Vec<&RequestedValidationEntry> {
-        self.entries
-            .iter()
-            .filter(|entry| {
-                entry.status != RequestedValidationStatus::Passed
-                    || entry.generation != Some(self.generation)
-            })
-            .collect()
-    }
-
-    /// One line naming each probe or command that has not passed for the
-    /// latest source state, for the run outcome.
-    fn incomplete_account(&self) -> String {
-        self.incomplete_entries()
-            .into_iter()
-            .map(|entry| {
-                let status = match entry.status {
-                    RequestedValidationStatus::Pending => "missing",
-                    RequestedValidationStatus::Passed | RequestedValidationStatus::Stale => "stale",
-                    RequestedValidationStatus::Failed => "failed",
-                };
-                match &entry.probe_id {
-                    Some(probe_id) => format!("probe `{probe_id}` {status}"),
-                    None => format!("`{}` {status}", entry.command),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
-    }
-}
-
-#[cfg(test)]
-fn should_terminalize_after_successful_validation(
-    before: &ToolPolicySnapshot,
-    after: &ToolPolicySnapshot,
-    requested_validation_commands: &[String],
-) -> Option<SuccessfulValidationSnapshot> {
-    let validation = after.latest_successful_validation_after_write.as_ref()?;
-    if validation.total_shell_probes <= before.total_shell_probes {
-        return None;
-    }
-    if after.validation_required_after_write || after.validation_repair.is_some() {
-        return None;
-    }
-    if !validation_matches_requested_command(&validation.command, requested_validation_commands) {
-        return None;
-    }
-    Some(validation.clone())
-}
-
-pub(crate) fn validation_matches_requested_command(command: &str, requested: &[String]) -> bool {
-    if validation_command_masks_failure(command) {
-        return false;
-    }
-    if requested.is_empty() {
-        return true;
-    }
-    let actual = normalize_validation_command(command);
-    requested
-        .iter()
-        .any(|expected| actual == *expected || actual.starts_with(&format!("{expected} ")))
-}
-
-pub(crate) fn validation_command_masks_failure(command: &str) -> bool {
-    let spaced = command
-        .replace("||", " || ")
-        .replace("&&", " && ")
-        .replace(';', " ; ");
-    let parts = spaced.split_whitespace().collect::<Vec<_>>();
-    parts.iter().enumerate().any(|(index, part)| {
-        let part = part.to_ascii_lowercase();
-        let next = parts.get(index + 1).map(|value| value.to_ascii_lowercase());
-        let after_next = parts.get(index + 2).map(|value| value.to_ascii_lowercase());
-        match part.as_str() {
-            "||" => {
-                matches!(next.as_deref(), Some("true" | ":"))
-                    || (matches!(next.as_deref(), Some("exit"))
-                        && matches!(after_next.as_deref(), Some("0")))
-            }
-            ";" => {
-                matches!(next.as_deref(), Some("true"))
-                    || (matches!(next.as_deref(), Some("exit"))
-                        && matches!(after_next.as_deref(), Some("0")))
-            }
-            _ => false,
-        }
-    })
-}
-
-pub(crate) fn normalize_validation_command(command: &str) -> String {
-    let command = command
-        .split_once('|')
-        .map(|(head, _)| head)
-        .unwrap_or(command)
-        .trim();
-    let mut parts = command.split_whitespace().collect::<Vec<_>>();
-    while parts.last().is_some_and(|part| {
-        matches!(
-            *part,
-            "2>&1" | "1>&2" | ">/dev/null" | "1>/dev/null" | "2>/dev/null"
-        )
-    }) {
-        parts.pop();
-    }
-    parts.join(" ")
-}
-
-fn successful_validation_done_prompt(validation: &SuccessfulValidationSnapshot) -> String {
-    format!(
-        "The requested validation command has passed after the source edits.\n\
-         Passing command: {command}\n\
-         Command family: {command_family}\n\
-         Do not call any more tools. Do not run broader validation or formatting cleanup. \
-         Reply exactly DONE if the requested task is complete, or exactly FAIL with one concise blocker.",
-        command = validation.command,
-        command_family = validation.command_family,
-    )
-}
-
-fn successful_validation_reply_prompt(
-    validation: &SuccessfulValidationSnapshot,
-    trace: &TraceRecorder,
-) -> String {
-    if !trace.natural_replies() {
-        return successful_validation_done_prompt(validation);
-    }
-    format!(
-        "Fresh deterministic validation passed after the source edits.\nPassing command: {}\nCommand family: {}\nDo not call more tools or broaden the work. Respond naturally to the user with the result and checks performed, or explain a concrete blocker. No DONE or FAIL token is required.",
-        validation.command, validation.command_family
-    )
-}
-
-fn done_rejected_prompt(ledger: &RequestedValidationLedger) -> String {
-    let incomplete = ledger
-        .incomplete_entries()
-        .into_iter()
-        .map(|entry| {
-            let status = match entry.status {
-                RequestedValidationStatus::Pending => "missing",
-                RequestedValidationStatus::Passed => "stale",
-                RequestedValidationStatus::Failed => "failed",
-                RequestedValidationStatus::Stale => "stale",
-            };
-            let target = entry
-                .probe_id
-                .as_ref()
-                .map(|probe_id| format!("probe `{probe_id}`"))
-                .unwrap_or_else(|| entry.command.clone());
-            format!("- {target} ({status})")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "DONE is not accepted yet. Required validation is incomplete for the \
-         latest source state:\n{incomplete}\n\
-         Run only the missing, stale, or failed validation commands above. \
-         Reply DONE only after every listed command passes after the latest \
-         source mutation. Reply FAIL only if blocked."
-    )
-}
-
-fn acceptance_ledger_done_rejected_prompt(ledger: &AcceptanceLedgerSnapshot) -> String {
-    format!(
-        "DONE is not accepted yet because advisory acceptance coverage is incomplete for mutation epoch {}. Missing or stale ledger IDs: {}. Address those requirements and interactions, gather deterministic observations, then call `submit_acceptance_evidence` with the covered IDs and concise citations. This is a coverage gate; declared probes remain the validation authority.",
-        ledger.mutation_epoch,
-        ledger.incomplete_ids.join(", ")
-    )
-}
-
-fn worker_message_with_acceptance_ledger(
-    base: &str,
-    ledger: Option<&AcceptanceLedgerSpec>,
-) -> String {
-    match ledger {
-        Some(ledger) => format!("{base}\n\n{}", ledger.render_worker_packet()),
-        None => base.to_string(),
-    }
-}
-
-fn worker_message_with_declared_probes(base: &str, probes: &[crate::contract::Probe]) -> String {
-    if probes.is_empty() {
-        return base.to_string();
-    }
-
-    let rendered = probes
-        .iter()
-        .map(|probe| {
-            if probe.command.is_empty() {
-                format!(
-                    "Probe `{}` is an adapter-owned artifact assertion. Execute it by probe ID after the latest relevant mutation.",
-                    probe.id
-                )
-            } else {
-                format!(
-                    "Probe `{}` is an adapter-owned command capability. Execute it by probe ID after the latest relevant mutation; its implementation is intentionally not part of your context.",
-                    probe.id
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-
-    format!(
-        "{base}\n\nAuthoritative validation contract:\n{rendered}\n\nDo not replace a declared probe with a synthetic approximation. DONE is accepted only after every declared probe passes for the latest source state."
-    )
-}
-
-fn repair_no_action_failure_summary(turn: usize) -> String {
-    format!("turn {turn} made no validation-repair edit or probe after validation failure")
-}
-
-fn empty_response_hard_failure_summary(turn: usize, consecutive_empty_responses: usize) -> String {
-    format!(
-        "turn {turn} produced {consecutive_empty_responses} consecutive empty responses with no tool calls or final text"
-    )
-}
-
-fn hidden_only_no_action_hard_failure_summary(
-    turn: usize,
-    consecutive_hidden_only_no_action_turns: usize,
-) -> String {
-    format!(
-        "turn {turn} produced {consecutive_hidden_only_no_action_turns} consecutive hidden-only no-action responses without source mutation, validation probe, or final text"
-    )
-}
-
-fn action_boundary_no_action_failure_summary(decision: &ActionBoundaryNoActionDecision) -> String {
-    format!(
-        "turn {} produced {} consecutive action-boundary interrupts without required source progress or fresh validation",
-        decision.turn, decision.consecutive_no_action_turns
-    )
-}
-
-fn repair_hard_failure_summary(decision: &RepairNoActionDecision) -> String {
-    match decision.reason {
-        RepairNoActionReason::NoRepairAction => repair_no_action_failure_summary(decision.turn),
-        RepairNoActionReason::NoContentInterrupted => format!(
-            "turn {} validation repair produced no content or tool call after repeated interrupts",
-            decision.turn
-        ),
-    }
-}
-
-fn repair_depth_failure_summary(decision: &RepairDepthDecision) -> String {
-    match decision.reason {
-        RepairDepthReason::MaxLlmCallDepth => format!(
-            "turn {} validation repair exceeded in-turn LLM call depth limit {}",
-            decision.turn, decision.limit
-        ),
-        RepairDepthReason::RedContextAfterRepairAction => format!(
-            "turn {} validation repair reached red context pressure after in-turn repair action",
-            decision.turn
-        ),
-    }
-}
-
 fn canonicalize_goal(
     files: &dyn ProjectFiles,
     experiment_dir: &Path,
@@ -2279,14 +1807,6 @@ struct StreamResponseResult {
     repair_depth_hard_stop: Option<RepairDepthDecision>,
     authoritative_constrained_handoff_required: bool,
     requested_validation_ledger: RequestedValidationLedger,
-}
-
-#[derive(Debug, Clone)]
-struct ReasoningCheckpoint {
-    total_thinking_chars: usize,
-    retained_tail: String,
-    omitted_prefix_chars: usize,
-    retained_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2356,67 +1876,6 @@ struct RepairDepthDecision {
 enum RepairDepthReason {
     MaxLlmCallDepth,
     RedContextAfterRepairAction,
-}
-
-/// What a turn's model calls accumulate.
-#[derive(Default)]
-struct TurnStream {
-    totals: TurnTotals,
-    response: String,
-    reasoning_checkpoint_tail: String,
-    repair_no_content_interrupted: bool,
-    action_boundary_interrupted: Option<ActionBoundaryInterrupt>,
-}
-
-impl TurnStream {
-    fn into_result(
-        self,
-        messages: Vec<LlmMessage>,
-        requested_validation_ledger: RequestedValidationLedger,
-        repair_depth_hard_stop: Option<RepairDepthDecision>,
-        authoritative_constrained_handoff_required: bool,
-    ) -> StreamResponseResult {
-        let thinking_chars = self.totals.thinking_chars;
-        StreamResponseResult {
-            response: self.response,
-            messages,
-            thinking_chars,
-            reasoning_checkpoint: reasoning_checkpoint(
-                thinking_chars,
-                self.reasoning_checkpoint_tail,
-            ),
-            repair_no_content_interrupted: self.repair_no_content_interrupted,
-            action_boundary_interrupted: self.action_boundary_interrupted,
-            repair_depth_hard_stop,
-            authoritative_constrained_handoff_required,
-            requested_validation_ledger,
-        }
-    }
-}
-
-/// What stays fixed across a turn's model calls and tool rounds.
-struct StreamContext<'a, G: LlmGateway + ?Sized> {
-    request: &'a StreamResponseRequest<'a, G>,
-    profile: &'static dyn crate::profile::DomainProfile,
-    correlation_id: String,
-}
-
-/// One provider call within a turn.
-struct ModelCall<'a> {
-    depth: usize,
-    messages: &'a [LlmMessage],
-    tools: &'a [Box<dyn LlmTool>],
-    pressure_band: &'static str,
-    validation_repair_active: bool,
-}
-
-/// What one provider stream produced.
-struct CallOutcome {
-    content: String,
-    reasoning: String,
-    tool_calls: Vec<LlmToolCall>,
-    /// A policy ended the stream, so its text is not a finished message.
-    interrupted: bool,
 }
 
 /// Run one turn: model calls and the tool rounds they ask for, until the
@@ -2575,468 +2034,6 @@ fn trace_stream_finished(
         payload["repair_depth_hard_stop"] = serde_json::to_value(decision)?;
     }
     trace.event("agent.stream.finished", payload)
-}
-
-/// Stream one provider call to its end, or until a policy interrupts it.
-async fn consume_model_call<G: LlmGateway + ?Sized>(
-    context: &StreamContext<'_, G>,
-    call: &ModelCall<'_>,
-    turn_stream: &mut TurnStream,
-) -> Result<CallOutcome> {
-    let StreamResponseRequest {
-        provider,
-        gateway,
-        model,
-        ref completion_config,
-        packet_type,
-        limits,
-        progress: progress_source,
-        trace,
-        turn,
-        ..
-    } = *context.request;
-    let expected_output_tokens = limits.expected_output_tokens;
-    let depth = call.depth;
-    let validation_repair_active = call.validation_repair_active;
-    let projection = model_progress_projection(
-        &matching_throughput_samples(
-            progress_source.throughput_samples(),
-            provider,
-            model,
-            call.pressure_band,
-            &host_signature(),
-        ),
-        expected_output_tokens,
-    );
-    trace.event(
-        "llm.stream.projection",
-        serde_json::json!({
-            "turn": turn,
-            "llm_call_depth": depth,
-            "model": model,
-            "packet_type": packet_type,
-            "expected_output_tokens": expected_output_tokens,
-            "context_band": call.pressure_band,
-            "warmup_seconds": MODEL_PROGRESS_WARMUP_SECONDS,
-            "tool_call_json_slack_seconds": MODEL_PROGRESS_TOOL_JSON_SLACK_SECONDS,
-            "variance_multiplier": MODEL_PROGRESS_VARIANCE_MULTIPLIER,
-            "conservative_tokens_per_second": projection.conservative_tokens_per_second,
-            "throughput_sample_count": projection.sample_count,
-            "expected_max_seconds": projection.expected_max_seconds,
-            "allowed_seconds": projection.allowed_seconds,
-            "initial_progress_state": "WaitingForFirstToken",
-        }),
-    )?;
-
-    let mut progress = CallProgress::new(limits, validation_repair_active, turn_stream.totals);
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut tool_calls = Vec::new();
-    let mut interrupted = false;
-    let mut action_intent_buffer = String::new();
-    let started = Instant::now();
-    let mut last_observable_progress = started;
-    trace_model_progress_status(ModelProgressStatusInput {
-        trace,
-        turn,
-        llm_call_depth: depth,
-        model,
-        progress_state: progress.state,
-        elapsed: started.elapsed(),
-        seconds_since_observable_progress: 0.0,
-        projection: &projection,
-        runner_activity: None,
-        stalled_candidate_checks: progress.stalled_candidate_checks,
-        automatic_interrupt: false,
-    })?;
-    trace_provider_request(ProviderRequestTraceInput {
-        provider,
-        trace,
-        model,
-        turn,
-        llm_call_depth: depth,
-        messages: call.messages,
-        tools: call.tools,
-        completion_config,
-        max_thinking_only_tokens: limits.max_thinking_only_tokens,
-        repair_exit_thinking_tokens: limits.repair_exit_thinking_tokens,
-        validation_repair_active,
-    })?;
-    trace.reply_started();
-    // Mojentic stamps its client timing (first token, request duration)
-    // on the completion's terminal metrics chunk.
-    let mut terminal_metrics: Option<StreamMetrics> = None;
-    let mut stream =
-        gateway.complete_stream(model, call.messages, Some(call.tools), completion_config);
-    let mut status_interval = tokio::time::interval(progress_source.status_interval());
-    status_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    status_interval.tick().await;
-
-    loop {
-        let chunk_result = tokio::select! {
-            chunk_result = stream.next() => chunk_result,
-            _ = status_interval.tick() => {
-                let runner_activity = progress_source.runner_activity().await;
-                let decision = progress.observe_status_check(
-                    started.elapsed(),
-                    last_observable_progress.elapsed(),
-                    projection.allowed_seconds,
-                    &runner_activity,
-                );
-                let automatic_interrupt = decision == StreamDecision::Stalled;
-                trace_model_progress_status(ModelProgressStatusInput {
-                    trace,
-                    turn,
-                    llm_call_depth: depth,
-                    model,
-                    progress_state: progress.state,
-                    elapsed: started.elapsed(),
-                    seconds_since_observable_progress: last_observable_progress
-                        .elapsed()
-                        .as_secs_f64(),
-                    projection: &projection,
-                    runner_activity: Some(&runner_activity),
-                    stalled_candidate_checks: progress.stalled_candidate_checks,
-                    automatic_interrupt,
-                })?;
-                if automatic_interrupt {
-                    trace.event(
-                        "llm.progress.interrupted",
-                        serde_json::json!({
-                            "turn": turn,
-                            "llm_call_depth": depth,
-                            "model": model,
-                            "progress_state": progress.state.as_str(),
-                            "elapsed_seconds": started.elapsed().as_secs_f64(),
-                            "allowed_seconds": projection.allowed_seconds,
-                            "seconds_since_observable_progress": last_observable_progress
-                                .elapsed()
-                                .as_secs_f64(),
-                            "stalled_candidate_checks": progress.stalled_candidate_checks,
-                            "runner_activity": &runner_activity,
-                        }),
-                    )?;
-                    anyhow::bail!(
-                        "interrupted stalled model call after {:.3}s; projected allowance was {:.3}s",
-                        started.elapsed().as_secs_f64(),
-                        projection.allowed_seconds
-                    );
-                }
-                continue;
-            }
-        };
-        let Some(chunk_result) = chunk_result else {
-            break;
-        };
-        match chunk_result {
-            Ok(StreamChunk::Content(chunk)) => {
-                last_observable_progress = Instant::now();
-                progress.observe_content(chunk.len());
-                let response = &mut turn_stream.response;
-                if content.is_empty() && !response.is_empty() && !response.ends_with('\n') {
-                    response.push('\n');
-                }
-                content.push_str(&chunk);
-                response.push_str(&chunk);
-                trace.event(
-                    "agent.stream.chunk",
-                    serde_json::json!({
-                        "turn": turn,
-                        "llm_call_depth": depth,
-                        "chunk": progress.turn.content_chunks,
-                        "chars": chunk.len(),
-                        "total_chars": progress.turn.content_chars,
-                        "preview": limit_preview(&chunk, 120),
-                    }),
-                )?;
-                trace.stream_content(&chunk);
-            }
-            Ok(StreamChunk::ToolCalls(calls)) => {
-                last_observable_progress = Instant::now();
-                progress.observe_tool_calls(calls.len());
-                trace.event(
-                    crate::runtime_events::LLM_STREAM_TOOL_CALLS_COMPLETED,
-                    serde_json::json!({
-                        "turn": turn,
-                        "llm_call_depth": depth,
-                        "tool_call_count": calls.len(),
-                        "tool_call_names": calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
-                    }),
-                )?;
-                trace_response_tool_calls(trace, turn, depth, &calls)?;
-                tool_calls = calls;
-            }
-            Ok(StreamChunk::Thinking(thinking)) => {
-                last_observable_progress = Instant::now();
-                if completion_config.preserve_reasoning {
-                    reasoning.push_str(&thinking);
-                }
-                push_bounded_buffer(
-                    &mut turn_stream.reasoning_checkpoint_tail,
-                    &thinking,
-                    limits
-                        .reasoning_checkpoint_tokens
-                        .saturating_mul(APPROX_CHARS_PER_TOKEN),
-                );
-                trace.stream_thinking(&thinking);
-                push_bounded_buffer(
-                    &mut action_intent_buffer,
-                    &thinking,
-                    ACTION_BOUNDARY_INTENT_BUFFER_CHARS,
-                );
-                let decision = progress.observe_thinking(
-                    thinking.len(),
-                    action_intent_signal_for_profile(&action_intent_buffer, context.profile),
-                );
-                trace.event(
-                    "llm.stream.thinking",
-                    serde_json::json!({
-                        "turn": turn,
-                        "llm_call_depth": depth,
-                        "chunk": progress.turn.thinking_chunks,
-                        "call_chunk": progress.thinking_chunks,
-                        "chars": thinking.len(),
-                        "total_thinking_chars": progress.turn.thinking_chars,
-                        "call_thinking_chars": progress.thinking_chars,
-                        "preview": limit_preview(&thinking, 240),
-                    }),
-                )?;
-                match decision {
-                    StreamDecision::InterruptAtActionBoundary => {
-                        let interrupt = ActionBoundaryInterrupt {
-                            turn,
-                            llm_call_depth: depth,
-                            call_thinking_chars: progress.thinking_chars,
-                            call_thinking_estimated_tokens: progress.thinking_estimated_tokens(),
-                            action_boundary_interrupt_tokens: limits
-                                .action_boundary_interrupt_tokens,
-                            action_intent_hits: progress.action_intent_hits,
-                            hit_limit: ACTION_BOUNDARY_INTENT_HIT_LIMIT,
-                            latest_preview: limit_preview(&action_intent_buffer, 240),
-                        };
-                        trace.event("agent.action_boundary.interrupted", &interrupt)?;
-                        turn_stream.action_boundary_interrupted = Some(interrupt);
-                        interrupted = true;
-                        break;
-                    }
-                    StreamDecision::TransitionThinkingOnly => {
-                        trace.event(
-                            crate::runtime_events::LLM_THINKING_ONLY_STREAM_ACTION_TRANSITIONED,
-                            serde_json::json!({
-                                "turn": turn,
-                                "llm_call_depth": depth,
-                                "call_thinking_chars": progress.thinking_chars,
-                                "call_thinking_estimated_tokens": progress.thinking_estimated_tokens(),
-                                "max_thinking_only_tokens": limits.max_thinking_only_tokens,
-                                "expected_output_tokens": expected_output_tokens,
-                                "thinking_chunk_count": progress.thinking_chunks,
-                                "content_chars": content.len(),
-                                "tool_call_count": tool_calls.len(),
-                                "call_tool_call_progress_frame_count": progress.tool_call_progress_frames,
-                                "latest_preview": limit_preview(&thinking, 240),
-                                "next_policy": "action_only_turn",
-                            }),
-                        )?;
-                        interrupted = true;
-                        break;
-                    }
-                    StreamDecision::ExitRepairThinking => {
-                        turn_stream.repair_no_content_interrupted = true;
-                        trace.event(
-                            "agent.validation.repair_exit_interrupted",
-                            serde_json::json!({
-                                "turn": turn,
-                                "llm_call_depth": depth,
-                                "call_thinking_chars": progress.thinking_chars,
-                                "call_thinking_estimated_tokens": progress.thinking_estimated_tokens(),
-                                "repair_exit_thinking_tokens": limits.repair_exit_thinking_tokens,
-                                "max_thinking_only_tokens": limits.max_thinking_only_tokens,
-                                "expected_output_tokens": expected_output_tokens,
-                                "thinking_chunk_count": progress.thinking_chunks,
-                                "content_chars": content.len(),
-                                "tool_call_count": tool_calls.len(),
-                                "call_tool_call_progress_frame_count": progress.tool_call_progress_frames,
-                                "latest_preview": limit_preview(&thinking, 240),
-                            }),
-                        )?;
-                        interrupted = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            // Only Mojentic's OpenAI Responses API sends this, and microgentic does not use it.
-            Ok(StreamChunk::Completed { .. }) => {}
-            Ok(StreamChunk::Progress(frame)) => {
-                last_observable_progress = Instant::now();
-                let decision = progress.observe_progress_frame(
-                    frame.tool_call_count > 0 || frame.accumulated_tool_call_count > 0,
-                    frame.content_chars > 0,
-                    frame.thinking_chars > 0,
-                );
-                trace.event(
-                    "llm.stream.progress",
-                    serde_json::json!({
-                        "turn": turn,
-                        "llm_call_depth": depth,
-                        "provider": frame.provider,
-                        "frame_index": frame.frame_index,
-                        "done": frame.done,
-                        "content_chars": frame.content_chars,
-                        "thinking_chars": frame.thinking_chars,
-                        "tool_call_count": frame.tool_call_count,
-                        "accumulated_tool_call_count": frame.accumulated_tool_call_count,
-                        "stream_progress_frame_count": progress.turn.progress_frames,
-                        "call_stream_progress_frame_count": progress.progress_frames,
-                        "tool_call_progress_frame_count": progress.turn.tool_call_progress_frames,
-                        "call_tool_call_progress_frame_count": progress.tool_call_progress_frames,
-                        "progress_state": if frame.done { "DoneFrame" } else { progress.state.as_str() },
-                    }),
-                )?;
-                if decision == StreamDecision::InterruptRepairWithoutContent {
-                    turn_stream.repair_no_content_interrupted = true;
-                    trace.event(
-                        "agent.validation.repair_no_content_interrupted",
-                        serde_json::json!({
-                            "turn": turn,
-                            "llm_call_depth": depth,
-                            "expected_output_tokens": expected_output_tokens,
-                            "progress_frame_limit": REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT,
-                            "call_stream_progress_frame_count": progress.progress_frames,
-                            "call_tool_call_progress_frame_count": progress.tool_call_progress_frames,
-                            "stream_progress_frame_count": progress.turn.progress_frames,
-                            "tool_call_progress_frame_count": progress.turn.tool_call_progress_frames,
-                            "turn_content_chars": progress.turn.content_chars,
-                            "call_content_chars": content.len(),
-                            "turn_thinking_chars": progress.turn.thinking_chars,
-                            "call_thinking_chars": progress.thinking_chars,
-                            "validation_repair_active": validation_repair_active,
-                        }),
-                    )?;
-                    interrupted = true;
-                    break;
-                }
-            }
-            Ok(StreamChunk::Metrics(metrics)) => {
-                terminal_metrics = Some(metrics.clone());
-                last_observable_progress = Instant::now();
-                let decision =
-                    progress.observe_metrics(metrics.eval_count.unwrap_or_default() as usize);
-                trace.event(
-                    "llm.stream.metrics",
-                    serde_json::json!({
-                        "turn": turn,
-                        "llm_call_depth": depth,
-                        "provider": &metrics.provider,
-                        "total_duration_ns": metrics.total_duration_ns,
-                        "load_duration_ns": metrics.load_duration_ns,
-                        "prompt_eval_count": metrics.prompt_eval_count,
-                        "prompt_eval_duration_ns": metrics.prompt_eval_duration_ns,
-                        "eval_count": metrics.eval_count,
-                        "eval_duration_ns": metrics.eval_duration_ns,
-                        "tokens_per_second": metrics.tokens_per_second,
-                        "packet_type": packet_type,
-                        "expected_output_tokens": expected_output_tokens,
-                        "context_band": call.pressure_band,
-                        "turn_thinking_chars": progress.turn.thinking_chars,
-                        "call_thinking_chars": progress.thinking_chars,
-                    }),
-                )?;
-                if let Some(sample) =
-                    throughput_sample(context.request, call, &metrics, progress_source.now())
-                {
-                    progress_source.append_throughput_sample(&sample)?;
-                    trace.event("llm.throughput.sample", &sample)?;
-                }
-                if decision == StreamDecision::HardStopNoContent {
-                    let no_content_tokens = progress.turn.no_content_segment_tokens;
-                    trace.event(
-                        "llm.no_content_stream.hard_failed",
-                        serde_json::json!({
-                            "turn": turn,
-                            "llm_call_depth": depth,
-                            "observed_output_tokens_without_assistant_content": no_content_tokens,
-                            "expected_output_tokens": expected_output_tokens,
-                            "multiplier": NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER,
-                            "limit": limits.no_assistant_content_tokens(),
-                            "turn_content_chars": progress.turn.content_chars,
-                            "call_content_chars": content.len(),
-                            "turn_thinking_chars": progress.turn.thinking_chars,
-                            "call_thinking_chars": progress.thinking_chars,
-                            "tool_call_progress_frame_count": progress.turn.tool_call_progress_frames,
-                            "stream_progress_frame_count": progress.turn.progress_frames,
-                        }),
-                    )?;
-                    return Err(hard_stop_error(
-                        HardStopCause::NoContentStream,
-                        format!(
-                            "no assistant content after {no_content_tokens} observed output tokens since the latest content or tool call; expected output budget was {expected_output_tokens}"
-                        ),
-                    ));
-                }
-            }
-            Err(error) => {
-                let output_limit = crate::completion_failure::OutputLimit::from_error(
-                    &error,
-                    completion_config.max_tokens,
-                );
-                if let Some(limit) = &output_limit {
-                    let _ = trace.event("llm.completion.output_limit", limit);
-                }
-                let _ = trace.event(
-                    "agent.stream.failed",
-                    serde_json::json!({
-                        "turn": turn,
-                        "llm_call_depth": depth,
-                        "chunks": progress.turn.content_chunks,
-                        "chars": progress.turn.content_chars,
-                        "error": error.to_string(),
-                    }),
-                );
-                let error = anyhow::Error::new(error);
-                return Err(match output_limit {
-                    Some(limit) => error.context(limit),
-                    None => error,
-                });
-            }
-        }
-    }
-    drop(stream);
-    turn_stream.totals = progress.turn;
-    let timing = terminal_metrics.as_ref();
-    if let Some(residency) = trace.residency() {
-        residency.reference_text(trace, &content, turn)?;
-    }
-
-    trace.event(
-        "llm.context_assembly.response",
-        serde_json::json!({
-            "turn": turn,
-            "llm_call_depth": depth,
-            "duration_ms": started.elapsed().as_millis(),
-            "time_to_first_token_ms": timing.and_then(|metrics| metrics.time_to_first_token_ms),
-            "first_token_kind": timing.and_then(|metrics| metrics.first_token_kind.as_deref()),
-            "request_duration_ms": timing.and_then(|metrics| metrics.request_duration_ms),
-            "content_chars": content.len(),
-            "content_estimated_tokens": estimate_tokens(content.len()),
-            "thinking_chars": progress.thinking_chars,
-            "turn_thinking_chars": progress.turn.thinking_chars,
-            "thinking_chunk_count": progress.thinking_chunks,
-            "stream_progress_frame_count": progress.turn.progress_frames,
-            "call_stream_progress_frame_count": progress.progress_frames,
-            "tool_call_progress_frame_count": progress.turn.tool_call_progress_frames,
-            "call_tool_call_progress_frame_count": progress.tool_call_progress_frames,
-            "final_progress_state": progress.state.as_str(),
-            "tool_call_count": tool_calls.len(),
-            "tool_call_names": tool_calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
-        }),
-    )?;
-    Ok(CallOutcome {
-        content,
-        reasoning,
-        tool_calls,
-        interrupted,
-    })
 }
 
 /// Run the tools one response asked for and append the request, each result
@@ -3218,13 +2215,6 @@ fn stream_correlation_id(turn: usize, now: chrono::DateTime<chrono::Utc>) -> Str
     format!("harness-turn-{turn}-{}", now.timestamp_millis())
 }
 
-fn tool_result_requires_repair(result: &ToolCallRunResult) -> bool {
-    serde_json::from_str::<serde_json::Value>(&result.content)
-        .ok()
-        .and_then(|value| value.get("repair_required").cloned())
-        .is_some_and(|repair| !repair.is_null())
-}
-
 fn prune_superseded_agent_loop_guidance(
     messages: &mut Vec<LlmMessage>,
     protected_users: usize,
@@ -3290,2882 +2280,33 @@ fn repair_depth_decision(
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct ContextAssemblyLedger {
-    model: String,
-    turn: usize,
-    llm_call_depth: usize,
-    message_count: usize,
-    components: Vec<ContextComponentLedger>,
-    role_counts: BTreeMap<String, usize>,
-    role_chars: BTreeMap<String, usize>,
-    message_chars: usize,
-    tool_descriptor_chars: usize,
-    total_chars: usize,
-    estimated_tokens: usize,
-    context_window_tokens: Option<usize>,
-    utilization: Option<f64>,
-    pressure_band: &'static str,
-    previous_call_total_chars: Option<usize>,
-    delta_chars_from_previous_call: Option<isize>,
-    completion_temperature: Option<f32>,
-    max_model_interactions: usize,
-    assembly_policy: &'static str,
-    transcript_policy: TranscriptPolicy,
-}
-
-impl ContextAssemblyLedger {
-    fn total_chars(&self) -> Option<usize> {
-        Some(self.total_chars)
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct ContextComponentLedger {
-    index: usize,
-    role: String,
-    inclusion_reason: &'static str,
-    content_chars: usize,
-    reasoning_chars: usize,
-    tool_call_chars: usize,
-    total_chars: usize,
-    estimated_tokens: usize,
-    tool_call_count: usize,
-    tool_names: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct ModelProgressProjection {
-    conservative_tokens_per_second: f64,
-    sample_count: usize,
-    expected_max_seconds: f64,
-    allowed_seconds: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct RunnerActivitySample {
-    source: String,
-    process_active: Option<bool>,
-    model_loaded: Option<bool>,
-    accelerator_resident: Option<bool>,
-    accelerator_label: Option<String>,
-    gpu_utilization_percent: Option<f64>,
-    raw_summary: Option<String>,
-    error: Option<String>,
-}
-
-impl RunnerActivitySample {
-    // Missing telemetry cannot establish inactivity, especially across containers.
-    // Require every activity channel to be affirmative, error-free negative evidence.
-    fn has_inactivity_evidence(&self) -> bool {
-        self.error.is_none()
-            && self.process_active == Some(false)
-            && self.model_loaded == Some(false)
-            && self.accelerator_resident == Some(false)
-            && self.gpu_utilization_percent == Some(0.0)
-    }
-
-    fn has_activity_evidence(&self) -> bool {
-        self.process_active == Some(true)
-            || self.model_loaded == Some(true)
-            || self.accelerator_resident == Some(true)
-            || self
-                .gpu_utilization_percent
-                .is_some_and(|utilization| utilization > 0.0)
-    }
-}
-
-struct ModelProgressStatusInput<'a> {
-    trace: &'a TraceRecorder,
-    turn: usize,
-    llm_call_depth: usize,
-    model: &'a str,
-    progress_state: ModelProgressState,
-    elapsed: Duration,
-    seconds_since_observable_progress: f64,
-    projection: &'a ModelProgressProjection,
-    runner_activity: Option<&'a RunnerActivitySample>,
-    stalled_candidate_checks: usize,
-    automatic_interrupt: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ThroughputSample {
-    timestamp: chrono::DateTime<chrono::Utc>,
-    model: String,
-    provider: String,
-    host_signature: String,
-    context_band: String,
-    packet_type: String,
-    expected_output_tokens: usize,
-    turn: usize,
-    llm_call_depth: usize,
-    prompt_eval_count: Option<u64>,
-    prompt_eval_duration_ns: Option<u64>,
-    eval_count: u64,
-    eval_duration_ns: u64,
-    tokens_per_second: f64,
-}
-
-#[derive(Debug)]
-struct ToolCallRunResult {
-    ok: bool,
-    content: String,
-    duration_ms: u128,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct InspectionLoopDecision {
-    signature: String,
-    repeated_count: usize,
-    limit: usize,
-    turn: usize,
-    llm_call_depth: usize,
-}
-
-#[derive(Debug, Default)]
-struct InspectionLoopTracker {
-    runtime: crate::runtime::RuntimeState,
-}
-
-impl InspectionLoopTracker {
-    fn observe(
-        &mut self,
-        turn: usize,
-        llm_call_depth: usize,
-        call: &LlmToolCall,
-        result: &ToolCallRunResult,
-        profile: &dyn crate::profile::DomainProfile,
-    ) -> Option<InspectionLoopDecision> {
-        if self.runtime.meaningful_action_seen {
-            return None;
-        }
-        if is_meaningful_source_edit(call, result, profile) || is_validation_probe_result(result) {
-            self.runtime.meaningful_action_seen = true;
-            self.runtime.repeated_inspections.clear();
-            return None;
-        }
-
-        let signature = inspection_signature(call)?;
-        let event = crate::runtime::RuntimeEvent::Inspection {
-            signature: signature.clone(),
-        };
-        let decision = crate::runtime::RuntimePolicy.decide(&self.runtime, &event);
-        self.runtime.reduce(&event);
-        match decision {
-            crate::runtime::RuntimeDecision::StopRepeatedInspection { count, .. } => {
-                Some(InspectionLoopDecision {
-                    signature,
-                    repeated_count: count,
-                    limit: crate::runtime::MAX_PRE_VALIDATION_REPEATED_INSPECTIONS,
-                    turn,
-                    llm_call_depth,
-                })
-            }
-            _ => None,
-        }
-    }
-}
-
-struct ContextAssemblyInput<'a> {
-    model: &'a str,
-    turn: usize,
-    llm_call_depth: usize,
-    messages: &'a [LlmMessage],
-    tools: &'a [Box<dyn LlmTool>],
-    completion_config: &'a CompletionConfig,
-    context_window_tokens: Option<usize>,
-    previous_call_total_chars: Option<usize>,
-    transcript_policy: TranscriptPolicy,
-}
-
-struct ProviderRequestTraceInput<'a> {
-    provider: Provider,
-    trace: &'a TraceRecorder,
-    model: &'a str,
-    turn: usize,
-    llm_call_depth: usize,
-    messages: &'a [LlmMessage],
-    tools: &'a [Box<dyn LlmTool>],
-    completion_config: &'a CompletionConfig,
-    max_thinking_only_tokens: usize,
-    repair_exit_thinking_tokens: usize,
-    validation_repair_active: bool,
-}
-
-fn trace_provider_request(input: ProviderRequestTraceInput<'_>) -> Result<()> {
-    let ProviderRequestTraceInput {
-        provider,
-        trace,
-        model,
-        turn,
-        llm_call_depth,
-        messages,
-        tools,
-        completion_config,
-        max_thinking_only_tokens,
-        repair_exit_thinking_tokens,
-        validation_repair_active,
-    } = input;
-    let tool_descriptors = tools
-        .iter()
-        .map(|tool| tool.descriptor())
-        .collect::<Vec<_>>();
-    let response_format = match &completion_config.response_format {
-        None => serde_json::Value::Null,
-        Some(ResponseFormat::Text) => serde_json::json!({ "type": "text" }),
-        Some(ResponseFormat::JsonObject { schema }) => serde_json::json!({
-            "type": "json_object",
-            "schema": schema,
-        }),
-    };
-    let thinking_disabled = completion_config.reasoning_effort == Some(ReasoningEffort::Disabled);
-    let (effective_thinking_only_cap_tokens, effective_thinking_only_cap_source) =
-        effective_thinking_only_cap(
-            max_thinking_only_tokens,
-            repair_exit_thinking_tokens,
-            validation_repair_active,
-            thinking_disabled,
-        );
-
-    trace.event(
-        crate::runtime_events::LLM_PROVIDER_REQUEST_ASSEMBLED,
-        serde_json::json!({
-            "schema_version": "provider_request.v1",
-            "provider": provider,
-            "provider_controls": match provider {
-                Provider::Omlx => serde_json::json!({
-                    "max_tokens": completion_config.max_tokens,
-                    "enable_thinking": match completion_config.reasoning_effort {
-                        Some(ReasoningEffort::Disabled) => Some(false),
-                        Some(ReasoningEffort::Enabled) => Some(true),
-                        _ => None,
-                    },
-                    "reasoning_effort": completion_config.reasoning_effort.filter(|effort| !matches!(effort, ReasoningEffort::Disabled | ReasoningEffort::Enabled)),
-                    "chat_template_kwargs": completion_config.preserve_reasoning.then(|| serde_json::json!({"preserve_thinking": true})),
-                    "context_window_source": "server_model_configuration",
-                }),
-                Provider::Ollama => serde_json::json!({
-                    "num_predict": completion_config.max_tokens,
-                    "num_ctx": completion_config.num_ctx,
-                    "think": match completion_config.reasoning_effort {
-                        Some(ReasoningEffort::Disabled) => serde_json::json!(false),
-                        Some(ReasoningEffort::Enabled) => serde_json::json!(true),
-                        effort => serde_json::json!(effort),
-                    },
-                    "context_window_source": "request_options",
-                }),
-                Provider::Vllm => crate::openai_compatible::provider_controls(
-                    Dialect::Vllm,
-                    completion_config,
-                ),
-                Provider::Lmstudio => crate::openai_compatible::provider_controls(
-                    Dialect::Lmstudio,
-                    completion_config,
-                ),
-            },
-            "turn": turn,
-            "llm_call_depth": llm_call_depth,
-            "model": model,
-            "messages": messages,
-            "tools": tool_descriptors,
-            "completion": {
-                "temperature": completion_config.temperature,
-                "num_ctx": completion_config.num_ctx,
-                "max_tokens": completion_config.max_tokens,
-                // Mojentic 3.0 has one output limit, `max_tokens`. The key stays
-                // null so provider_request.v1 packets keep their shape.
-                "num_predict": serde_json::Value::Null,
-                "top_p": completion_config.top_p,
-                "top_k": completion_config.top_k,
-                "response_format": response_format,
-                "reasoning_effort": completion_config.reasoning_effort,
-                "reasoning_profile": completion_config.reasoning_profile,
-                "preserve_reasoning": completion_config.preserve_reasoning,
-                "max_model_interactions": completion_config.max_tool_iterations,
-            },
-            "harness_limits": {
-                "max_thinking_only_tokens": max_thinking_only_tokens,
-                "repair_exit_thinking_tokens": repair_exit_thinking_tokens,
-                "validation_repair_active": validation_repair_active,
-                "thinking_disabled": thinking_disabled,
-                "effective_thinking_only_cap_tokens": effective_thinking_only_cap_tokens,
-                "effective_thinking_only_cap_source": effective_thinking_only_cap_source,
-            },
-        }),
-    )
-}
-
-fn effective_thinking_only_cap(
-    max_thinking_only_tokens: usize,
-    repair_exit_thinking_tokens: usize,
-    validation_repair_active: bool,
-    thinking_disabled: bool,
-) -> (Option<usize>, &'static str) {
-    if thinking_disabled {
-        return (None, "provider_disabled");
-    }
-    let ordinary = (max_thinking_only_tokens > 0).then_some(max_thinking_only_tokens);
-    let repair = (validation_repair_active && repair_exit_thinking_tokens > 0)
-        .then_some(repair_exit_thinking_tokens);
-    match (ordinary, repair) {
-        (None, None) => (None, "disabled"),
-        (Some(cap), None) => (Some(cap), "ordinary"),
-        (None, Some(cap)) => (Some(cap), "validation_repair"),
-        (Some(ordinary), Some(repair)) if repair <= ordinary => (Some(repair), "validation_repair"),
-        (Some(ordinary), Some(_)) => (Some(ordinary), "ordinary"),
-    }
-}
-
-fn context_assembly_ledger(input: ContextAssemblyInput<'_>) -> ContextAssemblyLedger {
-    let components = input
-        .messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| component_ledger(index, message))
-        .collect::<Vec<_>>();
-    let mut role_counts = BTreeMap::new();
-    let mut role_chars = BTreeMap::new();
-    for component in &components {
-        *role_counts.entry(component.role.clone()).or_insert(0) += 1;
-        *role_chars.entry(component.role.clone()).or_insert(0) += component.total_chars;
-    }
-    let message_chars = components
-        .iter()
-        .map(|component| component.total_chars)
-        .sum::<usize>();
-    let tool_descriptor_chars = input
-        .tools
-        .iter()
-        .map(|tool| {
-            serde_json::to_string(&tool.descriptor())
-                .unwrap_or_default()
-                .len()
-        })
-        .sum::<usize>();
-    let total_chars = message_chars + tool_descriptor_chars;
-    let estimated_tokens = estimate_tokens(total_chars);
-    let utilization = input
-        .context_window_tokens
-        .filter(|tokens| *tokens > 0)
-        .map(|tokens| estimated_tokens as f64 / tokens as f64);
-    let delta_chars_from_previous_call = input
-        .previous_call_total_chars
-        .map(|previous| total_chars as isize - previous as isize);
-
-    ContextAssemblyLedger {
-        model: input.model.to_string(),
-        turn: input.turn,
-        llm_call_depth: input.llm_call_depth,
-        message_count: input.messages.len(),
-        components,
-        role_counts,
-        role_chars,
-        message_chars,
-        tool_descriptor_chars,
-        total_chars,
-        estimated_tokens,
-        context_window_tokens: input.context_window_tokens,
-        utilization,
-        pressure_band: pressure_band(utilization),
-        previous_call_total_chars: input.previous_call_total_chars,
-        delta_chars_from_previous_call,
-        completion_temperature: input.completion_config.temperature,
-        max_model_interactions: input.completion_config.max_tool_iterations,
-        assembly_policy: input.transcript_policy.as_str(),
-        transcript_policy: input.transcript_policy,
-    }
-}
-
-/// How long a call may take, from samples that already match it.
-fn model_progress_projection(
-    samples: &[ThroughputSample],
-    expected_output_tokens: usize,
-) -> ModelProgressProjection {
-    let conservative_tokens_per_second = percentile(
-        samples
-            .iter()
-            .map(|sample| sample.tokens_per_second)
-            .collect::<Vec<_>>(),
-        0.05,
-    )
-    .unwrap_or(DEFAULT_THROUGHPUT_TPS);
-    let expected_max_seconds = MODEL_PROGRESS_WARMUP_SECONDS
-        + (expected_output_tokens as f64 / conservative_tokens_per_second)
-        + MODEL_PROGRESS_TOOL_JSON_SLACK_SECONDS;
-    let allowed_seconds = expected_max_seconds * MODEL_PROGRESS_VARIANCE_MULTIPLIER;
-    ModelProgressProjection {
-        conservative_tokens_per_second,
-        sample_count: samples.len(),
-        expected_max_seconds,
-        allowed_seconds,
-    }
-}
-
-fn trace_model_progress_status(input: ModelProgressStatusInput<'_>) -> Result<()> {
-    let runner_activity_evidence = input
-        .runner_activity
-        .is_some_and(RunnerActivitySample::has_activity_evidence);
-    input.trace.event(
-        "llm.progress.status",
-        serde_json::json!({
-            "turn": input.turn,
-            "llm_call_depth": input.llm_call_depth,
-            "model": input.model,
-            "progress_state": input.progress_state.as_str(),
-            "elapsed_seconds": input.elapsed.as_secs_f64(),
-            "seconds_since_observable_progress": input.seconds_since_observable_progress,
-            "allowed_seconds": input.projection.allowed_seconds,
-            "projected_allowance_exceeded": input.elapsed.as_secs_f64() > input.projection.allowed_seconds,
-            "runner_activity_evidence": runner_activity_evidence,
-            "runner_inactivity_evidence": input.runner_activity.is_some_and(RunnerActivitySample::has_inactivity_evidence),
-            "runner_activity": input.runner_activity,
-            "stalled_candidate_checks": input.stalled_candidate_checks,
-            "automatic_interrupt": input.automatic_interrupt,
-        }),
-    )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct FileObservationRange {
-    line_start: usize,
-    line_end: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct FileObservationSegment {
-    line_start: usize,
-    line_end: usize,
-    content: String,
-    last_line_complete: bool,
-    last_observed_sequence: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct FileObservationSegmentMetadata {
-    line_start: usize,
-    line_end: usize,
-    last_line_complete: bool,
-    last_observed_sequence: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ConsolidatedFileObservationMetadata {
-    schema_version: String,
-    path: String,
-    epoch: usize,
-    source_read_count: usize,
-    unique_read_signatures: Vec<String>,
-    requested_ranges: Vec<FileObservationRange>,
-    historically_observed_ranges: Vec<FileObservationRange>,
-    retained_ranges: Vec<FileObservationRange>,
-    content_status: String,
-    missing_ranges: Vec<FileObservationRange>,
-    content_budget_chars: usize,
-    total_lines: usize,
-    line_number_width: usize,
-    segments: Vec<FileObservationSegmentMetadata>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ConsolidatedFileObservation {
-    schema_version: String,
-    path: String,
-    epoch: usize,
-    source_read_count: usize,
-    unique_read_signatures: Vec<String>,
-    #[serde(alias = "reported_ranges")]
-    requested_ranges: Vec<FileObservationRange>,
-    #[serde(alias = "observed_ranges")]
-    historically_observed_ranges: Vec<FileObservationRange>,
-    retained_ranges: Vec<FileObservationRange>,
-    #[serde(default)]
-    content_status: String,
-    #[serde(alias = "omitted_ranges")]
-    missing_ranges: Vec<FileObservationRange>,
-    content_budget_chars: usize,
-    total_lines: usize,
-    segments: Vec<FileObservationSegment>,
-}
-
-#[derive(Debug, Clone)]
-struct RawFileObservation {
-    path: String,
-    content: String,
-    line_start: usize,
-    line_end: usize,
-    total_lines: usize,
-    truncated_by_bytes: bool,
-    signature: String,
-}
-
-#[derive(Debug, Default)]
-struct FileObservationAccumulator {
-    source_read_count: usize,
-    unique_read_signatures: Vec<String>,
-    reported_ranges: Vec<FileObservationRange>,
-    observed_ranges: Vec<FileObservationRange>,
-    total_lines: Option<usize>,
-    lines: BTreeMap<usize, (String, bool, usize)>,
-    observation_sequence: usize,
-    conflict: bool,
-}
-
-fn coalesce_retained_file_observations(
-    messages: &mut Vec<LlmMessage>,
-    trace: &TraceRecorder,
-    turn: usize,
-    llm_call_depth: usize,
-    context_window_tokens: usize,
-) -> Result<()> {
-    let original = std::mem::take(messages);
-    let mut output = Vec::with_capacity(original.len());
-    let mut epoch_messages = Vec::new();
-    let mut epoch = 0;
-    let mut index = 0;
-
-    while index < original.len() {
-        let span = assistant_tool_exchange_span(&original, index).unwrap_or(1);
-        let exchange = &original[index..index + span];
-        let mutation_barrier = file_observation_mutation_barrier(exchange);
-
-        if mutation_barrier {
-            flush_file_observation_epoch(
-                &mut output,
-                std::mem::take(&mut epoch_messages),
-                epoch,
-                trace,
-                turn,
-                llm_call_depth,
-                context_window_tokens,
-            )?;
-            output.extend(exchange.iter().cloned());
-            epoch += 1;
-        } else {
-            epoch_messages.extend(exchange.iter().cloned());
-        }
-        index += span;
-    }
-
-    flush_file_observation_epoch(
-        &mut output,
-        epoch_messages,
-        epoch,
-        trace,
-        turn,
-        llm_call_depth,
-        context_window_tokens,
-    )?;
-    retain_latest_file_observation_epochs(&mut output, trace, turn, llm_call_depth)?;
-    *messages = output;
-    Ok(())
-}
-
-fn retain_latest_file_observation_epochs(
-    messages: &mut Vec<LlmMessage>,
-    trace: &TraceRecorder,
-    turn: usize,
-    llm_call_depth: usize,
-) -> Result<()> {
-    let mut latest_epochs = BTreeMap::<String, usize>::new();
-    let mut index = 0;
-    while index < messages.len() {
-        let span = assistant_tool_exchange_span(messages, index).unwrap_or(1);
-        if let Some(observations) = parse_read_exchange(&messages[index..index + span]) {
-            for observation in observations {
-                if let ParsedFileObservation::Consolidated(value) = observation.observation {
-                    latest_epochs
-                        .entry(value.path)
-                        .and_modify(|epoch| *epoch = (*epoch).max(value.epoch))
-                        .or_insert(value.epoch);
-                }
-            }
-        }
-        index += span;
-    }
-    if latest_epochs.is_empty() {
-        return Ok(());
-    }
-
-    let original = std::mem::take(messages);
-    let mut retained = Vec::with_capacity(original.len());
-    let mut removed_projection_count = 0;
-    let mut cursor = 0;
-    while cursor < original.len() {
-        let span = assistant_tool_exchange_span(&original, cursor).unwrap_or(1);
-        let exchange = &original[cursor..cursor + span];
-        let Some(observations) = parse_read_exchange(exchange) else {
-            retained.extend(exchange.iter().cloned());
-            cursor += span;
-            continue;
-        };
-        let calls = exchange[0]
-            .tool_calls
-            .as_ref()
-            .expect("parsed read exchange has tool calls");
-        let removed_ordinals = observations
-            .iter()
-            .filter_map(|observation| match &observation.observation {
-                ParsedFileObservation::Consolidated(value)
-                    if latest_epochs
-                        .get(&value.path)
-                        .is_some_and(|epoch| *epoch > value.epoch) =>
-                {
-                    Some(observation.ordinal)
-                }
-                _ => None,
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-        removed_projection_count += removed_ordinals.len();
-        let retained_ordinals = (0..calls.len())
-            .filter(|ordinal| !removed_ordinals.contains(ordinal))
-            .collect::<Vec<_>>();
-        if !retained_ordinals.is_empty() {
-            let mut assistant = exchange[0].clone();
-            assistant.tool_calls = Some(
-                retained_ordinals
-                    .iter()
-                    .map(|ordinal| calls[*ordinal].clone())
-                    .collect(),
-            );
-            retained.push(assistant);
-            retained.extend(
-                retained_ordinals
-                    .iter()
-                    .map(|ordinal| exchange[*ordinal + 1].clone()),
-            );
-        } else if exchange[0].reasoning_content.is_some() {
-            let mut reasoning_turn = exchange[0].clone();
-            reasoning_turn.tool_calls = None;
-            retained.push(reasoning_turn);
-        }
-        cursor += span;
-    }
-    *messages = retained;
-    if removed_projection_count > 0 {
-        trace.event(
-            "llm.context_assembly.superseded_file_observations_removed",
-            serde_json::json!({
-                "schema_version": "latest_file_observation.v1",
-                "turn": turn,
-                "llm_call_depth": llm_call_depth,
-                "removed_projection_count": removed_projection_count,
-                "latest_epochs": latest_epochs,
-                "raw_history_retained_in_trace_only": true,
-            }),
-        )?;
-    }
-    Ok(())
-}
-
-fn flush_file_observation_epoch(
-    output: &mut Vec<LlmMessage>,
-    epoch_messages: Vec<LlmMessage>,
-    epoch: usize,
-    trace: &TraceRecorder,
-    turn: usize,
-    llm_call_depth: usize,
-    context_window_tokens: usize,
-) -> Result<()> {
-    if epoch_messages.is_empty() {
-        return Ok(());
-    }
-    let original_message_count = epoch_messages.len();
-    let original_chars = epoch_messages.iter().map(message_chars).sum::<usize>();
-    let mut exchanges = Vec::new();
-    let mut index = 0;
-    while index < epoch_messages.len() {
-        let span = assistant_tool_exchange_span(&epoch_messages, index).unwrap_or(1);
-        if let Some(parsed) = parse_read_exchange(&epoch_messages[index..index + span]) {
-            exchanges.push((index, span, parsed));
-        }
-        index += span;
-    }
-
-    let mut path_read_counts = BTreeMap::<String, usize>::new();
-    for observation in exchanges
-        .iter()
-        .flat_map(|(_, _, observations)| observations)
-    {
-        *path_read_counts
-            .entry(parsed_observation_path(&observation.observation).to_string())
-            .or_default() += parsed_observation_source_count(&observation.observation);
-    }
-    let projected_paths = path_read_counts
-        .keys()
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>();
-    if projected_paths.is_empty() {
-        output.extend(epoch_messages);
-        return Ok(());
-    }
-    let source_read_count = projected_paths
-        .iter()
-        .filter_map(|path| path_read_counts.get(path))
-        .sum::<usize>();
-    let file_count = projected_paths.len();
-
-    let mut accumulators = BTreeMap::<String, FileObservationAccumulator>::new();
-    for observation in exchanges
-        .iter()
-        .flat_map(|(_, _, observations)| observations)
-        .filter(|observation| {
-            projected_paths.contains(parsed_observation_path(&observation.observation))
-        })
-        .cloned()
-    {
-        merge_parsed_file_observation(&mut accumulators, observation.observation);
-    }
-    if accumulators
-        .values()
-        .any(|accumulator| accumulator.conflict)
-    {
-        trace.event(
-            "llm.context_assembly.file_observation_coalescing_skipped",
-            serde_json::json!({
-                "turn": turn,
-                "llm_call_depth": llm_call_depth,
-                "epoch": epoch,
-                "reason": "conflicting_content_or_total_lines_within_unchanged_file_epoch",
-                "source_read_count": source_read_count,
-                "file_count": file_count,
-            }),
-        )?;
-        output.extend(epoch_messages);
-        return Ok(());
-    }
-
-    let consolidated = accumulators
-        .into_iter()
-        .map(|(path, accumulator)| accumulator.finish(path, epoch, context_window_tokens))
-        .collect::<Vec<_>>();
-    let (assistant, tools) = consolidated_file_observation_messages(&consolidated);
-    let last_exchange_start = exchanges
-        .iter()
-        .rev()
-        .find(|(_, _, observations)| {
-            observations.iter().any(|observation| {
-                projected_paths.contains(parsed_observation_path(&observation.observation))
-            })
-        })
-        .map(|(start, _, _)| *start)
-        .unwrap_or(0);
-    let exchange_starts = exchanges
-        .iter()
-        .map(|(start, span, observations)| (*start, (*span, observations)))
-        .collect::<BTreeMap<_, _>>();
-    let mut candidate = Vec::with_capacity(epoch_messages.len());
-    let mut cursor = 0;
-    while cursor < epoch_messages.len() {
-        if let Some((span, observations)) = exchange_starts.get(&cursor) {
-            candidate.extend(retained_read_exchange(
-                &epoch_messages[cursor..cursor + *span],
-                observations,
-                &projected_paths,
-            ));
-            if cursor == last_exchange_start {
-                candidate.push(assistant.clone());
-                candidate.extend(tools.iter().cloned());
-            }
-            cursor += *span;
-        } else {
-            candidate.push(epoch_messages[cursor].clone());
-            cursor += 1;
-        }
-    }
-    let retained_message_count = candidate.len();
-    let retained_chars = candidate.iter().map(message_chars).sum::<usize>();
-    output.extend(candidate);
-    trace.event(
-        "llm.context_assembly.file_observations_coalesced",
-        serde_json::json!({
-            "schema_version": "file_observation_coalescing.v2",
-            "turn": turn,
-            "llm_call_depth": llm_call_depth,
-            "epoch": epoch,
-            "source_read_count": source_read_count,
-            "file_count": file_count,
-            "original_message_count": original_message_count,
-            "retained_message_count": retained_message_count,
-            "original_chars": original_chars,
-            "retained_chars": retained_chars,
-            "character_delta": retained_chars as i128 - original_chars as i128,
-            "estimated_token_delta": estimate_tokens(retained_chars) as i128
-                - estimate_tokens(original_chars) as i128,
-            "files": consolidated.iter().map(|value| serde_json::json!({
-                "path": value.path,
-                "source_read_count": value.source_read_count,
-                "unique_read_count": value.unique_read_signatures.len(),
-                "requested_ranges": value.requested_ranges,
-                "historically_observed_ranges": value.historically_observed_ranges,
-                "retained_ranges": value.retained_ranges,
-                "content_status": value.content_status,
-                "missing_ranges": value.missing_ranges,
-                "content_budget_chars": value.content_budget_chars,
-                "total_lines": value.total_lines,
-            })).collect::<Vec<_>>(),
-            "raw_tool_events_preserved_in_trace_only": true,
-            "authoritative_provider_projection": true,
-        }),
-    )?;
-    Ok(())
-}
-
-#[derive(Debug, Clone)]
-enum ParsedFileObservation {
-    Raw(RawFileObservation),
-    Consolidated(ConsolidatedFileObservation),
-}
-
-#[derive(Debug, Clone)]
-struct ParsedReadObservation {
-    ordinal: usize,
-    observation: ParsedFileObservation,
-}
-
-fn parsed_observation_path(observation: &ParsedFileObservation) -> &str {
-    match observation {
-        ParsedFileObservation::Raw(value) => &value.path,
-        ParsedFileObservation::Consolidated(value) => &value.path,
-    }
-}
-
-fn parsed_observation_source_count(observation: &ParsedFileObservation) -> usize {
-    match observation {
-        ParsedFileObservation::Raw(_) => 1,
-        ParsedFileObservation::Consolidated(value) => value.source_read_count,
-    }
-}
-
-fn retained_read_exchange(
-    exchange: &[LlmMessage],
-    observations: &[ParsedReadObservation],
-    removed_paths: &std::collections::BTreeSet<String>,
-) -> Vec<LlmMessage> {
-    let assistant = &exchange[0];
-    let calls = assistant.tool_calls.as_ref().expect("parsed read exchange");
-    let removed_ordinals = observations
-        .iter()
-        .filter_map(|observation| {
-            removed_paths
-                .contains(parsed_observation_path(&observation.observation))
-                .then_some(observation.ordinal)
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    let retained_ordinals = (0..calls.len())
-        .filter(|ordinal| !removed_ordinals.contains(ordinal))
-        .collect::<Vec<_>>();
-    if retained_ordinals.is_empty() {
-        // The tool payload is projected separately, but its decision reasoning
-        // still belongs to this assistant turn. Do not attach it to synthetic calls.
-        if assistant.reasoning_content.is_some() {
-            let mut reasoning_turn = assistant.clone();
-            reasoning_turn.tool_calls = None;
-            return vec![reasoning_turn];
-        }
-        return Vec::new();
-    }
-    let mut retained_assistant = assistant.clone();
-    retained_assistant.tool_calls = Some(
-        retained_ordinals
-            .iter()
-            .map(|ordinal| calls[*ordinal].clone())
-            .collect(),
-    );
-    let mut retained = vec![retained_assistant];
-    retained.extend(
-        retained_ordinals
-            .iter()
-            .map(|ordinal| exchange[*ordinal + 1].clone()),
-    );
-    retained
-}
-
-fn assistant_tool_exchange_span(messages: &[LlmMessage], index: usize) -> Option<usize> {
-    let message = messages.get(index)?;
-    if message.role != MessageRole::Assistant {
-        return None;
-    }
-    let calls = message.tool_calls.as_ref()?;
-    if calls.is_empty() || index + calls.len() >= messages.len() {
-        return None;
-    }
-    messages[index + 1..=index + calls.len()]
-        .iter()
-        .all(|message| message.role == MessageRole::Tool)
-        .then_some(calls.len() + 1)
-}
-
-fn parse_read_exchange(messages: &[LlmMessage]) -> Option<Vec<ParsedReadObservation>> {
-    let assistant = messages.first()?;
-    let calls = assistant.tool_calls.as_ref()?;
-    if calls.is_empty() || messages.len() != calls.len() + 1 {
-        return None;
-    }
-    let observations = calls
-        .iter()
-        .zip(messages.iter().skip(1))
-        .enumerate()
-        .filter_map(|(ordinal, (call, message))| {
-            (call.name == "read_file")
-                .then(|| parse_read_tool_message(call, message))
-                .flatten()
-                .map(|observation| ParsedReadObservation {
-                    ordinal,
-                    observation,
-                })
-        })
-        .collect::<Vec<_>>();
-    (!observations.is_empty()).then_some(observations)
-}
-
-fn parse_read_tool_message(
-    call: &LlmToolCall,
-    message: &LlmMessage,
-) -> Option<ParsedFileObservation> {
-    if message.role != MessageRole::Tool {
-        return None;
-    }
-    let message_call = message.tool_calls.as_ref()?.first()?;
-    if message_call.name != "read_file" || message_call.id != call.id {
-        return None;
-    }
-    let content = message.content.as_deref()?;
-    if let Some(json) = content.strip_prefix(FILE_OBSERVATION_PREFIX) {
-        let value = parse_consolidated_file_observation(json.trim())?;
-        return Some(ParsedFileObservation::Consolidated(value));
-    }
-    let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
-    if value.get("error").is_some() {
-        return None;
-    }
-    let path = value.get("path")?.as_str()?.to_string();
-    let file_content = value.get("content")?.as_str()?.to_string();
-    let line_start = usize::try_from(value.get("line_start")?.as_u64()?).ok()?;
-    let line_end = usize::try_from(value.get("line_end")?.as_u64()?).ok()?;
-    let total_lines = usize::try_from(value.get("total_lines")?.as_u64()?).ok()?;
-    let truncated_by_bytes = value
-        .get("truncated_by_bytes")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let signature = short_observation_signature(
-        &path,
-        line_start,
-        line_end,
-        total_lines,
-        truncated_by_bytes,
-        &file_content,
-    );
-    Some(ParsedFileObservation::Raw(RawFileObservation {
-        path,
-        content: file_content,
-        line_start,
-        line_end,
-        total_lines,
-        truncated_by_bytes,
-        signature,
-    }))
-}
-
-fn parse_consolidated_file_observation(content: &str) -> Option<ConsolidatedFileObservation> {
-    if !content.starts_with(FILE_OBSERVATION_METADATA_PREFIX) {
-        return serde_json::from_str(content).ok();
-    }
-    let mut lines = content.split('\n');
-    let metadata_line = lines.next()?;
-    let metadata = serde_json::from_str::<ConsolidatedFileObservationMetadata>(
-        metadata_line.strip_prefix(FILE_OBSERVATION_METADATA_PREFIX)?,
-    )
-    .ok()?;
-    if !lines.any(|line| line == FILE_OBSERVATION_CONTENT_START) {
-        return None;
-    }
-    let mut numbered_lines = BTreeMap::<usize, String>::new();
-    let mut saw_content_end = false;
-    for line in &mut lines {
-        if line == FILE_OBSERVATION_CONTENT_END {
-            saw_content_end = true;
-            break;
-        }
-        let (prefix, file_content) = line.split_once('|')?;
-        if prefix.len() != metadata.line_number_width {
-            return None;
-        }
-        let line_number = prefix.trim().parse::<usize>().ok()?;
-        numbered_lines.insert(line_number, file_content.to_string());
-    }
-    if !saw_content_end {
-        return None;
-    }
-    let mut segments = Vec::with_capacity(metadata.segments.len());
-    for segment in metadata.segments {
-        let content = (segment.line_start..=segment.line_end)
-            .map(|line| numbered_lines.get(&line).cloned())
-            .collect::<Option<Vec<_>>>()?
-            .join("\n");
-        segments.push(FileObservationSegment {
-            line_start: segment.line_start,
-            line_end: segment.line_end,
-            content,
-            last_line_complete: segment.last_line_complete,
-            last_observed_sequence: segment.last_observed_sequence,
-        });
-    }
-    Some(ConsolidatedFileObservation {
-        schema_version: metadata.schema_version,
-        path: metadata.path,
-        epoch: metadata.epoch,
-        source_read_count: metadata.source_read_count,
-        unique_read_signatures: metadata.unique_read_signatures,
-        requested_ranges: metadata.requested_ranges,
-        historically_observed_ranges: metadata.historically_observed_ranges,
-        retained_ranges: metadata.retained_ranges,
-        content_status: metadata.content_status,
-        missing_ranges: metadata.missing_ranges,
-        content_budget_chars: metadata.content_budget_chars,
-        total_lines: metadata.total_lines,
-        segments,
-    })
-}
-
-fn file_observation_mutation_barrier(exchange: &[LlmMessage]) -> bool {
-    let Some(assistant) = exchange.first() else {
-        return false;
-    };
-    let Some(calls) = assistant.tool_calls.as_ref() else {
-        return false;
-    };
-    calls
-        .iter()
-        .zip(exchange.iter().skip(1))
-        .any(|(call, result)| tool_result_reports_mutation(&call.name, result.content.as_deref()))
-}
-
-fn tool_result_reports_mutation(tool_name: &str, content: Option<&str>) -> bool {
-    if !matches!(
-        tool_name,
-        "write_file"
-            | "edit_file"
-            | "replace_file_lines"
-            | "insert_file_lines"
-            | "patch_file"
-            | "apply_patch"
-            | "apply_change_set"
-            | "shell_command"
-            | "execute_probe"
-    ) {
-        return false;
-    }
-    let Some(value) =
-        content.and_then(|content| serde_json::from_str::<serde_json::Value>(content).ok())
-    else {
-        return true;
-    };
-    if value.get("error").is_some() {
-        return false;
-    }
-    match tool_name {
-        "write_file" | "edit_file" | "replace_file_lines" | "insert_file_lines" | "patch_file"
-        | "apply_patch" | "apply_change_set" => value
-            .get("content_changed")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true),
-        "shell_command" | "execute_probe" => {
-            value
-                .get("shell_mutation_snapshot_error")
-                .is_some_and(|error| !error.is_null())
-                || value
-                    .get("shell_mutation_sensed")
-                    .and_then(serde_json::Value::as_bool)
-                    .or_else(|| {
-                        value
-                            .get("caused_mutation")
-                            .and_then(serde_json::Value::as_bool)
-                    })
-                    .unwrap_or(true)
-        }
-        _ => false,
-    }
-}
-
-fn merge_parsed_file_observation(
-    accumulators: &mut BTreeMap<String, FileObservationAccumulator>,
-    observation: ParsedFileObservation,
-) {
-    let path = parsed_observation_path(&observation).to_string();
-    let accumulator = accumulators.entry(path).or_default();
-    match observation {
-        ParsedFileObservation::Raw(value) => accumulator.merge_raw(value),
-        ParsedFileObservation::Consolidated(value) => accumulator.merge_consolidated(value),
-    }
-}
-
-impl FileObservationAccumulator {
-    fn merge_raw(&mut self, value: RawFileObservation) {
-        self.source_read_count += 1;
-        self.observation_sequence += 1;
-        let observation_sequence = self.observation_sequence;
-        if !self.unique_read_signatures.contains(&value.signature) {
-            self.unique_read_signatures.push(value.signature);
-        }
-        self.note_total_lines(value.total_lines);
-        if value.line_start > 0 && value.line_end >= value.line_start {
-            self.reported_ranges.push(FileObservationRange {
-                line_start: value.line_start,
-                line_end: value.line_end,
-            });
-        }
-        if value.content.is_empty() || value.line_start == 0 {
-            return;
-        }
-        let lines = value.content.split('\n').collect::<Vec<_>>();
-        let available = value
-            .line_end
-            .saturating_sub(value.line_start)
-            .saturating_add(1)
-            .min(lines.len());
-        if available > 0 {
-            self.observed_ranges.push(FileObservationRange {
-                line_start: value.line_start,
-                line_end: value.line_start + available - 1,
-            });
-        }
-        for (offset, content) in lines.into_iter().take(available).enumerate() {
-            let line_number = value.line_start + offset;
-            let complete = !value.truncated_by_bytes || offset + 1 < available;
-            self.merge_line(
-                line_number,
-                content.to_string(),
-                complete,
-                observation_sequence,
-            );
-        }
-    }
-
-    fn merge_consolidated(&mut self, value: ConsolidatedFileObservation) {
-        self.source_read_count += value.source_read_count;
-        self.observation_sequence = self.observation_sequence.max(value.source_read_count);
-        for signature in value.unique_read_signatures {
-            if !self.unique_read_signatures.contains(&signature) {
-                self.unique_read_signatures.push(signature);
-            }
-        }
-        self.reported_ranges.extend(value.requested_ranges);
-        self.observed_ranges
-            .extend(value.historically_observed_ranges);
-        self.note_total_lines(value.total_lines);
-        for segment in value.segments {
-            let lines = segment.content.split('\n').collect::<Vec<_>>();
-            let available = segment
-                .line_end
-                .saturating_sub(segment.line_start)
-                .saturating_add(1)
-                .min(lines.len());
-            for (offset, content) in lines.into_iter().take(available).enumerate() {
-                let complete = segment.last_line_complete || offset + 1 < available;
-                self.merge_line(
-                    segment.line_start + offset,
-                    content.to_string(),
-                    complete,
-                    segment.last_observed_sequence,
-                );
-            }
-        }
-    }
-
-    fn note_total_lines(&mut self, total_lines: usize) {
-        if let Some(previous) = self.total_lines
-            && previous != total_lines
-        {
-            self.conflict = true;
-        }
-        self.total_lines = Some(total_lines);
-    }
-
-    fn merge_line(
-        &mut self,
-        line_number: usize,
-        content: String,
-        complete: bool,
-        observation_sequence: usize,
-    ) {
-        match self.lines.get(&line_number) {
-            None => {
-                self.lines
-                    .insert(line_number, (content, complete, observation_sequence));
-            }
-            Some((previous, previous_complete, _)) if previous == &content => {
-                self.lines.insert(
-                    line_number,
-                    (
-                        content,
-                        complete || *previous_complete,
-                        observation_sequence,
-                    ),
-                );
-            }
-            Some((previous, true, _)) if !complete && previous.starts_with(&content) => {
-                self.lines
-                    .insert(line_number, (previous.clone(), true, observation_sequence));
-            }
-            Some((previous, false, _)) if complete && content.starts_with(previous) => {
-                self.lines
-                    .insert(line_number, (content, true, observation_sequence));
-            }
-            Some(_) => self.conflict = true,
-        }
-    }
-
-    fn finish(
-        mut self,
-        path: String,
-        epoch: usize,
-        context_window_tokens: usize,
-    ) -> ConsolidatedFileObservation {
-        self.unique_read_signatures.sort();
-        self.unique_read_signatures.dedup();
-        let continuation_read = self.unique_read_signatures.len() > 1;
-        let content_budget_chars = file_observation_content_budget(context_window_tokens);
-        let total_lines = self.total_lines.unwrap_or_default();
-        let line_number_width = file_observation_line_number_width(total_lines);
-        let requested_ranges = merge_file_observation_ranges(self.reported_ranges);
-        let historically_observed_ranges = merge_file_observation_ranges(self.observed_ranges);
-        let retained_lines = bounded_file_observation_lines(
-            &self.lines,
-            content_budget_chars,
-            continuation_read,
-            line_number_width,
-        );
-        let retained_ranges = merge_file_observation_ranges(
-            retained_lines
-                .keys()
-                .map(|line| FileObservationRange {
-                    line_start: *line,
-                    line_end: *line,
-                })
-                .collect(),
-        );
-        let complete_retained_ranges = merge_file_observation_ranges(
-            retained_lines
-                .iter()
-                .filter_map(|(line, (_, complete, _))| {
-                    complete.then_some(FileObservationRange {
-                        line_start: *line,
-                        line_end: *line,
-                    })
-                })
-                .collect(),
-        );
-        let full_file_range = (total_lines > 0).then_some(FileObservationRange {
-            line_start: 1,
-            line_end: total_lines,
-        });
-        let missing_ranges = subtract_file_observation_ranges(
-            full_file_range
-                .as_ref()
-                .map(std::slice::from_ref)
-                .unwrap_or(&historically_observed_ranges),
-            &complete_retained_ranges,
-        );
-        let content_status = if total_lines > 0 && missing_ranges.is_empty() {
-            "complete"
-        } else {
-            "partial"
-        };
-        let segments = file_observation_segments(&retained_lines);
-        ConsolidatedFileObservation {
-            schema_version: "file_observation.v3".to_string(),
-            path,
-            epoch,
-            source_read_count: self.source_read_count,
-            unique_read_signatures: self.unique_read_signatures,
-            requested_ranges,
-            historically_observed_ranges,
-            retained_ranges,
-            content_status: content_status.to_string(),
-            missing_ranges,
-            content_budget_chars,
-            total_lines,
-            segments,
-        }
-    }
-}
-
-fn file_observation_content_budget(context_window_tokens: usize) -> usize {
-    context_window_tokens.clamp(
-        FILE_OBSERVATION_CONTENT_MIN_CHARS,
-        FILE_OBSERVATION_CONTENT_MAX_CHARS,
-    )
-}
-
-fn file_observation_line_number_width(total_lines: usize) -> usize {
-    total_lines.max(1).to_string().len()
-}
-
-fn merge_file_observation_ranges(
-    mut ranges: Vec<FileObservationRange>,
-) -> Vec<FileObservationRange> {
-    ranges.sort_by_key(|range| (range.line_start, range.line_end));
-    let mut merged: Vec<FileObservationRange> = Vec::new();
-    for range in ranges {
-        if let Some(previous) = merged.last_mut()
-            && range.line_start <= previous.line_end.saturating_add(1)
-        {
-            previous.line_end = previous.line_end.max(range.line_end);
-            continue;
-        }
-        merged.push(range);
-    }
-    merged
-}
-
-fn subtract_file_observation_ranges(
-    observed: &[FileObservationRange],
-    retained: &[FileObservationRange],
-) -> Vec<FileObservationRange> {
-    let retained_lines = retained
-        .iter()
-        .flat_map(|range| range.line_start..=range.line_end)
-        .collect::<std::collections::BTreeSet<_>>();
-    merge_file_observation_ranges(
-        observed
-            .iter()
-            .flat_map(|range| range.line_start..=range.line_end)
-            .filter(|line| !retained_lines.contains(line))
-            .map(|line| FileObservationRange {
-                line_start: line,
-                line_end: line,
-            })
-            .collect(),
-    )
-}
-
-fn bounded_file_observation_lines(
-    lines: &BTreeMap<usize, (String, bool, usize)>,
-    max_chars: usize,
-    prefer_recent: bool,
-    line_number_width: usize,
-) -> BTreeMap<usize, (String, bool, usize)> {
-    let content_chars = lines
-        .values()
-        .map(|(content, _, _)| {
-            content
-                .len()
-                .saturating_add(line_number_width)
-                .saturating_add(2)
-        })
-        .sum::<usize>();
-    if content_chars <= max_chars {
-        return lines.clone();
-    }
-    let mut candidates = lines.iter().collect::<Vec<_>>();
-    if prefer_recent {
-        candidates.sort_by_key(|(line, (_, _, sequence))| (std::cmp::Reverse(*sequence), **line));
-    }
-    let mut retained = BTreeMap::new();
-    let mut retained_chars = 0usize;
-    for (line, (content, complete, sequence)) in candidates {
-        let line_chars = content
-            .len()
-            .saturating_add(line_number_width)
-            .saturating_add(2);
-        if retained_chars.saturating_add(line_chars) > max_chars {
-            break;
-        }
-        retained.insert(*line, (content.clone(), *complete, *sequence));
-        retained_chars += line_chars;
-    }
-    retained
-}
-
-fn file_observation_segments(
-    lines: &BTreeMap<usize, (String, bool, usize)>,
-) -> Vec<FileObservationSegment> {
-    let mut segments = Vec::new();
-    let mut current_start = None;
-    let mut current_end = 0;
-    let mut current_lines = Vec::new();
-    let mut last_complete = true;
-    let mut current_sequence = 0;
-    for (line_number, (content, complete, sequence)) in lines {
-        if current_start.is_some() && *line_number != current_end + 1 {
-            segments.push(FileObservationSegment {
-                line_start: current_start.unwrap_or_default(),
-                line_end: current_end,
-                content: current_lines.join("\n"),
-                last_line_complete: last_complete,
-                last_observed_sequence: current_sequence,
-            });
-            current_start = None;
-            current_lines.clear();
-            current_sequence = 0;
-        }
-        current_start.get_or_insert(*line_number);
-        current_end = *line_number;
-        current_lines.push(content.clone());
-        last_complete = *complete;
-        current_sequence = current_sequence.max(*sequence);
-    }
-    if let Some(line_start) = current_start {
-        segments.push(FileObservationSegment {
-            line_start,
-            line_end: current_end,
-            content: current_lines.join("\n"),
-            last_line_complete: last_complete,
-            last_observed_sequence: current_sequence,
-        });
-    }
-    segments
-}
-
-fn consolidated_file_observation_messages(
-    observations: &[ConsolidatedFileObservation],
-) -> (LlmMessage, Vec<LlmMessage>) {
-    let calls = observations
-        .iter()
-        .map(|observation| {
-            let digest = short_digest(&format!(
-                "{}:{}:{:?}",
-                observation.path, observation.epoch, observation.unique_read_signatures
-            ));
-            let mut arguments = std::collections::HashMap::new();
-            arguments.insert("path".to_string(), serde_json::json!(observation.path));
-            LlmToolCall {
-                id: Some(format!("{FILE_OBSERVATION_CALL_ID_PREFIX}{digest}")),
-                name: "read_file".to_string(),
-                arguments,
-            }
-        })
-        .collect::<Vec<_>>();
-    let assistant = LlmMessage {
-        role: MessageRole::Assistant,
-        content: Some(
-            "Consolidated prior read_file results for unchanged files in this epoch.".to_string(),
-        ),
-        tool_calls: Some(calls.clone()),
-        image_paths: None,
-        reasoning_content: None,
-        native_items: None,
-    };
-    let tools = calls
-        .into_iter()
-        .zip(observations)
-        .map(|(call, observation)| LlmMessage {
-            role: MessageRole::Tool,
-            content: Some(render_consolidated_file_observation(observation)),
-            tool_calls: Some(vec![call]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        })
-        .collect();
-    (assistant, tools)
-}
-
-fn render_consolidated_file_observation(observation: &ConsolidatedFileObservation) -> String {
-    let line_number_width = file_observation_line_number_width(observation.total_lines);
-    let metadata = ConsolidatedFileObservationMetadata {
-        schema_version: observation.schema_version.clone(),
-        path: observation.path.clone(),
-        epoch: observation.epoch,
-        source_read_count: observation.source_read_count,
-        unique_read_signatures: observation.unique_read_signatures.clone(),
-        requested_ranges: observation.requested_ranges.clone(),
-        historically_observed_ranges: observation.historically_observed_ranges.clone(),
-        retained_ranges: observation.retained_ranges.clone(),
-        content_status: observation.content_status.clone(),
-        missing_ranges: observation.missing_ranges.clone(),
-        content_budget_chars: observation.content_budget_chars,
-        total_lines: observation.total_lines,
-        line_number_width,
-        segments: observation
-            .segments
-            .iter()
-            .map(|segment| FileObservationSegmentMetadata {
-                line_start: segment.line_start,
-                line_end: segment.line_end,
-                last_line_complete: segment.last_line_complete,
-                last_observed_sequence: segment.last_observed_sequence,
-            })
-            .collect(),
-    };
-    let mut rendered = format!(
-        "{FILE_OBSERVATION_PREFIX}\n\
-         {FILE_OBSERVATION_METADATA_PREFIX}{}\n\
-         File: {}\n\
-         Mutation epoch: {}\n\
-         Status: {}\n\
-         Retained ranges: {}\n\
-         Missing ranges: {}\n\
-         Line format: <absolute line>|<file content>; the prefix is display metadata, not file content.\n\
-         {FILE_OBSERVATION_CONTENT_START}\n",
-        serde_json::to_string(&metadata).unwrap_or_default(),
-        observation.path,
-        observation.epoch,
-        observation.content_status,
-        render_file_observation_ranges(&observation.retained_ranges),
-        render_file_observation_ranges(&observation.missing_ranges),
-    );
-    for segment in &observation.segments {
-        for (offset, content) in segment.content.split('\n').enumerate() {
-            let line_number = segment.line_start + offset;
-            rendered.push_str(&format!("{line_number:>line_number_width$}|{content}\n"));
-        }
-    }
-    rendered.push_str(FILE_OBSERVATION_CONTENT_END);
-    rendered
-}
-
-fn render_file_observation_ranges(ranges: &[FileObservationRange]) -> String {
-    if ranges.is_empty() {
-        return "none".to_string();
-    }
-    ranges
-        .iter()
-        .map(|range| {
-            if range.line_start == range.line_end {
-                range.line_start.to_string()
-            } else {
-                format!("{}-{}", range.line_start, range.line_end)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn short_observation_signature(
-    path: &str,
-    line_start: usize,
-    line_end: usize,
-    total_lines: usize,
-    truncated_by_bytes: bool,
-    content: &str,
-) -> String {
-    short_digest(&format!(
-        "{path}\0{line_start}\0{line_end}\0{total_lines}\0{truncated_by_bytes}\0{content}"
-    ))
-}
-
-fn short_digest(value: &str) -> String {
-    let digest = Sha256::digest(value.as_bytes());
-    digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn compact_retained_tool_results(
-    messages: &mut [LlmMessage],
-    tools: &[Box<dyn LlmTool>],
-    trace: &TraceRecorder,
-    turn: usize,
-    llm_call_depth: usize,
-    transcript_policy: TranscriptPolicy,
-    context_window_tokens: Option<usize>,
-) -> Result<()> {
-    let retained_tool_indices = messages
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| (message.role == MessageRole::Tool).then_some(index))
-        .collect::<Vec<_>>();
-    let latest_failed_validation_index =
-        latest_failed_validation_tool_index(messages, &retained_tool_indices);
-    let effective = effective_tool_result_compaction(
-        transcript_policy,
-        messages,
-        tools,
-        context_window_tokens,
-        latest_failed_validation_index,
-    );
-    let compaction = effective.compaction;
-    if !compaction.enabled {
-        return Ok(());
-    }
-    if effective.repair_handoff_active {
-        trace.event(
-            "llm.context_assembly.validation_repair_handoff",
-            serde_json::json!({
-                "turn": turn,
-                "llm_call_depth": llm_call_depth,
-                "transcript_policy": transcript_policy,
-                "effective_assembly_policy": "append_validation_repair_packet",
-                "estimated_tokens_before_compaction": effective.estimated_tokens_before_compaction,
-                "utilization_before_compaction": effective.utilization_before_compaction,
-                "pressure_band_before_compaction": effective.pressure_band_before_compaction,
-                "latest_failed_validation_index": latest_failed_validation_index,
-                "raw_recent_tool_results_retained": compaction.raw_recent_count,
-                "max_raw_tool_result_chars": compaction.max_raw_tool_result_chars,
-            }),
-        )?;
-    }
-    let latest_failed_validation_index = compaction
-        .preserve_latest_failed_validation
-        .then_some(latest_failed_validation_index)
-        .flatten();
-    let retain_raw_from = retained_tool_indices
-        .len()
-        .saturating_sub(compaction.raw_recent_count);
-
-    for (ordinal, message_index) in retained_tool_indices.into_iter().enumerate() {
-        if ordinal >= retain_raw_from {
-            continue;
-        }
-        if Some(message_index) == latest_failed_validation_index {
-            continue;
-        }
-        let message = &mut messages[message_index];
-        let Some(content) = message.content.as_ref() else {
-            continue;
-        };
-        if content.len() <= compaction.max_raw_tool_result_chars
-            || content.starts_with(TOOL_RESULT_SUMMARY_PREFIX)
-            || content.starts_with(FILE_OBSERVATION_PREFIX)
-        {
-            continue;
-        }
-
-        let original_chars = content.len();
-        let original_estimated_tokens = estimate_tokens(original_chars);
-        let tool_name = message
-            .tool_calls
-            .as_ref()
-            .and_then(|calls| calls.first())
-            .map(|call| call.name.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-        let preview = limit_preview(content, 1_200);
-        let summary = format!(
-            "{TOOL_RESULT_SUMMARY_PREFIX}\n\
-             Tool result summary retained in prompt to reduce context pressure.\n\
-             Tool: {tool_name}\n\
-             Original chars: {original_chars}\n\
-             Original estimated tokens: {original_estimated_tokens}\n\
-             Raw result remains available in earlier trace tool events.\n\
-             Preview:\n{preview}"
-        );
-        let retained_chars = summary.len();
-        message.content = Some(summary);
-        trace.event(
-            "llm.context_assembly.tool_result_compacted",
-            serde_json::json!({
-                "turn": turn,
-                "llm_call_depth": llm_call_depth,
-                "message_index": message_index,
-                "tool_name": tool_name,
-                "original_chars": original_chars,
-                "original_estimated_tokens": original_estimated_tokens,
-                "retained_chars": retained_chars,
-                "retained_estimated_tokens": estimate_tokens(retained_chars),
-                "transcript_policy": transcript_policy,
-                "effective_repair_handoff": effective.repair_handoff_active,
-                "raw_recent_tool_results_retained": compaction.raw_recent_count,
-                "max_raw_tool_result_chars": compaction.max_raw_tool_result_chars,
-                "preserved_latest_failed_validation_index": latest_failed_validation_index,
-            }),
-        )?;
-    }
-
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy)]
-struct EffectiveToolResultCompaction {
-    compaction: ToolResultCompaction,
-    repair_handoff_active: bool,
-    estimated_tokens_before_compaction: usize,
-    utilization_before_compaction: Option<f64>,
-    pressure_band_before_compaction: &'static str,
-}
-
-fn effective_tool_result_compaction(
-    transcript_policy: TranscriptPolicy,
-    messages: &[LlmMessage],
-    tools: &[Box<dyn LlmTool>],
-    context_window_tokens: Option<usize>,
-    latest_failed_validation_index: Option<usize>,
-) -> EffectiveToolResultCompaction {
-    let estimated_tokens_before_compaction = estimate_prompt_tokens(messages, tools);
-    let utilization_before_compaction = context_window_tokens
-        .filter(|tokens| *tokens > 0)
-        .map(|tokens| estimated_tokens_before_compaction as f64 / tokens as f64);
-    let pressure_band_before_compaction = pressure_band(utilization_before_compaction);
-    let repair_handoff_active = transcript_policy == TranscriptPolicy::SummarizedRepairHandoff
-        && latest_failed_validation_index.is_some()
-        && pressure_band_before_compaction == "red";
-    let compaction = if repair_handoff_active {
-        ToolResultCompaction {
-            enabled: true,
-            raw_recent_count: REPAIR_HANDOFF_RAW_TOOL_RESULT_RECENT_COUNT,
-            max_raw_tool_result_chars: REPAIR_HANDOFF_RAW_TOOL_RESULT_MAX_CHARS,
-            preserve_latest_failed_validation: true,
-        }
-    } else {
-        transcript_policy.compaction()
-    };
-
-    EffectiveToolResultCompaction {
-        compaction,
-        repair_handoff_active,
-        estimated_tokens_before_compaction,
-        utilization_before_compaction,
-        pressure_band_before_compaction,
-    }
-}
-
-fn latest_failed_validation_tool_index(
-    messages: &[LlmMessage],
-    retained_tool_indices: &[usize],
-) -> Option<usize> {
-    retained_tool_indices.iter().rev().copied().find(|index| {
-        messages[*index]
-            .content
-            .as_deref()
-            .is_some_and(is_failed_validation_tool_result)
-    })
-}
-
-fn is_failed_validation_tool_result(content: &str) -> bool {
-    content.contains("\"validation_probe\":true")
-        && content.contains("\"success\":false")
-        && content.contains("\"repair_required\"")
-}
-
-/// The interval between checks of a quiet stream, given the value of
-/// `HARNESS_PROGRESS_STATUS_INTERVAL_SECONDS`.
-fn progress_status_interval(configured: Option<&std::ffi::OsStr>) -> Duration {
-    configured
-        .and_then(|value| value.to_str()?.parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs)
-        .unwrap_or_else(|| Duration::from_secs(DEFAULT_PROGRESS_STATUS_INTERVAL_SECONDS))
-}
-
-async fn sample_runner_activity(
-    commands: &dyn ProjectCommands,
-    provider: Provider,
-) -> RunnerActivitySample {
-    let mut sample = RunnerActivitySample {
-        source: format!("{} process", provider.as_str()),
-        process_active: sample_process_active(commands, provider).await,
-        model_loaded: None,
-        accelerator_resident: None,
-        accelerator_label: None,
-        gpu_utilization_percent: None,
-        raw_summary: None,
-        error: None,
-    };
-    if sample.gpu_utilization_percent.is_none() {
-        if let Some(utilization) = sample_nvidia_gpu_utilization(commands).await {
-            sample.source.push_str("+nvidia-smi");
-            sample.gpu_utilization_percent = Some(utilization);
-        } else if let Some(utilization) = sample_rocm_gpu_utilization(commands).await {
-            sample.source.push_str("+rocm-smi");
-            sample.gpu_utilization_percent = Some(utilization);
-        } else if let Some(utilization) = sample_macmon_gpu_utilization(commands).await {
-            sample.source.push_str("+macmon");
-            sample.gpu_utilization_percent = Some(utilization);
-        } else if let Some(utilization) = sample_powermetrics_gpu_utilization(commands).await {
-            sample.source.push_str("+powermetrics");
-            sample.gpu_utilization_percent = Some(utilization);
-        }
-    }
-    sample
-}
-
-async fn sample_process_active(commands: &dyn ProjectCommands, provider: Provider) -> Option<bool> {
-    command_output(
-        commands,
-        "pgrep",
-        &[
-            "-fl",
-            match provider {
-                Provider::Omlx => "omlx",
-                Provider::Ollama => "ollama runner",
-                Provider::Vllm => "vllm",
-                Provider::Lmstudio => "LM Studio|lmstudio|llmster",
-            },
-        ],
-    )
-    .await
-    .ok()
-    .map(|output| !output.trim().is_empty())
-}
-
-async fn sample_nvidia_gpu_utilization(commands: &dyn ProjectCommands) -> Option<f64> {
-    command_output(
-        commands,
-        "nvidia-smi",
-        &[
-            "--query-gpu=utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ],
-    )
-    .await
-    .ok()
-    .and_then(|output| parse_max_number(&output))
-}
-
-async fn sample_rocm_gpu_utilization(commands: &dyn ProjectCommands) -> Option<f64> {
-    command_output(commands, "rocm-smi", &["--showuse"])
-        .await
-        .ok()
-        .and_then(|output| parse_first_percent_for_keyword(&output, "GPU"))
-}
-
-async fn sample_macmon_gpu_utilization(commands: &dyn ProjectCommands) -> Option<f64> {
-    if std::env::consts::OS != "macos" {
-        return None;
-    }
-    command_output_with_timeout(
-        commands,
-        "macmon",
-        &["pipe", "-s", "1"],
-        MACMON_SAMPLE_TIMEOUT_SECONDS,
-    )
-    .await
-    .ok()
-    .and_then(|output| parse_macmon_gpu_utilization(&output))
-}
-
-async fn sample_powermetrics_gpu_utilization(commands: &dyn ProjectCommands) -> Option<f64> {
-    if std::env::consts::OS != "macos"
-        || command_output(commands, "id", &["-u"]).await.ok()?.trim() != "0"
-    {
-        return None;
-    }
-    command_output(
-        commands,
-        "powermetrics",
-        &["--samplers", "gpu_power", "-n", "1", "-i", "1000"],
-    )
-    .await
-    .ok()
-    .and_then(|output| parse_first_percent_for_keyword(&output, "GPU"))
-}
-
-async fn command_output(
-    commands: &dyn ProjectCommands,
-    program: &str,
-    args: &[&str],
-) -> std::result::Result<String, String> {
-    command_output_with_timeout(commands, program, args, RUNNER_SAMPLE_TIMEOUT_SECONDS).await
-}
-
-async fn command_output_with_timeout(
-    commands: &dyn ProjectCommands,
-    program: &str,
-    args: &[&str],
-    timeout_seconds: u64,
-) -> std::result::Result<String, String> {
-    let running = commands.run(CommandRequest::new(program, args));
-    match tokio::time::timeout(Duration::from_secs(timeout_seconds), running).await {
-        Ok(Ok(output)) if output.status.success() => {
-            Ok(String::from_utf8_lossy(&output.stdout).to_string())
-        }
-        Ok(Ok(output)) => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
-        Ok(Err(error)) => Err(error.into_io().to_string()),
-        Err(_) => Err(format!("{program} timed out after {timeout_seconds}s")),
-    }
-}
-
-fn parse_first_percent_for_keyword(output: &str, keyword: &str) -> Option<f64> {
-    output
-        .lines()
-        .filter(|line| {
-            line.to_ascii_uppercase()
-                .contains(&keyword.to_ascii_uppercase())
-        })
-        .find_map(parse_percent_from_line)
-}
-
-fn parse_percent_from_line(line: &str) -> Option<f64> {
-    line.split(|character: char| {
-        character.is_whitespace() || matches!(character, ':' | ',' | '(' | ')')
-    })
-    .find_map(|token| token.strip_suffix('%').unwrap_or(token).parse::<f64>().ok())
-}
-
-fn parse_max_number(output: &str) -> Option<f64> {
-    output
-        .split(|character: char| {
-            character.is_whitespace() || matches!(character, '%' | ',' | ':' | '(' | ')')
-        })
-        .filter_map(|token| token.parse::<f64>().ok())
-        .max_by(f64::total_cmp)
-}
-
-fn parse_macmon_gpu_utilization(output: &str) -> Option<f64> {
-    output
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|sample| {
-            let raw = sample
-                .get("gpu_usage")
-                .and_then(|value| value.as_array())
-                .and_then(|values| values.get(1))
-                .and_then(|value| value.as_f64())
-                .or_else(|| sample.get("gpu_usage_pct").and_then(|value| value.as_f64()))?;
-            normalize_utilization_percent(raw)
-        })
-}
-
-fn normalize_utilization_percent(value: f64) -> Option<f64> {
-    if !value.is_finite() || value < 0.0 {
-        return None;
-    }
-    if value <= 1.0 {
-        Some(value * 100.0)
-    } else {
-        Some(value.min(100.0))
-    }
-}
-
-fn throughput_sample<G: LlmGateway + ?Sized>(
-    request: &StreamResponseRequest<'_, G>,
-    call: &ModelCall<'_>,
-    metrics: &StreamMetrics,
-    timestamp: chrono::DateTime<chrono::Utc>,
-) -> Option<ThroughputSample> {
-    Some(ThroughputSample {
-        timestamp,
-        model: request.model.to_string(),
-        provider: metrics.provider.clone(),
-        host_signature: host_signature(),
-        context_band: call.pressure_band.to_string(),
-        packet_type: request.packet_type.to_string(),
-        expected_output_tokens: request.limits.expected_output_tokens,
-        turn: request.turn,
-        llm_call_depth: call.depth,
-        prompt_eval_count: metrics.prompt_eval_count,
-        prompt_eval_duration_ns: metrics.prompt_eval_duration_ns,
-        eval_count: metrics.eval_count?,
-        eval_duration_ns: metrics.eval_duration_ns?,
-        tokens_per_second: metrics.tokens_per_second?,
-    })
-}
-
-fn append_throughput_sample(
-    files: &dyn ProjectFiles,
-    path: &Path,
-    sample: &ThroughputSample,
-) -> Result<()> {
-    let mut line = serde_json::to_vec(sample)?;
-    line.push(b'\n');
-    files
-        .append(path, &line)
-        .with_context(|| format!("opening throughput registry {}", path.display()))
-}
-
-fn read_throughput_samples(files: &dyn ProjectFiles, path: &Path) -> Vec<ThroughputSample> {
-    files
-        .read_to_string(path)
-        .map(|content| parse_throughput_samples(&content))
-        .unwrap_or_default()
-}
-
-/// The samples in registry text, skipping lines that do not parse.
-fn parse_throughput_samples(content: &str) -> Vec<ThroughputSample> {
-    content
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
-}
-
-fn matching_throughput_samples(
-    samples: Vec<ThroughputSample>,
-    provider: Provider,
-    model: &str,
-    context_band: &str,
-    host_signature: &str,
-) -> Vec<ThroughputSample> {
-    samples
-        .into_iter()
-        .filter(|sample| {
-            sample.model == model
-                && sample.provider == provider.as_str()
-                && sample.host_signature == host_signature
-                && sample.context_band == context_band
-        })
-        .collect()
-}
-
-fn percentile(mut values: Vec<f64>, quantile: f64) -> Option<f64> {
-    values.retain(|value| value.is_finite() && *value > 0.0);
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_by(|left, right| left.total_cmp(right));
-    let index = ((values.len() - 1) as f64 * quantile.clamp(0.0, 1.0)).floor() as usize;
-    values.get(index).copied()
-}
-
-fn host_signature() -> String {
-    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
-}
-
-fn component_ledger(index: usize, message: &LlmMessage) -> ContextComponentLedger {
-    let content_chars = message.content.as_deref().unwrap_or_default().len();
-    let tool_call_chars = message
-        .tool_calls
-        .as_ref()
-        .map(|calls| serde_json::to_string(calls).unwrap_or_default().len())
-        .unwrap_or_default();
-    let tool_names = message
-        .tool_calls
-        .as_ref()
-        .map(|calls| calls.iter().map(|call| call.name.clone()).collect())
-        .unwrap_or_default();
-    let reasoning_chars = message
-        .reasoning_content
-        .as_deref()
-        .unwrap_or_default()
-        .len();
-    let total_chars = content_chars + reasoning_chars + tool_call_chars;
-    ContextComponentLedger {
-        index,
-        role: role_label(message.role).to_string(),
-        inclusion_reason: inclusion_reason(index, message),
-        content_chars,
-        reasoning_chars,
-        tool_call_chars,
-        total_chars,
-        estimated_tokens: estimate_tokens(total_chars),
-        tool_call_count: message
-            .tool_calls
-            .as_ref()
-            .map(Vec::len)
-            .unwrap_or_default(),
-        tool_names,
-    }
-}
-
-fn inclusion_reason(index: usize, message: &LlmMessage) -> &'static str {
-    match message.role {
-        MessageRole::System => "base_system_prompt",
-        MessageRole::User if index == 1 => "authoritative_initial_context_packet",
-        MessageRole::User => "agent_loop_instruction_or_repair_prompt",
-        MessageRole::Assistant
-            if message
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| !calls.is_empty()) =>
-        {
-            "retained_assistant_tool_request"
-        }
-        MessageRole::Assistant => "retained_assistant_text",
-        MessageRole::Tool
-            if message
-                .content
-                .as_deref()
-                .is_some_and(|content| content.starts_with(TOOL_RESULT_SUMMARY_PREFIX)) =>
-        {
-            "retained_summarized_tool_result"
-        }
-        MessageRole::Tool
-            if message
-                .content
-                .as_deref()
-                .is_some_and(|content| content.starts_with(FILE_OBSERVATION_PREFIX)) =>
-        {
-            "retained_consolidated_file_observation"
-        }
-        MessageRole::Tool => "retained_raw_tool_result",
-    }
-}
-
-fn role_label(role: MessageRole) -> &'static str {
-    match role {
-        MessageRole::System => "system",
-        MessageRole::User => "user",
-        MessageRole::Assistant => "assistant",
-        MessageRole::Tool => "tool",
-    }
-}
-
-pub(crate) fn pressure_band(utilization: Option<f64>) -> &'static str {
-    match utilization {
-        None => "unknown",
-        Some(value) if value < 0.15 => "green",
-        Some(value) if value < 0.25 => "yellow",
-        Some(value) if value < 0.40 => "orange",
-        Some(_) => "red",
-    }
-}
-
-pub(crate) fn message_chars(message: &LlmMessage) -> usize {
-    message.content.as_deref().unwrap_or_default().len()
-        + message
-            .reasoning_content
-            .as_deref()
-            .unwrap_or_default()
-            .len()
-        + message
-            .tool_calls
-            .as_ref()
-            .map(|calls| serde_json::to_string(calls).unwrap_or_default().len())
-            .unwrap_or_default()
-}
-
-fn estimate_prompt_tokens(messages: &[LlmMessage], tools: &[Box<dyn LlmTool>]) -> usize {
-    let message_chars = messages.iter().map(message_chars).sum::<usize>();
-    let tool_descriptor_chars = tools
-        .iter()
-        .map(|tool| {
-            serde_json::to_string(&tool.descriptor())
-                .unwrap_or_default()
-                .len()
-        })
-        .sum::<usize>();
-    estimate_tokens(message_chars + tool_descriptor_chars)
-}
-
-async fn run_tool_call(
-    call: &LlmToolCall,
-    tools: &[Box<dyn LlmTool>],
-    correlation_id: &str,
-) -> ToolCallRunResult {
-    let started = Instant::now();
-    let ctx = ToolRunCtx {
-        correlation_id: Some(correlation_id.to_string()),
-        source: Some("adaptive-agent-harness".to_string()),
-        ..Default::default()
-    };
-    let Some(tool) = tools.iter().find(|tool| tool.matches(&call.name)) else {
-        return ToolCallRunResult {
-            ok: false,
-            content: serde_json::json!({
-                "error": format!("Tool {:?} not found", call.name)
-            })
-            .to_string(),
-            duration_ms: started.elapsed().as_millis(),
-        };
-    };
-
-    match tool.run(&call.arguments, &ctx).await {
-        Ok(value) => ToolCallRunResult {
-            ok: true,
-            content: serde_json::to_string(&value).unwrap_or_else(|error| {
-                serde_json::json!({ "error": error.to_string() }).to_string()
-            }),
-            duration_ms: started.elapsed().as_millis(),
-        },
-        Err(error) => ToolCallRunResult {
-            ok: false,
-            content: serde_json::json!({ "error": error.to_string() }).to_string(),
-            duration_ms: started.elapsed().as_millis(),
-        },
-    }
-}
-
-async fn run_response_atomic_line_mutation_batches(
-    calls: &[LlmToolCall],
-    tools: &[Box<dyn LlmTool>],
-    correlation_id: &str,
-) -> BTreeMap<usize, ToolCallRunResult> {
-    let mut groups = BTreeMap::<String, Vec<(usize, &LlmToolCall)>>::new();
-    for (call_index, call) in calls.iter().enumerate() {
-        let is_line_mutation = matches!(
-            call.name.as_str(),
-            "replace_file_lines" | "insert_file_lines"
-        ) || (call.name == "edit_file"
-            && call
-                .arguments
-                .get("operation")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|operation| {
-                    matches!(
-                        operation,
-                        "create" | "replace" | "insert_before" | "insert_after"
-                    )
-                }));
-        if !is_line_mutation {
-            continue;
-        }
-        let Some(path) = call
-            .arguments
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-        else {
-            continue;
-        };
-        groups
-            .entry(path.to_string())
-            .or_default()
-            .push((call_index, call));
-    }
-
-    let mut results = BTreeMap::new();
-    for (path, group) in groups.into_iter().filter(|(_, group)| group.len() > 1) {
-        let batch_items = group
-            .iter()
-            .map(|(call_index, call)| {
-                serde_json::json!({
-                    "call_index": call_index,
-                    "tool_name": call.name,
-                    "arguments": call.arguments,
-                })
-            })
-            .collect::<Vec<_>>();
-        let synthetic_tool_name = if group.iter().all(|(_, call)| call.name == "edit_file") {
-            "edit_file"
-        } else {
-            "replace_file_lines"
-        };
-        let synthetic = LlmToolCall {
-            id: Some(format!("harness-atomic-line-mutation-{path}")),
-            name: synthetic_tool_name.to_string(),
-            arguments: std::collections::HashMap::from([(
-                "__harness_atomic_batch".to_string(),
-                serde_json::Value::Array(batch_items),
-            )]),
-        };
-        let batch_result = run_tool_call(&synthetic, tools, correlation_id).await;
-        let parsed = batch_result
-            .ok
-            .then(|| serde_json::from_str::<serde_json::Value>(&batch_result.content).ok())
-            .flatten()
-            .and_then(|value| {
-                value
-                    .get("results")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-            });
-        let Some(items) = parsed else {
-            for (call_index, _) in group {
-                results.insert(
-                    call_index,
-                    ToolCallRunResult {
-                        ok: false,
-                        content: serde_json::json!({
-                            "error": "atomic line-mutation batch returned an invalid result",
-                            "batch_error": batch_result.content,
-                        })
-                        .to_string(),
-                        duration_ms: batch_result.duration_ms,
-                    },
-                );
-            }
-            continue;
-        };
-        for item in items {
-            let Some(call_index) = item
-                .get("call_index")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-            else {
-                continue;
-            };
-            let ok = item
-                .get("ok")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let content = item.get("content").cloned().unwrap_or_else(
-                || serde_json::json!({ "error": "atomic line-mutation result omitted content" }),
-            );
-            results.insert(
-                call_index,
-                ToolCallRunResult {
-                    ok,
-                    content: content.to_string(),
-                    duration_ms: batch_result.duration_ms,
-                },
-            );
-        }
-        for (call_index, _) in group {
-            results
-                .entry(call_index)
-                .or_insert_with(|| ToolCallRunResult {
-                    ok: false,
-                    content: serde_json::json!({
-                        "error": "atomic line-mutation batch omitted a call result"
-                    })
-                    .to_string(),
-                    duration_ms: batch_result.duration_ms,
-                });
-        }
-    }
-    results
-}
-
-fn inspection_loop_failure_summary(decision: &InspectionLoopDecision) -> String {
-    format!(
-        "pre-validation inspection loop detected: {} repeated {} times before a source edit or validation probe",
-        decision.signature, decision.repeated_count
-    )
-}
-
-fn action_intent_signal_for_profile(
-    thinking: &str,
-    profile: &dyn crate::profile::DomainProfile,
-) -> bool {
-    let text = thinking.to_ascii_lowercase();
-    let intent = [
-        "let me",
-        "i will",
-        "i'll",
-        "i'm going to",
-        "i am going to",
-        "i should",
-        "i need to",
-        "now i",
-        "next i",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase));
-    let action = [
-        "write",
-        "patch",
-        "edit",
-        "implement",
-        "create",
-        "add ",
-        "call write_file",
-        "use write_file",
-        "call edit_file",
-        "use edit_file",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase))
-        || profile
-            .action_intent_phrases()
-            .iter()
-            .any(|phrase| text.contains(phrase));
-    intent && action
-}
-
-fn push_bounded_buffer(buffer: &mut String, chunk: &str, max_chars: usize) {
-    if max_chars == 0 {
-        buffer.clear();
-        return;
-    }
-    buffer.push_str(chunk);
-    if buffer.len() <= max_chars {
-        return;
-    }
-    let mut start = buffer.len() - max_chars;
-    while !buffer.is_char_boundary(start) {
-        start += 1;
-    }
-    buffer.drain(..start);
-}
-
-fn inspection_signature(call: &LlmToolCall) -> Option<String> {
-    match call.name.as_str() {
-        "read_file" => {
-            let path = call.arguments.get("path")?.as_str()?.trim();
-            let line_start = call
-                .arguments
-                .get("line_start")
-                .and_then(serde_json::Value::as_u64)
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "*".to_string());
-            let line_end = call
-                .arguments
-                .get("line_end")
-                .and_then(serde_json::Value::as_u64)
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "*".to_string());
-            Some(format!("read_file:{path}:{line_start}-{line_end}"))
-        }
-        _ => None,
-    }
-}
-
-fn is_meaningful_source_edit(
-    call: &LlmToolCall,
-    result: &ToolCallRunResult,
-    profile: &dyn crate::profile::DomainProfile,
-) -> bool {
-    if !result.ok {
-        return false;
-    }
-    match call.name.as_str() {
-        "edit_file" => call
-            .arguments
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|path| profile.path_requires_validation_after_write(path)),
-        "patch_file" | "apply_patch" | "apply_change_set" => true,
-        "replace_file_lines" | "insert_file_lines" => call
-            .arguments
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|path| profile.path_requires_validation_after_write(path)),
-        "write_file" => call
-            .arguments
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|path| profile.path_requires_validation_after_write(path)),
-        _ => false,
-    }
-}
-
-fn atomic_line_range_batch_identity(result: &ToolCallRunResult) -> Option<String> {
-    let value = serde_json::from_str::<serde_json::Value>(&result.content).ok()?;
-    let batch = value.get("atomic_batch")?.as_object()?;
-    Some(format!(
-        "{}:{}:{}",
-        batch.get("path")?.as_str()?,
-        batch.get("after_sha256")?.as_str()?,
-        batch.get("mutation_epoch")?.as_u64()?,
-    ))
-}
-
-fn is_validation_probe_result(result: &ToolCallRunResult) -> bool {
-    serde_json::from_str::<serde_json::Value>(&result.content)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("validation_probe")
-                .and_then(serde_json::Value::as_bool)
-        })
-        == Some(true)
-}
-
-fn successful_validation_from_tool_result(
-    result: &ToolCallRunResult,
-    requested_validation_commands: &[String],
-    requested_validation_pending_after_write: bool,
-) -> Option<SuccessfulValidationSnapshot> {
-    if !result.ok {
-        return None;
-    }
-    let value = serde_json::from_str::<serde_json::Value>(&result.content).ok()?;
-    if value
-        .get("validation_probe")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-    {
-        return None;
-    }
-    if value.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
-        return None;
-    }
-    let clears_pending_source_writes = value
-        .get("validation_probe_clears_pending_source_writes")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    if requested_validation_commands.is_empty() && !clears_pending_source_writes {
-        return None;
-    }
-    if !requested_validation_commands.is_empty()
-        && !clears_pending_source_writes
-        && !requested_validation_pending_after_write
-    {
-        return None;
-    }
-    if value
-        .get("shell_mutation_requires_validation")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
-        return None;
-    }
-    let command = value
-        .get("command")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("validation command")
-        .to_string();
-    if !validation_matches_requested_command(&command, requested_validation_commands) {
-        return None;
-    }
-    Some(SuccessfulValidationSnapshot {
-        command,
-        command_family: value
-            .get("command_family")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("validation")
-            .to_string(),
-        status: value
-            .get("status")
-            .and_then(serde_json::Value::as_i64)
-            .and_then(|status| i32::try_from(status).ok()),
-        total_shell_probes: 0,
-        total_write_operations: 0,
-    })
-}
-
-fn limit_preview(content: &str, max_chars: usize) -> String {
-    content.chars().take(max_chars).collect()
-}
-
-fn trace_response_tool_calls(
-    trace: &TraceRecorder,
-    turn: usize,
-    llm_call_depth: usize,
-    tool_calls: &[LlmToolCall],
-) -> Result<()> {
-    for (response_index, call) in tool_calls.iter().enumerate() {
-        let canonical_arguments = call
-            .arguments
-            .iter()
-            .collect::<BTreeMap<&String, &serde_json::Value>>();
-        let arguments_json = serde_json::to_string(&canonical_arguments)?;
-        let arguments_complete =
-            arguments_json.chars().count() <= RESPONSE_TOOL_CALL_ARGUMENT_MAX_CHARS;
-        trace.event(
-            crate::runtime_events::LLM_RESPONSE_TOOL_CALL_NORMALIZED,
-            serde_json::json!({
-                "schema_version": "response_tool_call.v1",
-                "turn": turn,
-                "llm_call_depth": llm_call_depth,
-                "response_index": response_index,
-                "response_tool_call_count": tool_calls.len(),
-                "tool_call_id": &call.id,
-                "tool_name": &call.name,
-                "argument_keys": canonical_arguments.keys().copied().collect::<Vec<_>>(),
-                "arguments_json": arguments_complete.then_some(arguments_json.as_str()),
-                "arguments_preview": limit_preview(
-                    &arguments_json,
-                    RESPONSE_TOOL_CALL_ARGUMENT_MAX_CHARS,
-                ),
-                "arguments_complete": arguments_complete,
-                "arguments_json_chars": arguments_json.chars().count(),
-                "arguments_sha256": sha256_hex(arguments_json.as_bytes()),
-            }),
-        )?;
-        trace.tool_requested(call);
-    }
-    Ok(())
-}
-
-fn context_snapshot(
-    messages: &[LlmMessage],
-    tools: &[Box<dyn LlmTool>],
-    policy: &ToolPolicySnapshot,
-    context_window_tokens: Option<usize>,
-    transcript_policy: TranscriptPolicy,
-) -> serde_json::Value {
-    let message_chars: usize = messages.iter().map(message_chars).sum();
-    let tool_descriptor_chars: usize = tools
-        .iter()
-        .map(|tool| {
-            serde_json::to_string(&tool.descriptor())
-                .unwrap_or_default()
-                .len()
-        })
-        .sum();
-    let outer_chars = message_chars + tool_descriptor_chars;
-    let estimated_tokens = estimate_tokens(outer_chars);
-    let utilization = context_window_tokens
-        .filter(|tokens| *tokens > 0)
-        .map(|tokens| estimated_tokens as f64 / tokens as f64);
-    let inferred_effective_chars = outer_chars;
-    let inferred_effective_tokens = estimate_tokens(inferred_effective_chars);
-    let inferred_effective_utilization = context_window_tokens
-        .filter(|tokens| *tokens > 0)
-        .map(|tokens| inferred_effective_tokens as f64 / tokens as f64);
-
-    serde_json::json!({
-        "message_count": messages.len(),
-        "role_counts": role_counts(messages),
-        "message_chars": message_chars,
-        "tool_descriptor_chars": tool_descriptor_chars,
-        "estimated_total_chars": outer_chars,
-        "approx_chars_per_token": APPROX_CHARS_PER_TOKEN,
-        "estimated_tokens": estimated_tokens,
-        "context_window_tokens": context_window_tokens,
-        "utilization": utilization,
-        "cumulative_tool_result_chars": policy.total_tool_result_chars,
-        "cumulative_tool_result_estimated_tokens": policy.total_tool_result_estimated_tokens,
-        "max_tool_result_chars": policy.max_tool_result_chars,
-        "max_tool_result_estimated_tokens": policy.max_tool_result_estimated_tokens,
-        "max_tool_result_kind": policy.max_tool_result_kind,
-        "tool_result_chars_by_kind": policy.tool_result_chars_by_kind,
-        "transcript_policy": transcript_policy,
-        "assembly_policy": transcript_policy.as_str(),
-        "inferred_effective_chars": inferred_effective_chars,
-        "inferred_effective_tokens": inferred_effective_tokens,
-        "inferred_effective_utilization": inferred_effective_utilization,
-        "note": "estimated_tokens and inferred_effective_tokens estimate retained prompt content. Cumulative tool-result fields track raw evidence observed in traces, not necessarily prompt-retained content after summarization."
-    })
-}
-
-pub(crate) fn estimate_tokens(chars: usize) -> usize {
-    chars.div_ceil(APPROX_CHARS_PER_TOKEN)
-}
-
-fn role_counts(messages: &[LlmMessage]) -> serde_json::Value {
-    let mut system = 0usize;
-    let mut user = 0usize;
-    let mut assistant = 0usize;
-    let mut tool = 0usize;
-    for message in messages {
-        match message.role {
-            MessageRole::System => system += 1,
-            MessageRole::User => user += 1,
-            MessageRole::Assistant => assistant += 1,
-            MessageRole::Tool => tool += 1,
-        }
-    }
-    serde_json::json!({
-        "system": system,
-        "user": user,
-        "assistant": assistant,
-        "tool": tool,
-    })
-}
-
-fn empty_response_prompt(consecutive_empty_responses: usize) -> String {
-    let pressure = if consecutive_empty_responses >= EMPTY_RESPONSE_ESCALATION_TURNS {
-        "Empty-response escalation is active. Your next turn must take exactly one bounded step: \
-         use tools for one concrete missing artifact or one deterministic validation/probe, \
-         reply DONE only if validation has already passed, or reply FAIL with a concrete blocker."
-    } else if consecutive_empty_responses >= 2 {
-        "You have returned multiple empty responses. Narrow the next action to the smallest missing artifact or failing validation signal."
-    } else {
-        "Your previous turn ended without a DONE or FAIL response."
-    };
-    format!(
-        "{pressure}\n\
-         Continue from the current experiment state. Do not repeat state inspection already performed unless necessary. \
-         If required files are missing, write the next missing file now. \
-         Run deterministic validation before replying DONE. Reply FAIL only if blocked."
-    )
-}
-
-fn hidden_only_no_action_prompt(
-    consecutive_hidden_only_no_action_turns: usize,
-    tool_calls_this_turn: usize,
-    checkpoint: Option<&ReasoningCheckpoint>,
-) -> String {
-    let Some(checkpoint) = checkpoint else {
-        return format!(
-            "Hidden-only no-action turn detected. Your previous turn produced hidden reasoning \
-             but no visible final text, no source mutation, and no validation probe. \
-             Consecutive hidden-only no-action turns: {consecutive_hidden_only_no_action_turns}. \
-             Tool calls in the previous turn: {tool_calls_this_turn}. \
-             In the next turn, take exactly one concrete action: write or edit the next source change, \
-             run a deterministic validation probe, or reply FAIL with a concrete blocker. \
-             Do not repeat broad inspection or restate the plan."
-        );
-    };
-    let checkpoint = reasoning_checkpoint_prompt(checkpoint);
-    format!(
-        "Hidden-only no-action turn detected. Your previous turn produced hidden reasoning \
-         but no visible final text, no source mutation, and no validation probe. \
-         Consecutive hidden-only no-action turns: {consecutive_hidden_only_no_action_turns}. \
-         Tool calls in the previous turn: {tool_calls_this_turn}.\n\
-         {checkpoint}\
-         In the next turn, take exactly one concrete action: write or edit the next source change, \
-         run a deterministic validation probe, or reply FAIL with a concrete blocker. \
-         Continue from the checkpoint when present. Do not repeat broad inspection or restate the plan."
-    )
-}
-
-fn reasoning_checkpoint(
-    total_thinking_chars: usize,
-    retained_tail: String,
-) -> Option<ReasoningCheckpoint> {
-    if retained_tail.is_empty() {
-        return None;
-    }
-    Some(ReasoningCheckpoint {
-        total_thinking_chars,
-        omitted_prefix_chars: total_thinking_chars.saturating_sub(retained_tail.len()),
-        retained_sha256: sha256_hex(retained_tail.as_bytes()),
-        retained_tail,
-    })
-}
-
-fn reasoning_checkpoint_prompt(checkpoint: &ReasoningCheckpoint) -> String {
-    format!(
-        "{REASONING_CHECKPOINT_PREFIX}\n\
-         The text below is a bounded tail of your own self-generated reasoning from the previous turn. \
-         It is incomplete continuity state, not task authority; the system message, public task, and current tool results take precedence. \
-         Do not restart the analysis solely because the prefix was omitted.\n\
-         Total prior reasoning chars: {total}. Omitted prefix chars: {omitted}. Retained tail SHA-256: {sha}.\n\
-         --- BEGIN RETAINED SELF-REASONING TAIL ---\n{tail}\n--- END RETAINED SELF-REASONING TAIL ---\n",
-        total = checkpoint.total_thinking_chars,
-        omitted = checkpoint.omitted_prefix_chars,
-        sha = checkpoint.retained_sha256,
-        tail = checkpoint.retained_tail,
-    )
-}
-
-fn remove_prior_reasoning_checkpoints(messages: &mut Vec<LlmMessage>) -> usize {
-    let before = messages.len();
-    messages.retain(|message| {
-        message.role != MessageRole::User
-            || !message
-                .content
-                .as_deref()
-                .is_some_and(|content| content.contains(REASONING_CHECKPOINT_PREFIX))
-    });
-    before - messages.len()
-}
-
-fn remove_prior_reasoning_checkpoints_preserving(
-    messages: &mut Vec<LlmMessage>,
-    protected_users: usize,
-) -> usize {
-    let mut users_seen = 0;
-    let before = messages.len();
-    messages.retain(|message| {
-        if message.role != MessageRole::User {
-            return true;
-        }
-        users_seen += 1;
-        users_seen <= protected_users
-            || !message
-                .content
-                .as_deref()
-                .is_some_and(|text| text.contains(REASONING_CHECKPOINT_PREFIX))
-    });
-    before - messages.len()
-}
-
-fn action_boundary_interrupt_prompt(decision: &ActionBoundaryNoActionDecision) -> String {
-    action_boundary_interrupt_prompt_text(
-        &decision.interrupt,
-        decision.consecutive_no_action_turns,
-        decision.escalation_required,
-        decision.validation_required_after_turn,
-    )
-}
-
-fn action_boundary_interrupt_prompt_for_interrupt(interrupt: &ActionBoundaryInterrupt) -> String {
-    action_boundary_interrupt_prompt_text(interrupt, 1, false, false)
-}
-
-fn action_boundary_interrupt_prompt_text(
-    interrupt: &ActionBoundaryInterrupt,
-    consecutive_no_action_turns: usize,
-    escalation_required: bool,
-    validation_required_after_turn: bool,
-) -> String {
-    let required_action = if validation_required_after_turn {
-        "The workspace has unvalidated source changes. Your next turn must run exactly one fresh deterministic validation or diagnostic probe, or reply FAIL with a concrete blocker. Do not write again before observing that feedback."
-    } else {
-        "Your next turn must take exactly one concrete action: write or edit the next source change, run one deterministic validation or diagnostic probe, or reply FAIL with a concrete blocker."
-    };
-    let pressure = if escalation_required {
-        format!(
-            "Action-boundary escalation is active after {consecutive_no_action_turns} consecutive interrupted action-intent turns without the required source progress or validation probe."
-        )
-    } else {
-        format!(
-            "Action-boundary no-action count: {consecutive_no_action_turns} consecutive interrupted action-intent turn(s) without the required source progress or validation probe."
-        )
-    };
-    format!(
-        "{pressure}\n\
-         Action-boundary interrupt fired. Your hidden reasoning repeatedly stated intent to act, \
-         but no assistant-visible content, completed tool call, source edit, validation probe, \
-         or FAIL crossed the stream boundary.\n\
-         Estimated hidden-thinking tokens in the interrupted call: {tokens}. \
-         Action-intent hits: {hits} of required {hit_limit}. \
-         Latest preview: {preview}\n\
-         {required_action} \
-         Do not restate the plan. Do not repeat broad inspection.",
-        tokens = interrupt.call_thinking_estimated_tokens,
-        hits = interrupt.action_intent_hits,
-        hit_limit = interrupt.hit_limit,
-        preview = interrupt.latest_preview,
-    )
-}
-
-fn validation_repair_prompt_for_profile(
-    repair: &ValidationRepairSnapshot,
-    profile: &dyn crate::profile::DomainProfile,
-) -> String {
-    let failure_details = repair_detail_text(repair);
-    format!(
-        "Validation repair action contract is active.\n\
-         Failing command: {command}\n\
-         Failure text: {failure_text}\n\
-         Failure details:\n{failure_details}\n\
-         Command family failure count: {command_count}\n\
-         Failure-summary repeat count: {summary_count}\n\
-         Your next turn must take exactly one targeted repair action based on the listed failure details: \
-         apply one focused source edit with edit_file, run one deterministic diagnostic probe that narrows those exact details, \
-         or reply FAIL with a concrete blocker. \
-         Do not emit a text-only repair plan. Do not repeat broad inspection. \
-         {repair_ladder_suffix}",
-        command = repair.command,
-        failure_text = repair.failure_text,
-        failure_details = failure_details,
-        command_count = repair.repeated_command_family_count,
-        summary_count = repair.repeated_failure_summary_count,
-        repair_ladder_suffix = profile.repair_ladder_suffix(),
-    )
-}
-
-fn validation_repair_action_only_prompt(
-    repair: &ValidationRepairSnapshot,
-    profile: &dyn crate::profile::DomainProfile,
-) -> String {
-    let failure_details = repair_detail_text(repair);
-    format!(
-        "Action-only validation repair is active. The bounded diagnosis request ended without an action, and its hidden reasoning is not retained in this request.\n\
-         Failing command: {command}\n\
-         Failure text: {failure_text}\n\
-         Failure details:\n{failure_details}\n\
-         Do not restart analysis or emit a repair plan. Take exactly one action now: apply one focused source edit with edit_file, run one deterministic diagnostic probe that narrows these exact details, or reply FAIL with a concrete blocker.\n\
-         {repair_ladder_suffix}",
-        command = repair.command,
-        failure_text = repair.failure_text,
-        failure_details = failure_details,
-        repair_ladder_suffix = profile.repair_ladder_suffix(),
-    )
-}
-
-fn validation_repair_no_action_prompt(decision: &RepairNoActionDecision) -> String {
-    let repair = &decision.active_repair;
-    let failure_details = repair_detail_text(repair);
-    let read_targets = if decision.validation_repair_read_paths.is_empty() {
-        "none recorded".to_string()
-    } else {
-        decision
-            .validation_repair_read_paths
-            .iter()
-            .map(|(path, count)| format!("{path} ({count})"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let pressure = if decision.escalation_required {
-        format!(
-            "Validation repair escalation is active. You have spent {} consecutive repair turns without an edit or validation probe.",
-            decision.consecutive_no_action_turns
-        )
-    } else {
-        "Validation repair action contract remains active. The last repair turn made no edit and ran no validation probe.".to_string()
-    };
-    format!(
-        "{pressure}\n\
-         Failing command: {command}\n\
-         Failure text: {failure_text}\n\
-         Failure details:\n{failure_details}\n\
-         Repair read targets since the latest failed validation: {read_targets}\n\
-         Your next turn must take exactly one targeted repair action: apply one focused structured edit with edit_file to the relevant source, \
-         replace an existing source file with write_file only after reading the complete file and preserving unrelated content, \
-         run one deterministic probe that narrows the listed failure details, or reply FAIL with a concrete blocker. \
-         Do not emit a text-only repair plan or restate the plan without taking one of those actions.",
-        command = repair.command,
-        failure_text = repair.failure_text,
-        failure_details = failure_details,
-    )
-}
-
-fn repair_detail_text(repair: &ValidationRepairSnapshot) -> String {
-    if repair.failure_details.is_empty() {
-        format!("- {}", repair.failure_text)
-    } else {
-        repair
-            .failure_details
-            .iter()
-            .map(|detail| format!("- {detail}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::model_call::action_intent_signal_for_profile;
+    use super::runner_activity::RunnerActivitySample;
+    use super::stream_events::RESPONSE_TOOL_CALL_ARGUMENT_MAX_CHARS;
     use super::stream_policy::{
-        ACTION_BOUNDARY_INTENT_HIT_GAP_TOKENS, STALLED_CONFIRMATION_CHECKS, classify_model_progress,
+        ACTION_BOUNDARY_INTENT_HIT_GAP_TOKENS, DEFAULT_PROGRESS_STATUS_INTERVAL_SECONDS,
+        ModelProgressState, NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER,
+        REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT, STALLED_CONFIRMATION_CHECKS,
+        classify_model_progress,
     };
+    use super::throughput::{ThroughputSample, host_signature, throughput_record};
+    use super::tool_calls::ToolCallRunResult;
+    use super::validation_ledger::RequestedValidationEntry;
     use super::*;
     use crate::project_io::memory::{MemoryProject, Reply};
+    use crate::sha256::sha256_hex;
+    use async_trait::async_trait;
+    use futures::stream;
+    use mojentic::llm::gateway::{StreamChunk, StreamMetrics};
+    use mojentic::llm::models::{LlmGatewayResponse, LlmToolCall};
+    use mojentic::llm::tools::{FunctionDescriptor, ToolDescriptor, ToolRunCtx};
+    use serde_json::{Value, json};
+    use std::collections::{HashMap, VecDeque};
+    use std::pin::Pin;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
 
     #[test]
     fn declared_checks_follow_the_runtime_state_and_a_passed_probe_from_an_older_epoch_is_stale() {
@@ -6232,28 +2373,10 @@ mod tests {
             ]
         );
     }
-    use crate::tools::{ToolSurface, coding_tools};
-
-    fn action_intent_signal(thinking: &str) -> bool {
-        action_intent_signal_for_profile(thinking, crate::profile::default_profile())
-    }
-
-    fn validation_repair_prompt(repair: &ValidationRepairSnapshot) -> String {
-        validation_repair_prompt_for_profile(repair, crate::profile::default_profile())
-    }
 
     fn is_terminal_response(response: &str) -> bool {
         crate::runtime::terminal_token(response).is_some()
     }
-
-    use async_trait::async_trait;
-    use futures::stream;
-    use mojentic::llm::models::LlmGatewayResponse;
-    use mojentic::llm::tools::{FunctionDescriptor, ToolDescriptor};
-    use serde_json::{Value, json};
-    use std::collections::{HashMap, VecDeque};
-    use std::pin::Pin;
-    use std::sync::Mutex as StdMutex;
 
     #[test]
     fn conversation_tasks_survive_repair_pruning_and_checkpoint_cleanup() {
@@ -6283,87 +2406,6 @@ mod tests {
         assert_eq!(messages[1].content.as_deref(), Some("old task"));
     }
 
-    /// A `same-model` sample from the `green` band of a host named `host`.
-    fn throughput_record(provider: &str, tokens_per_second: f64) -> ThroughputSample {
-        ThroughputSample {
-            timestamp: chrono::DateTime::UNIX_EPOCH,
-            model: "same-model".into(),
-            provider: provider.into(),
-            host_signature: "host".into(),
-            context_band: "green".into(),
-            packet_type: "narrow-patch".into(),
-            expected_output_tokens: 128,
-            turn: 1,
-            llm_call_depth: 1,
-            prompt_eval_count: None,
-            prompt_eval_duration_ns: None,
-            eval_count: 20,
-            eval_duration_ns: 1_000_000_000,
-            tokens_per_second,
-        }
-    }
-
-    #[test]
-    fn throughput_lookup_isolates_providers_even_for_the_same_model() {
-        let registry = format!(
-            "{}\nnot a sample\n{}\n",
-            serde_json::to_string(&throughput_record("omlx", 10.0)).unwrap(),
-            serde_json::to_string(&throughput_record("ollama", 20.0)).unwrap(),
-        );
-        for (provider, speed) in [(Provider::Omlx, 10.0), (Provider::Ollama, 20.0)] {
-            let samples = matching_throughput_samples(
-                parse_throughput_samples(&registry),
-                provider,
-                "same-model",
-                "green",
-                "host",
-            );
-            assert_eq!(samples.len(), 1);
-            assert_eq!(samples[0].tokens_per_second, speed);
-        }
-        for (model, band, host) in [
-            ("other-model", "green", "host"),
-            ("same-model", "red", "host"),
-            ("same-model", "green", "other-host"),
-        ] {
-            assert!(
-                matching_throughput_samples(
-                    parse_throughput_samples(&registry),
-                    Provider::Omlx,
-                    model,
-                    band,
-                    host,
-                )
-                .is_empty()
-            );
-        }
-    }
-
-    #[test]
-    fn projection_uses_the_slow_end_of_matching_samples_or_the_default_rate() {
-        let samples = [
-            throughput_record("omlx", 40.0),
-            throughput_record("omlx", 20.0),
-        ];
-        let known = model_progress_projection(&samples, 200);
-        assert_eq!(known.conservative_tokens_per_second, 20.0);
-        assert_eq!(known.sample_count, 2);
-        assert_eq!(known.expected_max_seconds, 190.0);
-        assert_eq!(known.allowed_seconds, 380.0);
-
-        let unknown = model_progress_projection(&[], 200);
-        assert_eq!(unknown.conservative_tokens_per_second, 1.0);
-        assert_eq!(unknown.allowed_seconds, 760.0);
-    }
-
-    #[test]
-    fn estimates_tokens_with_ceil_division() {
-        assert_eq!(estimate_tokens(0), 0);
-        assert_eq!(estimate_tokens(1), 1);
-        assert_eq!(estimate_tokens(4), 1);
-        assert_eq!(estimate_tokens(5), 2);
-    }
-
     #[test]
     fn reasoning_interruption_defaults_are_disabled() {
         assert_eq!(default_expected_output_tokens("multi-file-edit"), 4_096);
@@ -6377,232 +2419,6 @@ mod tests {
     #[test]
     fn repair_reasoning_interruption_is_disabled_by_default() {
         assert_eq!(default_repair_exit_thinking_tokens(), 0);
-    }
-
-    fn unrestricted_scope(project: &MemoryProject) -> ToolScope {
-        ToolScope::new_profiled_in(
-            project.io(),
-            project.path().to_owned(),
-            Arc::new(TraceRecorder::in_memory()),
-            crate::profile::default_profile().profile_ref(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn sibling_line_range_calls_share_the_observed_coordinate_space() {
-        let project = MemoryProject::new();
-        let file = project.path().join("example.txt");
-        project
-            .write(&file, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n")
-            .unwrap();
-        let scope = unrestricted_scope(&project);
-        scope.configure_tool_surface(ToolSurface::LineRange);
-        let tools = coding_tools(&scope);
-        let calls = vec![
-            LlmToolCall {
-                id: Some("first".to_string()),
-                name: "replace_file_lines".to_string(),
-                arguments: HashMap::from([
-                    ("path".to_string(), json!("example.txt")),
-                    ("start_line".to_string(), json!(2)),
-                    ("end_line".to_string(), json!(2)),
-                    ("replacement".to_string(), json!("TWO-A\nTWO-B")),
-                ]),
-            },
-            LlmToolCall {
-                id: Some("second".to_string()),
-                name: "replace_file_lines".to_string(),
-                arguments: HashMap::from([
-                    ("path".to_string(), json!("example.txt")),
-                    ("start_line".to_string(), json!(6)),
-                    ("end_line".to_string(), json!(6)),
-                    ("replacement".to_string(), json!("SIX")),
-                ]),
-            },
-        ];
-
-        let results = run_response_atomic_line_mutation_batches(&calls, &tools, "test").await;
-
-        assert_eq!(results.len(), 2);
-        assert!(results.values().all(|result| result.ok));
-        assert_eq!(
-            project.read_to_string(file).unwrap(),
-            "one\nTWO-A\nTWO-B\nthree\nfour\nfive\nSIX\nseven\n"
-        );
-        let policy = scope.policy_snapshot();
-        assert_eq!(policy.total_tool_calls, 2);
-        assert_eq!(policy.total_write_operations, 1);
-    }
-
-    #[tokio::test]
-    async fn sibling_insert_and_replace_calls_share_the_observed_coordinate_space() {
-        let project = MemoryProject::new();
-        let file = project.path().join("example.txt");
-        project
-            .write(&file, "one\ntwo\nthree\nfour\nfive\n")
-            .unwrap();
-        let scope = unrestricted_scope(&project);
-        scope.configure_tool_surface(ToolSurface::LineRangeInsert);
-        let tools = coding_tools(&scope);
-        let calls = vec![
-            LlmToolCall {
-                id: Some("insert".to_string()),
-                name: "insert_file_lines".to_string(),
-                arguments: HashMap::from([
-                    ("path".to_string(), json!("example.txt")),
-                    ("anchor_line".to_string(), json!(2)),
-                    ("position".to_string(), json!("after")),
-                    ("content".to_string(), json!("TWO-AND-A-HALF")),
-                ]),
-            },
-            LlmToolCall {
-                id: Some("replace".to_string()),
-                name: "replace_file_lines".to_string(),
-                arguments: HashMap::from([
-                    ("path".to_string(), json!("example.txt")),
-                    ("start_line".to_string(), json!(4)),
-                    ("end_line".to_string(), json!(4)),
-                    ("replacement".to_string(), json!("FOUR")),
-                ]),
-            },
-        ];
-
-        let results = run_response_atomic_line_mutation_batches(&calls, &tools, "test").await;
-
-        assert_eq!(results.len(), 2);
-        assert!(results.values().all(|result| result.ok));
-        assert_eq!(
-            project.read_to_string(file).unwrap(),
-            "one\ntwo\nTWO-AND-A-HALF\nthree\nFOUR\nfive\n"
-        );
-        assert_eq!(scope.policy_snapshot().total_write_operations, 1);
-    }
-
-    #[tokio::test]
-    async fn sibling_unified_edits_share_the_observed_coordinate_space() {
-        let project = MemoryProject::new();
-        let file = project.path().join("example.txt");
-        project
-            .write(&file, "one\ntwo\nthree\nfour\nfive\n")
-            .unwrap();
-        let scope = unrestricted_scope(&project);
-        scope.configure_tool_surface(ToolSurface::UnifiedLineEdit);
-        let tools = coding_tools(&scope);
-        let calls = vec![
-            LlmToolCall {
-                id: Some("insert".to_string()),
-                name: "edit_file".to_string(),
-                arguments: HashMap::from([
-                    ("path".to_string(), json!("example.txt")),
-                    ("operation".to_string(), json!("insert_after")),
-                    ("line".to_string(), json!(2)),
-                    ("content".to_string(), json!("TWO-AND-A-HALF")),
-                ]),
-            },
-            LlmToolCall {
-                id: Some("replace".to_string()),
-                name: "edit_file".to_string(),
-                arguments: HashMap::from([
-                    ("path".to_string(), json!("example.txt")),
-                    ("operation".to_string(), json!("replace")),
-                    ("line".to_string(), json!(4)),
-                    ("end_line".to_string(), json!(4)),
-                    ("content".to_string(), json!("FOUR")),
-                ]),
-            },
-        ];
-
-        let results = run_response_atomic_line_mutation_batches(&calls, &tools, "test").await;
-
-        assert_eq!(results.len(), 2);
-        assert!(results.values().all(|result| result.ok));
-        assert_eq!(
-            project.read_to_string(file).unwrap(),
-            "one\ntwo\nTWO-AND-A-HALF\nthree\nFOUR\nfive\n"
-        );
-        assert_eq!(scope.policy_snapshot().total_write_operations, 1);
-    }
-
-    #[test]
-    fn empty_declared_probe_list_leaves_worker_message_byte_identical() {
-        let base = "Complete the task.";
-        assert_eq!(worker_message_with_declared_probes(base, &[]), base);
-    }
-
-    #[test]
-    fn absent_acceptance_ledger_leaves_worker_message_byte_identical() {
-        let base = "Complete the task.";
-        assert_eq!(worker_message_with_acceptance_ledger(base, None), base);
-    }
-
-    #[test]
-    fn acceptance_done_rejection_names_only_incomplete_current_ids() {
-        let ledger = AcceptanceLedgerSnapshot {
-            schema_version: crate::acceptance_ledger::ACCEPTANCE_LEDGER_SCHEMA_VERSION.into(),
-            mutation_epoch: 3,
-            entries: Vec::new(),
-            evidence: BTreeMap::new(),
-            incomplete_ids: vec!["req-api".into(), "interaction-overlap".into()],
-        };
-        let prompt = acceptance_ledger_done_rejected_prompt(&ledger);
-        assert!(prompt.contains("mutation epoch 3"));
-        assert!(prompt.contains("req-api, interaction-overlap"));
-        assert!(prompt.contains("coverage gate"));
-        assert!(prompt.contains("declared probes remain the validation authority"));
-    }
-
-    #[test]
-    fn declared_command_probe_is_delivered_by_id_without_implementation() {
-        let command = "python3 verify_boundary.py --signal SIGINT";
-        let message = worker_message_with_declared_probes(
-            "Complete the task.",
-            &[crate::contract::Probe::command("boundary-sigint", command)],
-        );
-
-        assert!(message.contains("Authoritative validation contract:"));
-        assert!(message.contains("Probe `boundary-sigint`"));
-        assert!(message.contains("Execute it by probe ID"));
-        assert!(!message.contains(command));
-        assert!(message.contains("Do not replace a declared probe"));
-    }
-
-    #[test]
-    fn declared_assertion_probe_is_addressed_by_stable_id() {
-        let message = worker_message_with_declared_probes(
-            "Complete the task.",
-            &[crate::contract::Probe::file_text_equals(
-                "artifact-exact",
-                "result.txt",
-                "expected\n",
-            )],
-        );
-
-        assert!(message.contains("Probe `artifact-exact`"));
-        assert!(message.contains("Execute it by probe ID"));
-        assert!(!message.contains("expected"));
-    }
-
-    #[test]
-    fn action_intent_signal_requires_intent_and_action_language() {
-        assert!(action_intent_signal(
-            "Let me write the missing implementation now."
-        ));
-        assert!(action_intent_signal(
-            "I will use edit_file to edit src/lib.rs."
-        ));
-        assert!(action_intent_signal(
-            "I'm going to write the first source file."
-        ));
-        assert!(!action_intent_signal(
-            "The code probably needs more structure."
-        ));
-        assert!(!action_intent_signal("Let me think about the design."));
-        assert!(!action_intent_signal(
-            "Write operations are tracked by the harness."
-        ));
     }
 
     #[test]
@@ -6633,1252 +2449,6 @@ mod tests {
         };
         assert!(!is_meaningful_source_edit(&call, &result, coding));
         assert!(is_meaningful_source_edit(&call, &result, text));
-    }
-
-    #[test]
-    fn counts_message_roles() {
-        let counts = role_counts(&[
-            LlmMessage::system("system"),
-            LlmMessage::user("user"),
-            LlmMessage::assistant("assistant"),
-        ]);
-        assert_eq!(counts["system"], 1);
-        assert_eq!(counts["user"], 1);
-        assert_eq!(counts["assistant"], 1);
-        assert_eq!(counts["tool"], 0);
-    }
-
-    #[test]
-    fn context_snapshot_includes_inferred_tool_pressure() {
-        let policy = ToolPolicySnapshot {
-            total_tool_calls: 3,
-            writes_since_shell_probe: 0,
-            writes_since_shell_probe_paths: BTreeMap::new(),
-            validation_required_after_write: false,
-            total_write_operations: 0,
-            total_shell_probes: 1,
-            validation_repair: None,
-            validation_repair_read_paths: BTreeMap::new(),
-            latest_successful_validation_after_write: None,
-            patch_fallbacks: vec![],
-            total_tool_result_chars: 4_000,
-            total_tool_result_estimated_tokens: 1_000,
-            max_tool_result_chars: 2_000,
-            max_tool_result_estimated_tokens: 500,
-            max_tool_result_kind: Some("tool.read_file".to_string()),
-            tool_result_chars_by_kind: std::collections::BTreeMap::from([(
-                "tool.read_file".to_string(),
-                4_000,
-            )]),
-        };
-        let snapshot = context_snapshot(
-            &[LlmMessage::system("system"), LlmMessage::user("task")],
-            &[],
-            &policy,
-            Some(8_000),
-            TranscriptPolicy::SummarizedTranscript,
-        );
-
-        assert_eq!(snapshot["cumulative_tool_result_chars"], 4_000);
-        assert_eq!(snapshot["cumulative_tool_result_estimated_tokens"], 1_000);
-        assert_eq!(snapshot["max_tool_result_kind"], "tool.read_file");
-        assert_eq!(
-            snapshot["inferred_effective_tokens"],
-            snapshot["estimated_tokens"]
-        );
-        assert!(
-            snapshot["note"]
-                .as_str()
-                .unwrap()
-                .contains("raw evidence observed in traces")
-        );
-    }
-
-    #[test]
-    fn context_assembly_ledger_explains_components_and_deltas() {
-        let messages = vec![
-            LlmMessage::system("system"),
-            LlmMessage::user("task"),
-            LlmMessage {
-                role: MessageRole::Assistant,
-                content: Some("reading".to_string()),
-                tool_calls: Some(vec![LlmToolCall {
-                    id: Some("call-1".to_string()),
-                    name: "read_file".to_string(),
-                    arguments: std::collections::HashMap::new(),
-                }]),
-                image_paths: None,
-                reasoning_content: None,
-                native_items: None,
-            },
-            LlmMessage {
-                role: MessageRole::Tool,
-                content: Some("{\"content\":\"file\"}".to_string()),
-                tool_calls: None,
-                image_paths: None,
-                reasoning_content: None,
-                native_items: None,
-            },
-        ];
-        let config = CompletionConfig {
-            temperature: Some(0.2),
-            max_tool_iterations: 50,
-            ..Default::default()
-        };
-
-        let ledger = context_assembly_ledger(ContextAssemblyInput {
-            model: "qwen-test",
-            turn: 3,
-            llm_call_depth: 1,
-            messages: &messages,
-            tools: &[],
-            completion_config: &config,
-            context_window_tokens: Some(100),
-            previous_call_total_chars: Some(10),
-            transcript_policy: TranscriptPolicy::SummarizedTranscript,
-        });
-
-        assert_eq!(ledger.turn, 3);
-        assert_eq!(ledger.llm_call_depth, 1);
-        assert_eq!(ledger.components[0].inclusion_reason, "base_system_prompt");
-        assert_eq!(
-            ledger.components[1].inclusion_reason,
-            "authoritative_initial_context_packet"
-        );
-        assert_eq!(
-            ledger.components[2].inclusion_reason,
-            "retained_assistant_tool_request"
-        );
-        assert_eq!(
-            ledger.components[3].inclusion_reason,
-            "retained_raw_tool_result"
-        );
-        assert!(ledger.delta_chars_from_previous_call.unwrap() > 0);
-        assert_ne!(ledger.pressure_band, "unknown");
-    }
-
-    fn read_exchange(
-        id: &str,
-        path: &str,
-        line_start: usize,
-        line_end: usize,
-        total_lines: usize,
-        content: &str,
-        truncated_by_bytes: bool,
-    ) -> Vec<LlmMessage> {
-        let call = LlmToolCall {
-            id: Some(id.to_string()),
-            name: "read_file".to_string(),
-            arguments: HashMap::from([
-                ("path".to_string(), json!(path)),
-                ("line_start".to_string(), json!(line_start)),
-                ("line_end".to_string(), json!(line_end)),
-            ]),
-        };
-        vec![
-            LlmMessage {
-                role: MessageRole::Assistant,
-                content: Some("Let me continue reading the file.".to_string()),
-                tool_calls: Some(vec![call.clone()]),
-                image_paths: None,
-                reasoning_content: None,
-                native_items: None,
-            },
-            LlmMessage {
-                role: MessageRole::Tool,
-                content: Some(
-                    json!({
-                        "path": path,
-                        "content": content,
-                        "line_start": line_start,
-                        "line_end": line_end,
-                        "total_lines": total_lines,
-                        "truncated_by_lines": line_start > 1 || line_end < total_lines,
-                        "truncated_by_bytes": truncated_by_bytes,
-                    })
-                    .to_string(),
-                ),
-                tool_calls: Some(vec![call]),
-                image_paths: None,
-                reasoning_content: None,
-                native_items: None,
-            },
-        ]
-    }
-
-    #[test]
-    fn canonical_file_projection_retains_each_native_reasoning_turn_once() {
-        let trace = TraceRecorder::in_memory();
-        let mut messages = Vec::new();
-        for id in ["read-1", "read-2"] {
-            let mut exchange = read_exchange(id, "src/main.rs", 1, 1, 1, "fn main() {}", false);
-            exchange[0].reasoning_content = Some(format!("reason-{id}"));
-            messages.extend(exchange);
-        }
-        coalesce_retained_file_observations(&mut messages, &trace, 1, 2, 131_072).unwrap();
-        let reasons: Vec<_> = messages
-            .iter()
-            .filter_map(|m| m.reasoning_content.as_deref())
-            .collect();
-        assert_eq!(reasons, vec!["reason-read-1", "reason-read-2"]);
-        assert!(
-            messages
-                .iter()
-                .filter(|m| m.reasoning_content.is_some())
-                .all(|m| m.tool_calls.is_none())
-        );
-        assert_eq!(
-            messages
-                .iter()
-                .filter(|m| m.role == MessageRole::Tool)
-                .count(),
-            1
-        );
-        let once = serde_json::to_value(&messages).unwrap();
-        coalesce_retained_file_observations(&mut messages, &trace, 1, 3, 131_072).unwrap();
-        assert_eq!(serde_json::to_value(&messages).unwrap(), once);
-    }
-
-    #[test]
-    fn coalesces_repeated_continuation_reads_into_one_file_observation() {
-        let trace = TraceRecorder::in_memory();
-        let lines = (1..=200)
-            .map(|line| format!("line-{line:03}-{}", "x".repeat(60)))
-            .collect::<Vec<_>>();
-        let first_half = lines[..100].join("\n");
-        let second_half = lines[100..].join("\n");
-        let mut messages = Vec::new();
-        messages.extend(read_exchange(
-            "read-1",
-            "src/main.rs",
-            1,
-            100,
-            200,
-            &first_half,
-            false,
-        ));
-        messages.extend(read_exchange(
-            "read-2",
-            "src/main.rs",
-            101,
-            200,
-            200,
-            &second_half,
-            false,
-        ));
-        messages.extend(read_exchange(
-            "read-3",
-            "src/main.rs",
-            1,
-            100,
-            200,
-            &first_half,
-            false,
-        ));
-        let original_chars = messages.iter().map(message_chars).sum::<usize>();
-
-        coalesce_retained_file_observations(&mut messages, &trace, 2, 4, 131_072).unwrap();
-
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].role, MessageRole::Assistant);
-        assert_eq!(messages[1].role, MessageRole::Tool);
-        let content = messages[1].content.as_deref().unwrap();
-        assert!(content.starts_with(FILE_OBSERVATION_PREFIX));
-        let observation = parse_consolidated_file_observation(
-            content
-                .strip_prefix(FILE_OBSERVATION_PREFIX)
-                .unwrap()
-                .trim(),
-        )
-        .unwrap();
-        assert_eq!(observation.path, "src/main.rs");
-        assert_eq!(observation.schema_version, "file_observation.v3");
-        assert_eq!(observation.content_status, "complete");
-        assert!(observation.missing_ranges.is_empty());
-        assert_eq!(observation.source_read_count, 3);
-        assert_eq!(observation.unique_read_signatures.len(), 2);
-        assert_eq!(
-            observation.retained_ranges,
-            vec![FileObservationRange {
-                line_start: 1,
-                line_end: 200,
-            }]
-        );
-        assert_eq!(
-            observation
-                .segments
-                .iter()
-                .map(|segment| segment.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            lines.join("\n")
-        );
-        assert!(messages.iter().map(message_chars).sum::<usize>() < original_chars);
-        let trace_content = trace.recorded_jsonl();
-        assert!(trace_content.contains("llm.context_assembly.file_observations_coalesced"));
-        assert!(trace_content.contains("\"authoritative_provider_projection\":true"));
-        assert!(content.contains("  1|line-001-"));
-        assert!(content.contains("200|line-200-"));
-    }
-
-    #[test]
-    fn first_read_becomes_an_authoritative_line_numbered_projection() {
-        let trace = TraceRecorder::in_memory();
-        let lines = (1..=120)
-            .map(|line| format!("content-{line:03}-{}", "x".repeat(60)))
-            .collect::<Vec<_>>();
-        let mut messages = read_exchange(
-            "read-1",
-            "src/lib.rs",
-            1,
-            120,
-            120,
-            &lines.join("\n"),
-            false,
-        );
-
-        coalesce_retained_file_observations(&mut messages, &trace, 1, 1, 131_072).unwrap();
-        compact_retained_tool_results(
-            &mut messages,
-            &[],
-            &trace,
-            1,
-            1,
-            TranscriptPolicy::SummarizedTranscript,
-            Some(1_000),
-        )
-        .unwrap();
-
-        assert_eq!(messages.len(), 2);
-        let content = messages[1].content.as_deref().unwrap();
-        assert!(content.starts_with(FILE_OBSERVATION_PREFIX));
-        assert!(!content.starts_with(TOOL_RESULT_SUMMARY_PREFIX));
-        assert!(content.contains("  1|content-001-"));
-        assert!(content.contains("120|content-120-"));
-        assert!(content.contains("Status: complete"));
-        assert!(content.contains("Missing ranges: none"));
-    }
-
-    #[test]
-    fn mixed_tool_batch_projects_reads_and_preserves_other_tool_results() {
-        let trace = TraceRecorder::in_memory();
-        let read_call = LlmToolCall {
-            id: Some("mixed-read".to_string()),
-            name: "read_file".to_string(),
-            arguments: HashMap::from([("path".to_string(), json!("src/lib.rs"))]),
-        };
-        let shell_call = LlmToolCall {
-            id: Some("mixed-shell".to_string()),
-            name: "shell_command".to_string(),
-            arguments: HashMap::from([("command".to_string(), json!("git status"))]),
-        };
-        let mut messages = vec![LlmMessage {
-            role: MessageRole::Assistant,
-            content: Some("Inspecting file and status.".to_string()),
-            tool_calls: Some(vec![read_call.clone(), shell_call.clone()]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        }];
-        messages.push(LlmMessage {
-            role: MessageRole::Tool,
-            content: Some(
-                json!({
-                    "path": "src/lib.rs",
-                    "content": "alpha\nbeta",
-                    "line_start": 1,
-                    "line_end": 2,
-                    "total_lines": 2,
-                    "truncated_by_lines": false,
-                    "truncated_by_bytes": false,
-                })
-                .to_string(),
-            ),
-            tool_calls: Some(vec![read_call]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-        messages.push(LlmMessage {
-            role: MessageRole::Tool,
-            content: Some(
-                json!({
-                    "status": 0,
-                    "stdout": "clean",
-                    "shell_mutation_sensed": false,
-                })
-                .to_string(),
-            ),
-            tool_calls: Some(vec![shell_call]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-
-        coalesce_retained_file_observations(&mut messages, &trace, 1, 1, 131_072).unwrap();
-
-        assert!(messages.iter().any(|message| {
-            message
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| calls.iter().any(|call| call.name == "shell_command"))
-        }));
-        let projection = messages
-            .iter()
-            .find_map(|message| {
-                message
-                    .content
-                    .as_deref()?
-                    .strip_prefix(FILE_OBSERVATION_PREFIX)
-            })
-            .expect("mixed read must become a canonical projection");
-        let observation = parse_consolidated_file_observation(projection.trim()).unwrap();
-        assert_eq!(observation.path, "src/lib.rs");
-        assert_eq!(observation.content_status, "complete");
-        assert_eq!(observation.segments[0].content, "alpha\nbeta");
-    }
-
-    #[test]
-    fn observational_shell_does_not_split_the_canonical_file_projection() {
-        let trace = TraceRecorder::in_memory();
-        let lines = (1..=120)
-            .map(|line| format!("line-{line:03}-{}", "x".repeat(40)))
-            .collect::<Vec<_>>();
-        let mut messages = read_exchange(
-            "read-1",
-            "src/main.rs",
-            1,
-            60,
-            120,
-            &lines[..60].join("\n"),
-            false,
-        );
-        let shell_call = LlmToolCall {
-            id: Some("shell-status".to_string()),
-            name: "shell_command".to_string(),
-            arguments: HashMap::from([("command".to_string(), json!("git status"))]),
-        };
-        messages.push(LlmMessage {
-            role: MessageRole::Assistant,
-            content: Some("Checking the workspace.".to_string()),
-            tool_calls: Some(vec![shell_call.clone()]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-        messages.push(LlmMessage {
-            role: MessageRole::Tool,
-            content: Some(
-                json!({
-                    "status": 0,
-                    "shell_mutation_sensed": false,
-                    "shell_mutation_paths": [],
-                })
-                .to_string(),
-            ),
-            tool_calls: Some(vec![shell_call]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-        messages.extend(read_exchange(
-            "read-2",
-            "src/main.rs",
-            61,
-            120,
-            120,
-            &lines[60..].join("\n"),
-            false,
-        ));
-        messages.extend(read_exchange(
-            "read-3",
-            "src/main.rs",
-            1,
-            60,
-            120,
-            &lines[..60].join("\n"),
-            false,
-        ));
-
-        coalesce_retained_file_observations(&mut messages, &trace, 2, 4, 131_072).unwrap();
-
-        let observations = messages
-            .iter()
-            .filter_map(|message| {
-                message
-                    .content
-                    .as_deref()?
-                    .strip_prefix(FILE_OBSERVATION_PREFIX)
-                    .and_then(|content| parse_consolidated_file_observation(content.trim()))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(observations.len(), 1);
-        assert_eq!(observations[0].content_status, "complete");
-        assert!(observations[0].missing_ranges.is_empty());
-        assert!(messages.iter().any(|message| {
-            message
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| calls.iter().any(|call| call.name == "shell_command"))
-        }));
-    }
-
-    #[test]
-    fn constrained_projection_reports_missing_ranges_for_the_known_file() {
-        let trace = TraceRecorder::in_memory();
-        let lines = (1..=600)
-            .map(|line| format!("line-{line:03}-{}", "x".repeat(60)))
-            .collect::<Vec<_>>();
-        let mut messages = read_exchange(
-            "read-1",
-            "src/main.rs",
-            1,
-            300,
-            600,
-            &lines[..300].join("\n"),
-            false,
-        );
-        messages.extend(read_exchange(
-            "read-2",
-            "src/main.rs",
-            301,
-            600,
-            600,
-            &lines[300..].join("\n"),
-            false,
-        ));
-
-        coalesce_retained_file_observations(&mut messages, &trace, 2, 4, 20_000).unwrap();
-
-        let observation = messages
-            .iter()
-            .find_map(|message| {
-                message
-                    .content
-                    .as_deref()?
-                    .strip_prefix(FILE_OBSERVATION_PREFIX)
-                    .and_then(|content| parse_consolidated_file_observation(content.trim()))
-            })
-            .unwrap();
-        assert_eq!(observation.content_status, "partial");
-        assert!(!observation.missing_ranges.is_empty());
-        assert_eq!(observation.total_lines, 600);
-        assert_eq!(observation.content_budget_chars, 20_000);
-        assert_eq!(
-            observation.missing_ranges,
-            subtract_file_observation_ranges(
-                &[FileObservationRange {
-                    line_start: 1,
-                    line_end: 600,
-                }],
-                &observation.retained_ranges,
-            )
-        );
-    }
-
-    #[test]
-    fn file_observation_coalescing_does_not_cross_mutation_boundaries() {
-        let trace = TraceRecorder::in_memory();
-        let content = "unchanged line ".repeat(1_000);
-        let mut messages = read_exchange("read-before", "src/main.rs", 1, 1, 1, &content, false);
-        let write_call = LlmToolCall {
-            id: Some("write".to_string()),
-            name: "write_file".to_string(),
-            arguments: HashMap::from([("path".to_string(), json!("src/main.rs"))]),
-        };
-        messages.push(LlmMessage {
-            role: MessageRole::Assistant,
-            content: Some("Updating the file.".to_string()),
-            tool_calls: Some(vec![write_call.clone()]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-        messages.push(LlmMessage {
-            role: MessageRole::Tool,
-            content: Some(json!({ "content_changed": true }).to_string()),
-            tool_calls: Some(vec![write_call]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-        messages.extend(read_exchange(
-            "read-after",
-            "src/main.rs",
-            1,
-            1,
-            1,
-            &content,
-            false,
-        ));
-        coalesce_retained_file_observations(&mut messages, &trace, 2, 4, 131_072).unwrap();
-        let observations = messages
-            .iter()
-            .filter_map(|message| {
-                message
-                    .content
-                    .as_deref()?
-                    .strip_prefix(FILE_OBSERVATION_PREFIX)
-                    .and_then(|content| parse_consolidated_file_observation(content.trim()))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(observations.len(), 1);
-        assert_eq!(observations[0].epoch, 1);
-    }
-
-    #[test]
-    fn confirmed_mutation_keeps_file_projection_versions_isolated() {
-        let trace = TraceRecorder::in_memory();
-        let before = "before mutation ".repeat(200);
-        let after = "after mutation ".repeat(200);
-        let mut messages = read_exchange("read-before-1", "src/main.rs", 1, 1, 1, &before, false);
-        messages.extend(read_exchange(
-            "read-before-2",
-            "src/main.rs",
-            1,
-            1,
-            1,
-            &before,
-            false,
-        ));
-        let write_call = LlmToolCall {
-            id: Some("write".to_string()),
-            name: "write_file".to_string(),
-            arguments: HashMap::from([("path".to_string(), json!("src/main.rs"))]),
-        };
-        messages.push(LlmMessage {
-            role: MessageRole::Assistant,
-            content: Some("Updating the file.".to_string()),
-            tool_calls: Some(vec![write_call.clone()]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-        messages.push(LlmMessage {
-            role: MessageRole::Tool,
-            content: Some(
-                json!({
-                    "path": "src/main.rs",
-                    "content_changed": true,
-                })
-                .to_string(),
-            ),
-            tool_calls: Some(vec![write_call]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-        messages.extend(read_exchange(
-            "read-after-1",
-            "src/main.rs",
-            1,
-            1,
-            1,
-            &after,
-            false,
-        ));
-        messages.extend(read_exchange(
-            "read-after-2",
-            "src/main.rs",
-            1,
-            1,
-            1,
-            &after,
-            false,
-        ));
-
-        coalesce_retained_file_observations(&mut messages, &trace, 2, 4, 131_072).unwrap();
-
-        let observations = messages
-            .iter()
-            .filter_map(|message| {
-                message
-                    .content
-                    .as_deref()?
-                    .strip_prefix(FILE_OBSERVATION_PREFIX)
-                    .and_then(|content| parse_consolidated_file_observation(content.trim()))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(observations.len(), 1);
-        assert_eq!(observations[0].epoch, 1);
-        assert!(
-            observations[0].segments[0]
-                .content
-                .contains("after mutation")
-        );
-        assert!(
-            !observations[0].segments[0]
-                .content
-                .contains("before mutation")
-        );
-    }
-
-    #[test]
-    fn file_observation_coalescing_rejects_conflicting_overlap() {
-        let trace = TraceRecorder::in_memory();
-        let mut messages = read_exchange(
-            "read-1",
-            "src/main.rs",
-            1,
-            1,
-            1,
-            &"first".repeat(2_000),
-            false,
-        );
-        messages.extend(read_exchange(
-            "read-2",
-            "src/main.rs",
-            1,
-            1,
-            1,
-            &"second".repeat(2_000),
-            false,
-        ));
-        let original = serde_json::to_string(&messages).unwrap();
-
-        coalesce_retained_file_observations(&mut messages, &trace, 2, 4, 131_072).unwrap();
-
-        assert_eq!(serde_json::to_string(&messages).unwrap(), original);
-        let trace_content = trace.recorded_jsonl();
-        assert!(trace_content.contains("file_observation_coalescing_skipped"));
-        assert!(trace_content.contains("conflicting_content_or_total_lines"));
-    }
-
-    #[test]
-    #[ignore = "integration: set HARNESS_FILE_OBSERVATION_REPLAY_TRACE to a preserved JSONL trace"]
-    fn replay_preserved_file_observations() {
-        let trace_path = std::env::var("HARNESS_FILE_OBSERVATION_REPLAY_TRACE")
-            .expect("HARNESS_FILE_OBSERVATION_REPLAY_TRACE is required");
-        let target_path = std::env::var("HARNESS_FILE_OBSERVATION_REPLAY_PATH")
-            .unwrap_or_else(|_| "igel/igel.py".to_string());
-        let trace_content = std::fs::read_to_string(trace_path).unwrap();
-        let mut messages = Vec::new();
-        let mut read_count = 0;
-        for line in trace_content.lines() {
-            let event = serde_json::from_str::<Value>(line).unwrap();
-            if event.get("kind").and_then(Value::as_str) != Some("tool.read_file") {
-                continue;
-            }
-            let payload = event.get("payload").unwrap();
-            let Some(payload_path) = payload.get("path").and_then(Value::as_str) else {
-                continue;
-            };
-            if target_path != "*" && payload_path != target_path {
-                continue;
-            }
-            let Some(line_start) = payload.get("line_start").and_then(Value::as_u64) else {
-                continue;
-            };
-            let Some(line_end) = payload.get("line_end").and_then(Value::as_u64) else {
-                continue;
-            };
-            let Some(total_lines) = payload.get("total_lines").and_then(Value::as_u64) else {
-                continue;
-            };
-            let Some(content) = payload.get("content").and_then(Value::as_str) else {
-                continue;
-            };
-            read_count += 1;
-            messages.extend(read_exchange(
-                &format!("replay-{read_count}"),
-                payload_path,
-                line_start as usize,
-                line_end as usize,
-                total_lines as usize,
-                content,
-                payload
-                    .get("truncated_by_bytes")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ));
-        }
-        let original_message_count = messages.len();
-        let original_chars = messages.iter().map(message_chars).sum::<usize>();
-        let temp = tempfile::tempdir().unwrap();
-        let replay_trace_dir = std::env::var("HARNESS_FILE_OBSERVATION_REPLAY_OUTPUT_TRACE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| temp.path().join("traces"));
-        let replay_trace = TraceRecorder::create(&replay_trace_dir).unwrap();
-        replay_trace
-            .event(
-                "run.started",
-                json!({
-                    "model": "deterministic-context-replay",
-                    "packet_type": "file-observation-coalescing-v2",
-                    "assembly_policy": "append_summarized_tool_transcript",
-                    "context_window_tokens": 131072,
-                }),
-            )
-            .unwrap();
-        let completion_config = CompletionConfig::default();
-        let baseline_ledger = context_assembly_ledger(ContextAssemblyInput {
-            model: "deterministic-context-replay",
-            turn: 1,
-            llm_call_depth: 0,
-            messages: &messages,
-            tools: &[],
-            completion_config: &completion_config,
-            context_window_tokens: Some(131_072),
-            previous_call_total_chars: None,
-            transcript_policy: TranscriptPolicy::SummarizedTranscript,
-        });
-        replay_trace
-            .event("llm.context_assembly.ledger", &baseline_ledger)
-            .unwrap();
-        trace_provider_request(ProviderRequestTraceInput {
-            provider: Provider::Omlx,
-            trace: &replay_trace,
-            model: "deterministic-context-replay",
-            turn: 1,
-            llm_call_depth: 0,
-            messages: &messages,
-            tools: &[],
-            completion_config: &completion_config,
-            max_thinking_only_tokens: 0,
-            repair_exit_thinking_tokens: 0,
-            validation_repair_active: false,
-        })
-        .unwrap();
-
-        coalesce_retained_file_observations(&mut messages, &replay_trace, 1, 1, 131_072).unwrap();
-
-        let retained_chars = messages.iter().map(message_chars).sum::<usize>();
-        let retained_ledger = context_assembly_ledger(ContextAssemblyInput {
-            model: "deterministic-context-replay",
-            turn: 1,
-            llm_call_depth: 1,
-            messages: &messages,
-            tools: &[],
-            completion_config: &completion_config,
-            context_window_tokens: Some(131_072),
-            previous_call_total_chars: Some(baseline_ledger.total_chars),
-            transcript_policy: TranscriptPolicy::SummarizedTranscript,
-        });
-        replay_trace
-            .event("llm.context_assembly.ledger", &retained_ledger)
-            .unwrap();
-        trace_provider_request(ProviderRequestTraceInput {
-            provider: Provider::Omlx,
-            trace: &replay_trace,
-            model: "deterministic-context-replay",
-            turn: 1,
-            llm_call_depth: 1,
-            messages: &messages,
-            tools: &[],
-            completion_config: &completion_config,
-            max_thinking_only_tokens: 0,
-            repair_exit_thinking_tokens: 0,
-            validation_repair_active: false,
-        })
-        .unwrap();
-        let observations = messages
-            .iter()
-            .filter_map(|message| {
-                message
-                    .content
-                    .as_deref()
-                    .and_then(|content| content.strip_prefix(FILE_OBSERVATION_PREFIX))
-                    .and_then(|content| parse_consolidated_file_observation(content.trim()))
-            })
-            .collect::<Vec<_>>();
-        assert!(!observations.is_empty());
-        eprintln!(
-            "{}",
-            json!({
-                "path": target_path,
-                "source_read_count": read_count,
-                "original_message_count": original_message_count,
-                "retained_message_count": messages.len(),
-                "original_chars": original_chars,
-                "retained_chars": retained_chars,
-                "character_delta": retained_chars as i128 - original_chars as i128,
-                "original_estimated_tokens": estimate_tokens(original_chars),
-                "retained_estimated_tokens": estimate_tokens(retained_chars),
-                "estimated_token_delta": estimate_tokens(retained_chars) as i128
-                    - estimate_tokens(original_chars) as i128,
-                "files": observations.iter().map(|observation| json!({
-                    "path": observation.path,
-                    "source_read_count": observation.source_read_count,
-                    "unique_read_count": observation.unique_read_signatures.len(),
-                    "requested_ranges": observation.requested_ranges,
-                    "historically_observed_ranges": observation.historically_observed_ranges,
-                    "retained_ranges": observation.retained_ranges,
-                    "content_status": observation.content_status,
-                    "missing_ranges": observation.missing_ranges,
-                    "content_budget_chars": observation.content_budget_chars,
-                    "total_lines": observation.total_lines,
-                })).collect::<Vec<_>>(),
-            })
-        );
-        replay_trace
-            .event(
-                "run.finished",
-                json!({
-                    "final_summary": "Deterministic replay completed; no model was invoked.",
-                    "source_read_count": read_count,
-                    "original_message_count": original_message_count,
-                    "retained_message_count": messages.len(),
-                    "original_chars": original_chars,
-                    "retained_chars": retained_chars,
-                    "saved_chars": original_chars - retained_chars,
-                }),
-            )
-            .unwrap();
-    }
-
-    #[test]
-    #[ignore = "integration: set HARNESS_FILE_OBSERVATION_REPLAY_TRACE to a preserved JSONL trace"]
-    fn replay_preserved_provider_request_as_one_file_projection() {
-        let trace_path = std::env::var("HARNESS_FILE_OBSERVATION_REPLAY_TRACE")
-            .expect("HARNESS_FILE_OBSERVATION_REPLAY_TRACE is required");
-        let target_path = std::env::var("HARNESS_FILE_OBSERVATION_REPLAY_PATH")
-            .unwrap_or_else(|_| "igel/igel.py".to_string());
-        let target_turn = std::env::var("HARNESS_FILE_OBSERVATION_REPLAY_TURN")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(7);
-        let target_depth = std::env::var("HARNESS_FILE_OBSERVATION_REPLAY_DEPTH")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(6);
-        let trace_content = std::fs::read_to_string(trace_path).unwrap();
-        let mut messages = trace_content
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find_map(|event| {
-                (event.get("kind").and_then(Value::as_str)
-                    == Some(crate::runtime_events::LLM_PROVIDER_REQUEST_ASSEMBLED)
-                    && event["payload"]["turn"].as_u64() == Some(target_turn)
-                    && event["payload"]["llm_call_depth"].as_u64() == Some(target_depth))
-                .then(|| {
-                    serde_json::from_value::<Vec<LlmMessage>>(event["payload"]["messages"].clone())
-                        .unwrap()
-                })
-            })
-            .expect("matching provider request");
-        let original_observation_count = messages
-            .iter()
-            .filter(|message| {
-                message
-                    .content
-                    .as_deref()
-                    .is_some_and(|content| content.starts_with(FILE_OBSERVATION_PREFIX))
-            })
-            .count();
-        let replay_trace = TraceRecorder::in_memory();
-
-        coalesce_retained_file_observations(
-            &mut messages,
-            &replay_trace,
-            target_turn as usize,
-            target_depth as usize,
-            131_072,
-        )
-        .unwrap();
-
-        let observations = messages
-            .iter()
-            .filter_map(|message| {
-                message
-                    .content
-                    .as_deref()?
-                    .strip_prefix(FILE_OBSERVATION_PREFIX)
-                    .and_then(|content| parse_consolidated_file_observation(content.trim()))
-            })
-            .filter(|observation| observation.path == target_path)
-            .collect::<Vec<_>>();
-        assert!(original_observation_count > 1);
-        assert_eq!(observations.len(), 1);
-        assert_eq!(observations[0].content_status, "complete");
-        assert!(observations[0].missing_ranges.is_empty());
-        assert_eq!(
-            observations[0].retained_ranges,
-            vec![FileObservationRange {
-                line_start: 1,
-                line_end: observations[0].total_lines,
-            }]
-        );
-        eprintln!(
-            "{}",
-            json!({
-                "path": target_path,
-                "original_projection_count": original_observation_count,
-                "retained_projection_count": observations.len(),
-                "content_status": observations[0].content_status,
-                "retained_ranges": observations[0].retained_ranges,
-                "missing_ranges": observations[0].missing_ranges,
-            })
-        );
-    }
-
-    #[test]
-    fn compact_retained_tool_results_summarizes_old_large_payloads() {
-        let trace = TraceRecorder::in_memory();
-        let mut messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
-        for index in 0..=RETAIN_RAW_TOOL_RESULT_RECENT_COUNT {
-            messages.push(LlmMessage {
-                role: MessageRole::Tool,
-                content: Some("x".repeat(RETAIN_RAW_TOOL_RESULT_MAX_CHARS + 100 + index)),
-                tool_calls: Some(vec![LlmToolCall {
-                    id: Some(format!("call-{index}")),
-                    name: "read_file".to_string(),
-                    arguments: HashMap::new(),
-                }]),
-                image_paths: None,
-                reasoning_content: None,
-                native_items: None,
-            });
-        }
-
-        compact_retained_tool_results(
-            &mut messages,
-            &[],
-            &trace,
-            1,
-            2,
-            TranscriptPolicy::SummarizedTranscript,
-            Some(1_000),
-        )
-        .unwrap();
-
-        let first_tool = messages
-            .iter()
-            .find(|message| message.role == MessageRole::Tool)
-            .unwrap();
-        assert!(
-            first_tool
-                .content
-                .as_deref()
-                .unwrap()
-                .starts_with(TOOL_RESULT_SUMMARY_PREFIX)
-        );
-        let raw_tool_count = messages
-            .iter()
-            .filter(|message| {
-                message.role == MessageRole::Tool
-                    && !message
-                        .content
-                        .as_deref()
-                        .unwrap_or_default()
-                        .starts_with(TOOL_RESULT_SUMMARY_PREFIX)
-            })
-            .count();
-        assert_eq!(raw_tool_count, RETAIN_RAW_TOOL_RESULT_RECENT_COUNT);
-        let ledger = context_assembly_ledger(ContextAssemblyInput {
-            model: "test",
-            turn: 1,
-            llm_call_depth: 3,
-            messages: &messages,
-            tools: &[],
-            completion_config: &CompletionConfig::default(),
-            context_window_tokens: Some(1_000),
-            previous_call_total_chars: None,
-            transcript_policy: TranscriptPolicy::SummarizedTranscript,
-        });
-        assert!(
-            ledger
-                .components
-                .iter()
-                .any(|component| component.inclusion_reason == "retained_summarized_tool_result")
-        );
-        let content = trace.recorded_jsonl();
-        assert!(content.contains("\"kind\":\"llm.context_assembly.tool_result_compacted\""));
-        assert!(content.contains("\"tool_name\":\"read_file\""));
-    }
-
-    #[test]
-    fn full_transcript_policy_keeps_large_tool_results_raw() {
-        let trace = TraceRecorder::in_memory();
-        let mut messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
-        messages.push(LlmMessage {
-            role: MessageRole::Tool,
-            content: Some("x".repeat(RETAIN_RAW_TOOL_RESULT_MAX_CHARS + 100)),
-            tool_calls: Some(vec![LlmToolCall {
-                id: Some("call-1".to_string()),
-                name: "read_file".to_string(),
-                arguments: HashMap::new(),
-            }]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-
-        compact_retained_tool_results(
-            &mut messages,
-            &[],
-            &trace,
-            1,
-            2,
-            TranscriptPolicy::FullTranscript,
-            Some(1_000),
-        )
-        .unwrap();
-
-        assert!(
-            !messages[2]
-                .content
-                .as_deref()
-                .unwrap()
-                .starts_with(TOOL_RESULT_SUMMARY_PREFIX)
-        );
-        let content = trace.recorded_jsonl();
-        assert!(!content.contains("llm.context_assembly.tool_result_compacted"));
-    }
-
-    #[test]
-    fn validation_repair_packet_preserves_latest_failed_validation() {
-        let trace = TraceRecorder::in_memory();
-        let mut messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
-        messages.push(LlmMessage {
-            role: MessageRole::Tool,
-            content: Some("old-read".repeat(1_000)),
-            tool_calls: Some(vec![LlmToolCall {
-                id: Some("call-1".to_string()),
-                name: "read_file".to_string(),
-                arguments: HashMap::new(),
-            }]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-        let failed_validation = serde_json::json!({
-            "validation_probe": true,
-            "success": false,
-            "repair_required": { "command": "cargo test" },
-            "stdout": "failure".repeat(1_000)
-        })
-        .to_string();
-        messages.push(LlmMessage {
-            role: MessageRole::Tool,
-            content: Some(failed_validation),
-            tool_calls: Some(vec![LlmToolCall {
-                id: Some("call-2".to_string()),
-                name: "shell_command".to_string(),
-                arguments: HashMap::new(),
-            }]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-        messages.push(LlmMessage {
-            role: MessageRole::Tool,
-            content: Some("latest-small".to_string()),
-            tool_calls: Some(vec![LlmToolCall {
-                id: Some("call-3".to_string()),
-                name: "read_file".to_string(),
-                arguments: HashMap::new(),
-            }]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-
-        compact_retained_tool_results(
-            &mut messages,
-            &[],
-            &trace,
-            1,
-            2,
-            TranscriptPolicy::ValidationRepairPacket,
-            Some(1_000),
-        )
-        .unwrap();
-
-        assert!(
-            messages[2]
-                .content
-                .as_deref()
-                .unwrap()
-                .starts_with(TOOL_RESULT_SUMMARY_PREFIX)
-        );
-        assert!(
-            messages[3]
-                .content
-                .as_deref()
-                .unwrap()
-                .contains("\"validation_probe\":true")
-        );
-    }
-
-    #[test]
-    fn summarized_repair_handoff_uses_repair_packet_compaction_only_under_red_pressure() {
-        let trace = TraceRecorder::in_memory();
-        let failed_validation = serde_json::json!({
-            "validation_probe": true,
-            "success": false,
-            "repair_required": { "command": "cargo test" },
-            "stdout": "failure".repeat(2_000)
-        })
-        .to_string();
-        let mut messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
-        for index in 0..=RETAIN_RAW_TOOL_RESULT_RECENT_COUNT {
-            messages.push(LlmMessage {
-                role: MessageRole::Tool,
-                content: Some(format!("old-read-{index}").repeat(1_200)),
-                tool_calls: Some(vec![LlmToolCall {
-                    id: Some(format!("call-{index}")),
-                    name: "read_file".to_string(),
-                    arguments: HashMap::new(),
-                }]),
-                image_paths: None,
-                reasoning_content: None,
-                native_items: None,
-            });
-        }
-        messages.push(LlmMessage {
-            role: MessageRole::Tool,
-            content: Some(failed_validation),
-            tool_calls: Some(vec![LlmToolCall {
-                id: Some("validation-call".to_string()),
-                name: "shell_command".to_string(),
-                arguments: HashMap::new(),
-            }]),
-            image_paths: None,
-            reasoning_content: None,
-            native_items: None,
-        });
-
-        compact_retained_tool_results(
-            &mut messages,
-            &[],
-            &trace,
-            4,
-            8,
-            TranscriptPolicy::SummarizedRepairHandoff,
-            Some(1_000),
-        )
-        .unwrap();
-
-        let raw_tool_count = messages
-            .iter()
-            .filter(|message| {
-                message.role == MessageRole::Tool
-                    && !message
-                        .content
-                        .as_deref()
-                        .unwrap_or_default()
-                        .starts_with(TOOL_RESULT_SUMMARY_PREFIX)
-            })
-            .count();
-        assert_eq!(raw_tool_count, REPAIR_HANDOFF_RAW_TOOL_RESULT_RECENT_COUNT);
-        assert!(
-            messages
-                .last()
-                .and_then(|message| message.content.as_deref())
-                .is_some_and(|content| content.contains("\"validation_probe\":true"))
-        );
-        let content = trace.recorded_jsonl();
-        assert!(content.contains("\"kind\":\"llm.context_assembly.validation_repair_handoff\""));
-        assert!(content.contains("\"effective_repair_handoff\":true"));
-    }
-
-    #[test]
-    fn pressure_bands_are_trace_visible() {
-        assert_eq!(pressure_band(None), "unknown");
-        assert_eq!(pressure_band(Some(0.10)), "green");
-        assert_eq!(pressure_band(Some(0.20)), "yellow");
-        assert_eq!(pressure_band(Some(0.30)), "orange");
-        assert_eq!(pressure_band(Some(0.50)), "red");
     }
 
     #[test]
@@ -7993,37 +2563,6 @@ mod tests {
         );
 
         assert_eq!(state, ModelProgressState::Generating);
-    }
-
-    #[test]
-    fn progress_status_records_automatic_interrupt() {
-        let trace = TraceRecorder::in_memory();
-        let projection = ModelProgressProjection {
-            conservative_tokens_per_second: 1.0,
-            sample_count: 0,
-            expected_max_seconds: 30.0,
-            allowed_seconds: 60.0,
-        };
-
-        trace_model_progress_status(ModelProgressStatusInput {
-            trace: &trace,
-            turn: 1,
-            llm_call_depth: 2,
-            model: "test-model",
-            progress_state: ModelProgressState::Stalled,
-            elapsed: Duration::from_secs(61),
-            seconds_since_observable_progress: 61.0,
-            projection: &projection,
-            runner_activity: None,
-            stalled_candidate_checks: STALLED_CONFIRMATION_CHECKS,
-            automatic_interrupt: true,
-        })
-        .unwrap();
-
-        let content = trace.recorded_jsonl();
-        assert!(content.contains("\"progress_state\":\"Stalled\""));
-        assert!(content.contains("\"automatic_interrupt\":true"));
-        assert!(content.contains("\"projected_allowance_exceeded\":true"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -8411,22 +2950,745 @@ mod tests {
         assert!(content.contains("\"call_content_chars\":0"));
     }
 
-    #[test]
-    fn parses_macmon_gpu_usage_fraction_as_percent() {
-        let output = r#"{"gpu_usage":[338,0.08696959912776947],"gpu_power":0.4}"#;
-
-        let utilization = parse_macmon_gpu_utilization(output);
-
-        assert!(matches!(utilization, Some(value) if (value - 8.696959912776947).abs() < 0.0001));
+    /// The events after [`CALL_OPENING`], each with its whole payload.
+    fn events_after_opening(content: &str) -> Vec<(String, Value)> {
+        assert_eq!(&event_kinds(content)[..CALL_OPENING.len()], CALL_OPENING);
+        content
+            .lines()
+            .skip(CALL_OPENING.len())
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|event| {
+                (
+                    event["kind"].as_str().unwrap().to_string(),
+                    event["payload"].clone(),
+                )
+            })
+            .collect()
     }
 
-    #[test]
-    fn parses_macmon_gpu_usage_percent_without_scaling() {
-        let output = r#"{"gpu_usage":[338,42.5],"gpu_power":0.4}"#;
+    fn expected_events<const N: usize>(events: [(&str, Value); N]) -> Vec<(String, Value)> {
+        events
+            .into_iter()
+            .map(|(kind, payload)| (kind.to_string(), payload))
+            .collect()
+    }
 
-        let utilization = parse_macmon_gpu_utilization(output);
+    /// The `llm.context_assembly.response` payload of a call on turn 1 that
+    /// streamed nothing, with `changes` applied.
+    fn response_payload(changes: Value) -> Value {
+        let mut payload = json!({
+            "turn": 1,
+            "llm_call_depth": 0,
+            "duration_ms": 0,
+            "time_to_first_token_ms": null,
+            "first_token_kind": null,
+            "request_duration_ms": null,
+            "content_chars": 0,
+            "content_estimated_tokens": 0,
+            "thinking_chars": 0,
+            "turn_thinking_chars": 0,
+            "thinking_chunk_count": 0,
+            "stream_progress_frame_count": 0,
+            "call_stream_progress_frame_count": 0,
+            "tool_call_progress_frame_count": 0,
+            "call_tool_call_progress_frame_count": 0,
+            "final_progress_state": "Generating",
+            "tool_call_count": 0,
+            "tool_call_names": [],
+        });
+        for (field, value) in changes.as_object().unwrap() {
+            assert!(payload.get(field).is_some(), "unknown field {field}");
+            payload[field] = value.clone();
+        }
+        payload
+    }
 
-        assert_eq!(utilization, Some(42.5));
+    /// The `agent.stream.finished` payload of a one-call turn.
+    fn finished_payload(turn: usize, content: [usize; 2], thinking: [usize; 2]) -> Value {
+        json!({
+            "turn": turn,
+            "chunks": content[0],
+            "chars": content[1],
+            "thinking_chunks": thinking[0],
+            "thinking_chars": thinking[1],
+            "llm_call_count": 1,
+        })
+    }
+
+    /// The `llm.stream.metrics` and `llm.throughput.sample` payloads of
+    /// `stream_metrics(eval_count)` before any thinking.
+    fn metrics_payloads(eval_count: u64, expected_output_tokens: usize) -> [Value; 2] {
+        [
+            json!({
+                "turn": 1,
+                "llm_call_depth": 0,
+                "provider": "test",
+                "total_duration_ns": null,
+                "load_duration_ns": null,
+                "prompt_eval_count": null,
+                "prompt_eval_duration_ns": null,
+                "eval_count": eval_count,
+                "eval_duration_ns": 1_000_000_000,
+                "tokens_per_second": eval_count as f64,
+                "packet_type": "multi-file-patch",
+                "expected_output_tokens": expected_output_tokens,
+                "context_band": "green",
+                "turn_thinking_chars": 0,
+                "call_thinking_chars": 0,
+            }),
+            json!({
+                "timestamp": "1970-01-01T00:00:00Z",
+                "model": "fake-model",
+                "provider": "test",
+                "host_signature": host_signature(),
+                "context_band": "green",
+                "packet_type": "multi-file-patch",
+                "expected_output_tokens": expected_output_tokens,
+                "turn": 1,
+                "llm_call_depth": 0,
+                "prompt_eval_count": null,
+                "prompt_eval_duration_ns": null,
+                "eval_count": eval_count,
+                "eval_duration_ns": 1_000_000_000,
+                "tokens_per_second": eval_count as f64,
+            }),
+        ]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_event_payloads_pin_the_projection_and_opening_status() {
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress {
+            samples: StdMutex::new(vec![ThroughputSample {
+                model: "fake-model".to_string(),
+                host_signature: host_signature(),
+                ..throughput_record("omlx", 2.0)
+            }]),
+            ..Default::default()
+        };
+        let gateway = ScriptedGateway::new(vec![vec![]]);
+
+        stream_in_memory(stream_request(&gateway, &trace, &progress))
+            .await
+            .unwrap();
+
+        let content = trace.recorded_jsonl();
+        // 60 s warm-up, 4,096 tokens at 2 tokens/s and 120 s slack, doubled.
+        assert_eq!(
+            trace_payloads(&content, "llm.stream.projection"),
+            [json!({
+                "turn": 1,
+                "llm_call_depth": 0,
+                "model": "fake-model",
+                "packet_type": "multi-file-patch",
+                "expected_output_tokens": 4_096,
+                "context_band": "green",
+                "warmup_seconds": 60.0,
+                "tool_call_json_slack_seconds": 120.0,
+                "variance_multiplier": 2.0,
+                "conservative_tokens_per_second": 2.0,
+                "throughput_sample_count": 1,
+                "expected_max_seconds": 2_228.0,
+                "allowed_seconds": 4_456.0,
+                "initial_progress_state": "WaitingForFirstToken",
+            })]
+        );
+        assert_eq!(
+            trace_payloads(&content, "llm.progress.status"),
+            [json!({
+                "turn": 1,
+                "llm_call_depth": 0,
+                "model": "fake-model",
+                "progress_state": "WaitingForFirstToken",
+                "elapsed_seconds": 0.0,
+                "seconds_since_observable_progress": 0.0,
+                "allowed_seconds": 4_456.0,
+                "projected_allowance_exceeded": false,
+                "runner_activity_evidence": false,
+                "runner_inactivity_evidence": false,
+                "runner_activity": null,
+                "stalled_candidate_checks": 0,
+                "automatic_interrupt": false,
+            })]
+        );
+        assert_eq!(
+            events_after_opening(&content),
+            expected_events([
+                (
+                    "llm.context_assembly.response",
+                    response_payload(json!({"final_progress_state": "WaitingForFirstToken"})),
+                ),
+                ("agent.stream.finished", finished_payload(1, [0, 0], [0, 0])),
+            ])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_event_payloads_pin_an_ordinary_call_in_order() {
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let mut done_frame = stream_progress(1, 5, 1, 2);
+        done_frame.done = true;
+        let metrics = StreamMetrics {
+            total_duration_ns: Some(5),
+            load_duration_ns: Some(1),
+            prompt_eval_count: Some(7),
+            prompt_eval_duration_ns: Some(2),
+            time_to_first_token_ms: Some(11),
+            first_token_kind: Some("thinking".to_string()),
+            request_duration_ms: Some(22),
+            ..stream_metrics(3)
+        };
+        let gateway = ScriptedGateway::new(vec![vec![
+            StreamChunk::Thinking("Plan.".to_string()),
+            StreamChunk::Progress(stream_progress(0, 5, 0, 0)),
+            StreamChunk::Content("Hello".to_string()),
+            StreamChunk::Content(" world".to_string()),
+            StreamChunk::Progress(done_frame),
+            StreamChunk::Metrics(metrics),
+        ]]);
+
+        let result = stream_in_memory(stream_request(&gateway, &trace, &progress))
+            .await
+            .unwrap();
+
+        assert_eq!(result.response, "Hello world");
+        let [mut metrics_event, mut sample] = metrics_payloads(3, 4_096);
+        for (field, value) in [
+            ("total_duration_ns", 5),
+            ("load_duration_ns", 1),
+            ("turn_thinking_chars", 5),
+            ("call_thinking_chars", 5),
+        ] {
+            metrics_event[field] = json!(value);
+        }
+        for payload in [&mut metrics_event, &mut sample] {
+            payload["prompt_eval_count"] = json!(7);
+            payload["prompt_eval_duration_ns"] = json!(2);
+        }
+        assert_eq!(
+            events_after_opening(&trace.recorded_jsonl()),
+            expected_events([
+                (
+                    "llm.stream.thinking",
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "chunk": 1,
+                        "call_chunk": 1,
+                        "chars": 5,
+                        "total_thinking_chars": 5,
+                        "call_thinking_chars": 5,
+                        "preview": "Plan.",
+                    }),
+                ),
+                (
+                    "llm.stream.progress",
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "provider": "test",
+                        "frame_index": 0,
+                        "done": false,
+                        "content_chars": 5,
+                        "thinking_chars": 0,
+                        "tool_call_count": 0,
+                        "accumulated_tool_call_count": 0,
+                        "stream_progress_frame_count": 1,
+                        "call_stream_progress_frame_count": 1,
+                        "tool_call_progress_frame_count": 0,
+                        "call_tool_call_progress_frame_count": 0,
+                        "progress_state": "Generating",
+                    }),
+                ),
+                (
+                    "agent.stream.chunk",
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "chunk": 1,
+                        "chars": 5,
+                        "total_chars": 5,
+                        "preview": "Hello",
+                    }),
+                ),
+                (
+                    "agent.stream.chunk",
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "chunk": 2,
+                        "chars": 6,
+                        "total_chars": 11,
+                        "preview": " world",
+                    }),
+                ),
+                (
+                    "llm.stream.progress",
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "provider": "test",
+                        "frame_index": 1,
+                        "done": true,
+                        "content_chars": 5,
+                        "thinking_chars": 0,
+                        "tool_call_count": 1,
+                        "accumulated_tool_call_count": 2,
+                        "stream_progress_frame_count": 2,
+                        "call_stream_progress_frame_count": 2,
+                        "tool_call_progress_frame_count": 1,
+                        "call_tool_call_progress_frame_count": 1,
+                        "progress_state": "DoneFrame",
+                    }),
+                ),
+                ("llm.stream.metrics", metrics_event),
+                ("llm.throughput.sample", sample),
+                (
+                    "llm.context_assembly.response",
+                    response_payload(json!({
+                        "time_to_first_token_ms": 11,
+                        "first_token_kind": "thinking",
+                        "request_duration_ms": 22,
+                        "content_chars": 11,
+                        "content_estimated_tokens": 3,
+                        "thinking_chars": 5,
+                        "turn_thinking_chars": 5,
+                        "thinking_chunk_count": 1,
+                        "stream_progress_frame_count": 2,
+                        "call_stream_progress_frame_count": 2,
+                        "tool_call_progress_frame_count": 1,
+                        "call_tool_call_progress_frame_count": 1,
+                        "final_progress_state": "GeneratingToolCall",
+                    })),
+                ),
+                (
+                    "agent.stream.finished",
+                    finished_payload(1, [2, 11], [1, 5]),
+                ),
+            ])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_event_payloads_pin_tool_calls_and_the_response_that_names_them() {
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("echo"))];
+        let gateway = ScriptedGateway::new(vec![
+            vec![tool_call_chunk(
+                "echo",
+                HashMap::from([("value".to_string(), json!("ok"))]),
+            )],
+            vec![],
+        ]);
+
+        stream_in_memory(StreamResponseRequest {
+            tools: &tools,
+            completion_config: stream_config(2),
+            ..stream_request(&gateway, &trace, &progress)
+        })
+        .await
+        .unwrap();
+
+        let events = events_after_opening(&trace.recorded_jsonl());
+        let arguments = r#"{"value":"ok"}"#;
+        assert_eq!(
+            events[..3],
+            expected_events([
+                (
+                    crate::runtime_events::LLM_STREAM_TOOL_CALLS_COMPLETED,
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "tool_call_count": 1,
+                        "tool_call_names": ["echo"],
+                    }),
+                ),
+                (
+                    crate::runtime_events::LLM_RESPONSE_TOOL_CALL_NORMALIZED,
+                    json!({
+                        "schema_version": "response_tool_call.v1",
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "response_index": 0,
+                        "response_tool_call_count": 1,
+                        "tool_call_id": "call-echo",
+                        "tool_name": "echo",
+                        "argument_keys": ["value"],
+                        "arguments_json": arguments,
+                        "arguments_preview": arguments,
+                        "arguments_complete": true,
+                        "arguments_json_chars": 14,
+                        "arguments_sha256": sha256_hex(arguments.as_bytes()),
+                    }),
+                ),
+                (
+                    "llm.context_assembly.response",
+                    response_payload(json!({
+                        "final_progress_state": "GeneratingToolCall",
+                        "tool_call_count": 1,
+                        "tool_call_names": ["echo"],
+                    })),
+                ),
+            ])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_event_payloads_pin_a_stall_interrupt() {
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+
+        let error = stream_in_memory(StreamResponseRequest {
+            limits: StreamLimits {
+                expected_output_tokens: 1,
+                ..STREAM_LIMITS
+            },
+            ..stream_request(&NeverYieldGateway, &trace, &progress)
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "interrupted stalled model call after 420.000s; projected allowance was 362.000s"
+        );
+        let runner_activity = json!({
+            "source": "test reliable activity channels",
+            "process_active": false,
+            "model_loaded": false,
+            "accelerator_resident": false,
+            "accelerator_label": null,
+            "gpu_utilization_percent": 0.0,
+            "raw_summary": null,
+            "error": null,
+        });
+        let status = |state: &str, elapsed: f64, checks: usize, interrupt: bool| {
+            json!({
+                "turn": 1,
+                "llm_call_depth": 0,
+                "model": "fake-model",
+                "progress_state": state,
+                "elapsed_seconds": elapsed,
+                "seconds_since_observable_progress": elapsed,
+                "allowed_seconds": 362.0,
+                "projected_allowance_exceeded": elapsed > 362.0,
+                "runner_activity_evidence": false,
+                "runner_inactivity_evidence": true,
+                "runner_activity": runner_activity,
+                "stalled_candidate_checks": checks,
+                "automatic_interrupt": interrupt,
+            })
+        };
+        let events = events_after_opening(&trace.recorded_jsonl());
+        assert_eq!(events.len(), 15);
+        assert_eq!(
+            events[11..],
+            expected_events([
+                (
+                    "llm.progress.status",
+                    status("WaitingForFirstToken", 360.0, 0, false),
+                ),
+                (
+                    "llm.progress.status",
+                    status("PossiblyStalled", 390.0, 1, false),
+                ),
+                ("llm.progress.status", status("Stalled", 420.0, 1, true)),
+                (
+                    "llm.progress.interrupted",
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "model": "fake-model",
+                        "progress_state": "Stalled",
+                        "elapsed_seconds": 420.0,
+                        "allowed_seconds": 362.0,
+                        "seconds_since_observable_progress": 420.0,
+                        "stalled_candidate_checks": 1,
+                        "runner_activity": runner_activity,
+                    }),
+                ),
+            ])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_event_payloads_pin_an_action_boundary_interrupt() {
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let filler = "x".repeat(ACTION_BOUNDARY_INTENT_HIT_GAP_TOKENS * 4);
+        let gateway = ScriptedGateway::new(vec![vec![
+            StreamChunk::Thinking("Let me write it. ".to_string()),
+            StreamChunk::Thinking(filler.clone()),
+        ]]);
+
+        stream_in_memory(StreamResponseRequest {
+            limits: StreamLimits {
+                action_boundary_interrupt_tokens: 1,
+                ..STREAM_LIMITS
+            },
+            ..stream_request(&gateway, &trace, &progress)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            events_after_opening(&trace.recorded_jsonl())[1..],
+            expected_events([
+                (
+                    "llm.stream.thinking",
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "chunk": 2,
+                        "call_chunk": 2,
+                        "chars": 2_048,
+                        "total_thinking_chars": 2_065,
+                        "call_thinking_chars": 2_065,
+                        "preview": filler[..240],
+                    }),
+                ),
+                (
+                    "agent.action_boundary.interrupted",
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "call_thinking_chars": 2_065,
+                        "call_thinking_estimated_tokens": 517,
+                        "action_boundary_interrupt_tokens": 1,
+                        "action_intent_hits": 2,
+                        "hit_limit": 2,
+                        "latest_preview": format!("Let me write it. {}", &filler[..223]),
+                    }),
+                ),
+                (
+                    "llm.context_assembly.response",
+                    response_payload(json!({
+                        "thinking_chars": 2_065,
+                        "turn_thinking_chars": 2_065,
+                        "thinking_chunk_count": 2,
+                    })),
+                ),
+                (
+                    "agent.stream.finished",
+                    finished_payload(1, [0, 0], [2, 2_065]),
+                ),
+            ])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_event_payloads_pin_the_thinking_only_and_repair_exit_interrupts() {
+        let thinking = "Still thinking about it.";
+        let limits = StreamLimits {
+            max_thinking_only_tokens: 1,
+            ..STREAM_LIMITS
+        };
+        let cases = [
+            (
+                false,
+                limits,
+                crate::runtime_events::LLM_THINKING_ONLY_STREAM_ACTION_TRANSITIONED,
+                json!({"max_thinking_only_tokens": 1, "next_policy": "action_only_turn"}),
+            ),
+            (
+                true,
+                StreamLimits {
+                    max_thinking_only_tokens: 0,
+                    repair_exit_thinking_tokens: 1,
+                    ..STREAM_LIMITS
+                },
+                "agent.validation.repair_exit_interrupted",
+                json!({"max_thinking_only_tokens": 0, "repair_exit_thinking_tokens": 1}),
+            ),
+        ];
+        for (validation_repair_active, limits, kind, extra) in cases {
+            let trace = TraceRecorder::in_memory();
+            let progress = FakeProgress::default();
+            let gateway =
+                ScriptedGateway::new(vec![vec![StreamChunk::Thinking(thinking.to_string())]]);
+
+            let result = stream_in_memory(StreamResponseRequest {
+                validation_repair_active,
+                limits,
+                ..stream_request(&gateway, &trace, &progress)
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(
+                result.repair_no_content_interrupted,
+                validation_repair_active
+            );
+            let mut interrupt = json!({
+                "turn": 1,
+                "llm_call_depth": 0,
+                "call_thinking_chars": 24,
+                "call_thinking_estimated_tokens": 6,
+                "expected_output_tokens": 4_096,
+                "thinking_chunk_count": 1,
+                "content_chars": 0,
+                "tool_call_count": 0,
+                "call_tool_call_progress_frame_count": 0,
+                "latest_preview": thinking,
+            });
+            interrupt
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(
+                events_after_opening(&trace.recorded_jsonl())[1..],
+                expected_events([
+                    (kind, interrupt),
+                    (
+                        "llm.context_assembly.response",
+                        response_payload(json!({
+                            "thinking_chars": 24,
+                            "turn_thinking_chars": 24,
+                            "thinking_chunk_count": 1,
+                        })),
+                    ),
+                    (
+                        "agent.stream.finished",
+                        finished_payload(1, [0, 0], [1, 24]),
+                    ),
+                ])
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_event_payloads_pin_a_repair_no_content_interrupt() {
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let frames = (0..REPAIR_NO_CONTENT_PROGRESS_FRAME_LIMIT)
+            .map(|index| StreamChunk::Progress(stream_progress(index, 0, 0, 0)))
+            .collect::<Vec<_>>();
+        let gateway = ScriptedGateway::new(vec![frames]);
+
+        stream_in_memory(StreamResponseRequest {
+            validation_repair_active: true,
+            ..stream_request(&gateway, &trace, &progress)
+        })
+        .await
+        .unwrap();
+
+        let events = events_after_opening(&trace.recorded_jsonl());
+        assert!(
+            events[..1_024]
+                .iter()
+                .all(|(kind, _)| kind == "llm.stream.progress")
+        );
+        assert_eq!(
+            events[1_024..],
+            expected_events([
+                (
+                    "agent.validation.repair_no_content_interrupted",
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "expected_output_tokens": 4_096,
+                        "progress_frame_limit": 1_024,
+                        "call_stream_progress_frame_count": 1_024,
+                        "call_tool_call_progress_frame_count": 0,
+                        "stream_progress_frame_count": 1_024,
+                        "tool_call_progress_frame_count": 0,
+                        "turn_content_chars": 0,
+                        "call_content_chars": 0,
+                        "turn_thinking_chars": 0,
+                        "call_thinking_chars": 0,
+                        "validation_repair_active": true,
+                    }),
+                ),
+                (
+                    "llm.context_assembly.response",
+                    response_payload(json!({
+                        "stream_progress_frame_count": 1_024,
+                        "call_stream_progress_frame_count": 1_024,
+                        "final_progress_state": "WaitingForFirstToken",
+                    })),
+                ),
+                ("agent.stream.finished", finished_payload(1, [0, 0], [0, 0])),
+            ])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_event_payloads_pin_metrics_and_sample_before_a_no_content_hard_stop() {
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Metrics(stream_metrics(21))]]);
+
+        let error = stream_in_memory(StreamResponseRequest {
+            limits: StreamLimits {
+                expected_output_tokens: 1,
+                ..STREAM_LIMITS
+            },
+            ..stream_request(&gateway, &trace, &progress)
+        })
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains(
+            "no assistant content after 21 observed output tokens since the latest content or \
+             tool call; expected output budget was 1"
+        ));
+        assert_eq!(progress.throughput_samples().len(), 1);
+        let [metrics_event, sample] = metrics_payloads(21, 1);
+        assert_eq!(
+            events_after_opening(&trace.recorded_jsonl()),
+            expected_events([
+                ("llm.stream.metrics", metrics_event),
+                ("llm.throughput.sample", sample),
+                (
+                    "llm.no_content_stream.hard_failed",
+                    json!({
+                        "turn": 1,
+                        "llm_call_depth": 0,
+                        "observed_output_tokens_without_assistant_content": 21,
+                        "expected_output_tokens": 1,
+                        "multiplier": 20,
+                        "limit": 20,
+                        "turn_content_chars": 0,
+                        "call_content_chars": 0,
+                        "turn_thinking_chars": 0,
+                        "call_thinking_chars": 0,
+                        "tool_call_progress_frame_count": 0,
+                        "stream_progress_frame_count": 0,
+                    }),
+                ),
+            ])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_event_payloads_pin_a_failed_stream() {
+        let trace = TraceRecorder::in_memory();
+        let progress = FakeProgress::default();
+        let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Content("Half".to_string())]])
+            .failing_with(mojentic::error::MojenticError::GatewayError(
+                "connection reset".to_string(),
+            ));
+
+        let error = stream_in_memory(stream_request(&gateway, &trace, &progress))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "LLM gateway error: connection reset");
+        assert_eq!(
+            events_after_opening(&trace.recorded_jsonl())[1..],
+            expected_events([(
+                "agent.stream.failed",
+                json!({
+                    "turn": 1,
+                    "llm_call_depth": 0,
+                    "chunks": 1,
+                    "chars": 4,
+                    "error": "LLM gateway error: connection reset",
+                }),
+            )])
+        );
     }
 
     #[test]
@@ -8663,287 +3925,6 @@ mod tests {
             decide("I will inspect the failing clippy warning."),
             CompletionDecision::PromptRepair
         );
-    }
-
-    #[test]
-    fn successful_validation_terminalization_requires_new_passing_validation() {
-        let before = repair_policy_snapshot(1, 0, None, BTreeMap::new());
-        let mut after = repair_policy_snapshot(1, 1, None, BTreeMap::new());
-        after.latest_successful_validation_after_write = Some(SuccessfulValidationSnapshot {
-            command: "cargo test focused".to_string(),
-            command_family: "cargo test".to_string(),
-            status: Some(0),
-            total_shell_probes: 1,
-            total_write_operations: 1,
-        });
-
-        let decision = should_terminalize_after_successful_validation(&before, &after, &[]);
-
-        assert_eq!(
-            decision.map(|validation| validation.command),
-            Some("cargo test focused".to_string())
-        );
-
-        let mut dirty_after = after.clone();
-        dirty_after.validation_required_after_write = true;
-        assert!(
-            should_terminalize_after_successful_validation(&before, &dirty_after, &[]).is_none()
-        );
-
-        let mut stale_before = before;
-        stale_before.total_shell_probes = 1;
-        assert!(
-            should_terminalize_after_successful_validation(&stale_before, &after, &[]).is_none()
-        );
-    }
-
-    // `requested_validation_parser_extracts_shell_validation_commands` and
-    // `requested_validation_parser_ignores_masked_success_commands` moved to
-    // `contract.rs` alongside `requested_validation_commands` itself (see
-    // GENERALIZATION_PLAN.md Slice 2).
-
-    #[test]
-    fn validation_matching_rejects_masked_success_commands() {
-        let requested = vec!["cargo build".to_string()];
-
-        assert!(!validation_matches_requested_command(
-            "cargo build 2>&1 || true",
-            &requested
-        ));
-        assert!(!validation_matches_requested_command(
-            "cargo build || exit 0",
-            &requested
-        ));
-        assert!(!validation_matches_requested_command(
-            "cargo build || :",
-            &requested
-        ));
-        assert!(!validation_matches_requested_command(
-            "cargo build ; true",
-            &requested
-        ));
-        assert!(validation_matches_requested_command(
-            "cargo build 2>&1",
-            &requested
-        ));
-    }
-
-    #[test]
-    fn successful_validation_terminalization_requires_requested_command_match() {
-        let before = repair_policy_snapshot(1, 0, None, BTreeMap::new());
-        let requested = vec![
-            "cargo test test_deterministic_simulation_terminates_and_reports_summary".to_string(),
-        ];
-        let mut after = repair_policy_snapshot(1, 1, None, BTreeMap::new());
-        after.latest_successful_validation_after_write = Some(SuccessfulValidationSnapshot {
-            command: "cargo build 2>&1".to_string(),
-            command_family: "cargo build".to_string(),
-            status: Some(0),
-            total_shell_probes: 1,
-            total_write_operations: 1,
-        });
-
-        assert!(
-            should_terminalize_after_successful_validation(&before, &after, &requested).is_none()
-        );
-
-        after.latest_successful_validation_after_write = Some(SuccessfulValidationSnapshot {
-            command: "cargo test test_deterministic_simulation_terminates_and_reports_summary 2>&1"
-                .to_string(),
-            command_family: "cargo test".to_string(),
-            status: Some(0),
-            total_shell_probes: 1,
-            total_write_operations: 1,
-        });
-
-        assert_eq!(
-            should_terminalize_after_successful_validation(&before, &after, &requested)
-                .map(|validation| validation.command),
-            Some(
-                "cargo test test_deterministic_simulation_terminates_and_reports_summary 2>&1"
-                    .to_string()
-            )
-        );
-    }
-
-    #[test]
-    fn successful_validation_terminalization_rejects_masked_success_commands() {
-        let before = repair_policy_snapshot(1, 0, None, BTreeMap::new());
-        let requested = vec!["cargo build".to_string()];
-        let mut after = repair_policy_snapshot(1, 1, None, BTreeMap::new());
-        after.latest_successful_validation_after_write = Some(SuccessfulValidationSnapshot {
-            command: "cargo build 2>&1 || true".to_string(),
-            command_family: "cargo build".to_string(),
-            status: Some(0),
-            total_shell_probes: 1,
-            total_write_operations: 1,
-        });
-
-        assert!(
-            should_terminalize_after_successful_validation(&before, &after, &requested).is_none()
-        );
-    }
-
-    #[test]
-    fn successful_validation_done_prompt_forbids_more_tools() {
-        let prompt = successful_validation_done_prompt(&SuccessfulValidationSnapshot {
-            command: "cargo test focused".to_string(),
-            command_family: "cargo test".to_string(),
-            status: Some(0),
-            total_shell_probes: 1,
-            total_write_operations: 1,
-        });
-
-        assert!(prompt.contains("has passed"));
-        assert!(prompt.contains("Do not call any more tools"));
-        assert!(prompt.contains("Reply exactly DONE"));
-    }
-
-    #[test]
-    fn empty_response_prompt_escalates_after_repeated_true_empty_turns() {
-        assert!(empty_response_prompt(1).contains("previous turn ended"));
-        let third = empty_response_prompt(EMPTY_RESPONSE_ESCALATION_TURNS);
-        assert!(third.contains("Empty-response escalation is active"));
-        assert!(third.contains("one bounded step"));
-    }
-
-    #[test]
-    fn dirty_action_boundary_prompt_requires_fresh_probe_before_more_writes() {
-        let prompt = action_boundary_interrupt_prompt_text(
-            &ActionBoundaryInterrupt {
-                turn: 2,
-                llm_call_depth: 1,
-                call_thinking_chars: 65_536,
-                call_thinking_estimated_tokens: 16_384,
-                action_boundary_interrupt_tokens: 16_384,
-                action_intent_hits: 4,
-                hit_limit: 2,
-                latest_preview: "I will write it now".to_string(),
-            },
-            1,
-            false,
-            true,
-        );
-
-        assert!(prompt.contains("workspace has unvalidated source changes"));
-        assert!(prompt.contains("exactly one fresh deterministic validation"));
-        assert!(prompt.contains("Do not write again before observing that feedback"));
-    }
-
-    #[test]
-    fn validation_repair_prompt_carries_failure_evidence() {
-        let prompt = validation_repair_prompt(&ValidationRepairSnapshot {
-            active: true,
-            command: "cargo test".to_string(),
-            command_family: "cargo test".to_string(),
-            status: Some(101),
-            failure_text: "error[E0425]: cannot find value".to_string(),
-            failure_details: vec![
-                "tests::invader_shot_removed_when_leaving_bottom_edge".to_string(),
-                "thread 'tests::invader_shot_removed_when_leaving_bottom_edge' panicked at src/lib.rs:739:9:"
-                    .to_string(),
-            ],
-            repeated_command_family_count: 2,
-            repeated_failure_summary_count: 1,
-        });
-
-        assert!(prompt.contains("Failing command: cargo test"));
-        assert!(prompt.contains("Failure text: error[E0425]: cannot find value"));
-        assert!(prompt.contains("Failure details:"));
-        assert!(prompt.contains("tests::invader_shot_removed_when_leaving_bottom_edge"));
-        assert!(prompt.contains("src/lib.rs:739:9"));
-        assert!(prompt.contains("Command family failure count: 2"));
-        assert!(prompt.contains("Validation repair action contract is active"));
-        assert!(prompt.contains("exactly one targeted repair action"));
-        assert!(prompt.contains("one focused source edit"));
-        assert!(!prompt.contains("bounded write"));
-        assert!(!prompt.contains("patch/write_file"));
-        assert!(prompt.contains("one deterministic diagnostic probe"));
-        assert!(prompt.contains("reply FAIL with a concrete blocker"));
-        assert!(prompt.contains("Do not emit a text-only repair plan"));
-    }
-
-    #[test]
-    fn repair_no_action_escalation_prompt_preserves_failure_evidence() {
-        let repair = ValidationRepairSnapshot {
-            active: true,
-            command: "cargo clippy --all-targets".to_string(),
-            command_family: "cargo clippy".to_string(),
-            status: Some(101),
-            failure_text: "error[E0422]: cannot find struct `TextStyle`".to_string(),
-            failure_details: vec!["src/main.rs:12:5".to_string()],
-            repeated_command_family_count: 1,
-            repeated_failure_summary_count: 1,
-        };
-        let second = RepairNoActionDecision {
-            turn: 7,
-            tool_calls_this_turn: 1,
-            reason: RepairNoActionReason::NoRepairAction,
-            consecutive_no_action_turns: 2,
-            escalation_required: true,
-            active_repair: repair,
-            validation_repair_read_paths: BTreeMap::from([("src/main.rs".to_string(), 3)]),
-            total_write_operations_before_turn: 3,
-            total_write_operations_after_turn: 3,
-            total_shell_probes_before_turn: 2,
-            total_shell_probes_after_turn: 2,
-        };
-
-        assert_eq!(second.consecutive_no_action_turns, 2);
-        assert!(second.escalation_required);
-        assert!(matches!(
-            second.reason,
-            RepairNoActionReason::NoRepairAction
-        ));
-        assert_eq!(second.validation_repair_read_paths["src/main.rs"], 3);
-
-        let prompt = validation_repair_no_action_prompt(&second);
-        assert!(prompt.contains("Validation repair escalation is active"));
-        assert!(prompt.contains("Failure details:"));
-        assert!(prompt.contains("src/main.rs:12:5"));
-        assert!(prompt.contains("src/main.rs (3)"));
-        assert!(prompt.contains("exactly one targeted repair action"));
-        assert!(prompt.contains("apply one focused structured edit with edit_file"));
-        assert!(prompt.contains("write_file only after reading the complete file"));
-        assert!(!prompt.contains("bounded write"));
-        assert!(!prompt.contains("patch/write_file"));
-        assert!(prompt.contains("Do not emit a text-only repair plan"));
-    }
-
-    #[test]
-    fn repair_no_action_failure_summary_names_hard_stop_reason() {
-        let summary = repair_no_action_failure_summary(8);
-
-        assert_eq!(
-            summary,
-            "turn 8 made no validation-repair edit or probe after validation failure"
-        );
-    }
-
-    fn repair_policy_snapshot(
-        total_write_operations: usize,
-        total_shell_probes: usize,
-        validation_repair: Option<ValidationRepairSnapshot>,
-        validation_repair_read_paths: BTreeMap<String, usize>,
-    ) -> ToolPolicySnapshot {
-        ToolPolicySnapshot {
-            total_tool_calls: 0,
-            writes_since_shell_probe: 0,
-            writes_since_shell_probe_paths: BTreeMap::new(),
-            validation_required_after_write: false,
-            total_write_operations,
-            total_shell_probes,
-            validation_repair,
-            validation_repair_read_paths,
-            latest_successful_validation_after_write: None,
-            patch_fallbacks: vec![],
-            total_tool_result_chars: 0,
-            total_tool_result_estimated_tokens: 0,
-            max_tool_result_chars: 0,
-            max_tool_result_estimated_tokens: 0,
-            max_tool_result_kind: None,
-            tool_result_chars_by_kind: BTreeMap::new(),
-        }
     }
 
     #[test]
@@ -11337,6 +6318,7 @@ mod tests {
         tool_counts: StdMutex<Vec<usize>>,
         stream_messages: StdMutex<Vec<Vec<LlmMessage>>>,
         reasoning_efforts: StdMutex<Vec<Option<ReasoningEffort>>>,
+        failure: StdMutex<Option<mojentic::error::MojenticError>>,
     }
 
     impl ScriptedGateway {
@@ -11348,6 +6330,7 @@ mod tests {
                 tool_counts: StdMutex::new(Vec::new()),
                 stream_messages: StdMutex::new(Vec::new()),
                 reasoning_efforts: StdMutex::new(Vec::new()),
+                failure: StdMutex::new(None),
             }
         }
 
@@ -11359,7 +6342,14 @@ mod tests {
                 tool_counts: StdMutex::new(Vec::new()),
                 stream_messages: StdMutex::new(Vec::new()),
                 reasoning_efforts: StdMutex::new(Vec::new()),
+                failure: StdMutex::new(None),
             }
+        }
+
+        /// End the first stream with `error` after its scripted chunks.
+        fn failing_with(self, error: mojentic::error::MojenticError) -> Self {
+            *self.failure.lock().unwrap() = Some(error);
+            self
         }
 
         fn tool_counts(&self) -> Vec<usize> {
@@ -11481,7 +6471,10 @@ mod tests {
                 .expect("scripted gateway mutex poisoned")
                 .pop_front()
                 .unwrap_or_default();
-            Box::pin(stream::iter(chunks.into_iter().map(Ok)))
+            let failure = self.failure.lock().unwrap().take();
+            Box::pin(stream::iter(
+                chunks.into_iter().map(Ok).chain(failure.map(Err)),
+            ))
         }
     }
 

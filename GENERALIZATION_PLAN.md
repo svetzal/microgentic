@@ -1001,7 +1001,10 @@ cross-domain generality.
 - Do not switch model families for the next comparison.
 - Do not infer a model capability boundary from the existing one-run matrix.
 - Do not split `agent.rs` and `tools.rs` mechanically before state, event, and
-  contract boundaries have tests.
+  contract boundaries have tests. (Met on 2026-12-25: the state and contract
+  boundaries already had tests, and the `stream_event_payloads_*` tests in
+  `src/agent.rs` pin the model-stream events. The files are now split into
+  `src/agent/` and `src/tools/`.)
 - Do not add a second domain until coding-profile parity is measured.
 
 ## Rollback Conditions

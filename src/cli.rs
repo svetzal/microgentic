@@ -1,24 +1,21 @@
+mod inspection_commands;
+mod planning_commands;
+mod run_commands;
+mod session_commands;
+
 use crate::acceptance_interactions::{
-    AcceptanceInteractionCandidate, DEFAULT_MAX_INTERACTION_OUTPUT_TOKENS,
-    DEFAULT_MAX_INTERACTION_SCENARIOS, author_interaction_evidence_with_gateway,
-    plan_acceptance_interactions_with_gateway,
+    DEFAULT_MAX_INTERACTION_OUTPUT_TOKENS, DEFAULT_MAX_INTERACTION_SCENARIOS,
 };
-use crate::acceptance_plan::{
-    AcceptancePlan, DEFAULT_MAX_PLAN_ITEMS, DEFAULT_MAX_PLAN_OUTPUT_TOKENS,
-    plan_acceptance_with_gateway,
-};
+use crate::acceptance_plan::{DEFAULT_MAX_PLAN_ITEMS, DEFAULT_MAX_PLAN_OUTPUT_TOKENS};
 use crate::agent::{
     AgentRunConfig, Provider, RepairHandoffPolicy, TranscriptPolicy,
     default_expected_output_tokens, default_max_thinking_only_tokens,
-    default_repair_exit_thinking_tokens, run_agent,
+    default_repair_exit_thinking_tokens,
 };
-use crate::baseline::{load_matrix_baseline, summarize_matrix};
 use crate::contract::{Budgets, ContractSource, resolve_contract};
 use crate::outcome::RunOutcome;
 use crate::project_io::RunIo;
-use crate::retry::{SequentialRunConfig, run_sequential};
-use crate::trace_analysis::analyze_trace;
-use crate::transcript::{RenderTranscriptConfig, render_transcript};
+use crate::transcript::RenderTranscriptConfig;
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::io::{IsTerminal, Read, Write};
@@ -379,16 +376,6 @@ impl RunArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plain_replies_drop_surrounding_blank_lines_but_keep_indentation() {
-        assert_eq!(plain_reply("\n\n\nHello.\n\n"), "Hello.");
-        assert_eq!(
-            plain_reply("\r\n    indented\nnext  \n"),
-            "    indented\nnext"
-        );
-        assert_eq!(plain_reply("DONE"), "DONE");
-    }
 
     #[test]
     fn benchmark_grammar_preserves_file_intake_and_runtime_defaults() {
@@ -1167,25 +1154,11 @@ async fn dispatch_cli(
     stderr: &mut (dyn Write + Send),
 ) -> Result<ExitCode> {
     let Some(command) = cli.command else {
-        // The agent file is read once, before the conversation opens, so a
-        // bad name or file is reported on an ordinary terminal.
-        let agent = cli
-            .agent
-            .as_deref()
-            .map(|value| load_agent(value, cli.config.as_deref()))
-            .transpose()?;
-        if !terminal {
-            bail!("interactive mode needs a terminal; try: echo 'Hello!' | microgentic run");
-        }
-        crate::tui::run(
-            cli.config,
-            agent,
-            crate::tui::Overrides {
-                max_tokens: cli.max_tokens,
-                max_model_interactions: cli.max_model_interactions,
-            },
-        )
-        .await?;
+        let overrides = crate::tui::Overrides {
+            max_tokens: cli.max_tokens,
+            max_model_interactions: cli.max_model_interactions,
+        };
+        session_commands::converse(cli.config, cli.agent, overrides, terminal).await?;
         return Ok(ExitCode::SUCCESS);
     };
     if cli.agent.is_some() {
@@ -1203,195 +1176,37 @@ async fn dispatch_cli(
             "--max-model-interactions before a command applies to a new conversation; give it after run, setup, or session resume to configure that command",
         ));
     }
+    let config_path = cli.config.as_deref();
     match command {
-        Command::Session { command } => match command {
-            SessionCommand::List { all, json } => {
-                let io = RunIo::current();
-                let project = io.files().canonicalize(&(io.working_dir)()?)?;
-                let (sessions, warnings) = crate::sessions::list(
-                    io.files(),
-                    &crate::preferences::state_root()?,
-                    (!all).then_some(project.as_path()),
-                )?;
-                for warning in warnings {
-                    writeln!(stderr, "{warning}")?;
-                }
-                if json {
-                    writeln!(stdout, "{}", serde_json::to_string_pretty(&sessions)?)?;
-                } else if sessions.is_empty() {
-                    writeln!(
-                        stdout,
-                        "No saved conversations found. Try microgentic session list --all."
-                    )?;
-                } else {
-                    for session in sessions {
-                        writeln!(
-                            stdout,
-                            "{} · {} · {} UTC",
-                            session.id,
-                            session.status,
-                            session.updated_at.format("%Y-%m-%d %H:%M")
-                        )?;
-                        writeln!(stdout, "  {}", session.intent)?;
-                        writeln!(
-                            stdout,
-                            "  {} · {}",
-                            crate::sessions::plain(&session.project.display().to_string(), 240),
-                            crate::sessions::plain(&session.model, 100)
-                        )?;
-                    }
-                    writeln!(stdout, "Resume with: microgentic session resume SESSION_ID")?;
-                }
-            }
-            SessionCommand::Resume {
-                id,
-                agent,
-                max_tokens,
-                max_model_interactions,
-            } => {
-                if !terminal {
-                    bail!(
-                        "session resume needs a terminal; use microgentic session list --json to inspect saved sessions"
-                    );
-                }
-                crate::tui::resume(
-                    cli.config,
-                    &id,
-                    agent,
-                    crate::tui::Overrides {
-                        max_tokens,
-                        max_model_interactions,
-                    },
-                )
-                .await?;
-            }
-        },
-        Command::Setup(args) => setup(args, cli.config.as_deref(), terminal)?,
+        Command::Session { command } => {
+            session_commands::session(command, cli.config, terminal, stdout, stderr).await?;
+        }
+        Command::Setup(args) => setup(args, config_path, terminal)?,
         Command::Run(run) => {
-            let json = run.json || legacy;
-            let mut config = prepare_run(run, cli.config.as_deref(), legacy)?;
-            if let Some(window) = config.context_window.take() {
-                config.context_window = Some(window.discover(config.provider, &config.model).await);
-            }
-            let summary = run_agent(config).await?;
-            let output = if json {
-                serde_json::to_string_pretty(&summary)?
-            } else {
-                // Models often open a reply with blank lines after thinking or
-                // tool calls; stdout carries the reply itself.
-                plain_reply(&summary.final_summary).to_owned()
-            };
-            writeln!(stdout, "{output}")?;
-            // Plain output says on standard error what the run changed and
-            // checked; JSON carries the same report in the summary.
-            if !json {
-                let lines = crate::run_report::report_lines(&summary.changes, &summary.checks);
-                if !lines.is_empty() {
-                    crate::trace::end_open_stderr_line();
-                    for line in lines {
-                        writeln!(stderr, "microgentic: {line}")?;
-                    }
-                }
-            }
-            // The compatibility executable keeps its historical status; the
-            // public one says on standard error how a run ended when it did
-            // not finish its work, and exits accordingly.
-            if !legacy && !summary.outcome.is_success() {
-                crate::trace::end_open_stderr_line();
-                writeln!(
-                    stderr,
-                    "microgentic: {}; evidence: {}",
-                    summary.outcome,
-                    summary.trace_file.display()
-                )?;
-                return Ok(ExitCode::from(summary.outcome.exit_code()));
-            }
+            return run_commands::run(run, config_path, legacy, stdout, stderr).await;
         }
         Command::ConversationWorker { run, session_state } => {
-            if run.experiment.is_some() || run.goal.is_some() || run.contract.is_some() {
-                bail!("conversation workers cannot accept benchmark contracts or experiments");
-            }
-            let prompt = run
-                .prompt
-                .clone()
-                .context("conversation worker requires --prompt")?;
-            let session_state = absolute(&RunIo::current(), &session_state)?;
-            // The TUI already resolved and sealed its settings at session entry.
-            let config = prepare_run_with_mode(run, cli.config.as_deref(), true, true)?;
-            crate::conversation::run_worker(config, prompt, session_state, cli.config).await?;
+            run_commands::conversation_worker(run, &session_state, cli.config).await?;
         }
-        Command::Benchmark { command } => match command {
-            BenchmarkCommand::Run(run) => {
-                let summary = run_agent(prepare_benchmark_run(run)?).await?;
-                writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
-            }
-            BenchmarkCommand::RunSequential(args) => {
-                let agent = prepare_benchmark_run(args.run)?;
-                let summary = run_sequential(SequentialRunConfig {
-                    agent,
-                    artifact: args.artifact,
-                    expected_artifact: args.expected_artifact,
-                    max_attempts: args.max_attempts,
-                    max_failed_repair_cycles: args.max_failed_repair_cycles,
-                    max_consecutive_unchanged_attempts: args.max_consecutive_unchanged_attempts,
-                })
-                .await?;
-                #[cfg(not(test))]
-                println!("{}", serde_json::to_string_pretty(&summary)?);
-                #[cfg(test)]
-                writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
-            }
-        },
+        Command::Benchmark { command } => run_commands::benchmark(command, stdout).await?,
         Command::RunSequential(args) => {
-            if args.run.agent.is_some() {
-                return Err(usage_error(
-                    "run-sequential does not accept --agent; use it with microgentic run or the conversation",
-                ));
-            }
-            let summary = run_sequential(SequentialRunConfig {
-                agent: prepare_run(args.run, cli.config.as_deref(), legacy)?,
-                artifact: args.artifact,
-                expected_artifact: args.expected_artifact,
-                max_attempts: args.max_attempts,
-                max_failed_repair_cycles: args.max_failed_repair_cycles,
-                max_consecutive_unchanged_attempts: args.max_consecutive_unchanged_attempts,
-            })
-            .await?;
-            #[cfg(not(test))]
-            println!("{}", serde_json::to_string_pretty(&summary)?);
-            #[cfg(test)]
-            writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
+            run_commands::run_sequential(args, config_path, legacy, stdout).await?;
         }
-        Command::AnalyzeTrace { traces } => {
-            let summaries = traces
-                .iter()
-                .map(analyze_trace)
-                .collect::<Result<Vec<_>>>()?;
-            println!("{}", serde_json::to_string_pretty(&summaries)?);
-        }
+        Command::AnalyzeTrace { traces } => inspection_commands::analyze_trace(&traces)?,
         Command::RenderTranscript {
             traces,
             output,
             title,
             evidence,
-        } => {
-            let summary = render_transcript(RenderTranscriptConfig {
-                inputs: traces,
-                output,
-                title,
-                evidence_file: evidence,
-            })?;
-            println!("{}", serde_json::to_string_pretty(&summary)?);
-        }
-        Command::SummarizeMatrix => {
-            let baseline = load_matrix_baseline();
-            let summary = summarize_matrix(&baseline.cells);
-            println!("{}", serde_json::to_string_pretty(&summary)?);
-        }
+        } => inspection_commands::render_transcript(RenderTranscriptConfig {
+            inputs: traces,
+            output,
+            title,
+            evidence_file: evidence,
+        })?,
+        Command::SummarizeMatrix => inspection_commands::matrix_summary()?,
         Command::ResolveContract { goal, contract } => {
-            let source = contract_source(goal, contract)?;
-            let resolved = resolve_contract(source, Budgets::default())?;
-            println!("{}", serde_json::to_string_pretty(&resolved)?);
+            inspection_commands::resolved_contract(goal, contract)?;
         }
         Command::PlanTask {
             goal,
@@ -1401,25 +1216,15 @@ async fn dispatch_cli(
             max_items,
             max_output_tokens,
         } => {
-            if max_items == 0 {
-                bail!("--max-items must be greater than zero");
-            }
-            if max_output_tokens == 0 {
-                bail!("--max-output-tokens must be greater than zero");
-            }
-            let resolved = resolve_contract(contract_source(goal, contract)?, Budgets::default())?;
-            let (provider, model) = advisor.resolve();
-            let gateway = provider.gateway()?;
-            let summary = plan_acceptance_with_gateway(
-                gateway.as_ref(),
-                &model,
-                &resolved.guidance,
+            planning_commands::plan_task(
+                goal,
+                contract,
                 &trace_dir,
+                advisor,
                 max_items,
                 max_output_tokens,
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Command::PlanInteractions {
             goal,
@@ -1430,30 +1235,16 @@ async fn dispatch_cli(
             max_scenarios,
             max_output_tokens,
         } => {
-            if max_scenarios == 0 {
-                bail!("--max-scenarios must be greater than zero");
-            }
-            if max_output_tokens == 0 {
-                bail!("--max-output-tokens must be greater than zero");
-            }
-            let resolved = resolve_contract(contract_source(goal, contract)?, Budgets::default())?;
-            let plan_text = std::fs::read_to_string(&plan)
-                .with_context(|| format!("reading atomic plan file {}", plan.display()))?;
-            let plan: AcceptancePlan = serde_json::from_str(&plan_text)
-                .with_context(|| format!("decoding atomic plan file {}", plan.display()))?;
-            let (provider, model) = advisor.resolve();
-            let gateway = provider.gateway()?;
-            let summary = plan_acceptance_interactions_with_gateway(
-                gateway.as_ref(),
-                &model,
-                &resolved.guidance,
+            planning_commands::plan_interactions(
+                goal,
+                contract,
                 &plan,
                 &trace_dir,
+                advisor,
                 max_scenarios,
                 max_output_tokens,
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Command::AuthorInteractionEvidence {
             goal,
@@ -1464,37 +1255,16 @@ async fn dispatch_cli(
             advisor,
             max_output_tokens,
         } => {
-            if max_output_tokens == 0 {
-                bail!("--max-output-tokens must be greater than zero");
-            }
-            let resolved = resolve_contract(contract_source(goal, contract)?, Budgets::default())?;
-            let plan_text = std::fs::read_to_string(&plan)
-                .with_context(|| format!("reading atomic plan file {}", plan.display()))?;
-            let plan: AcceptancePlan = serde_json::from_str(&plan_text)
-                .with_context(|| format!("decoding atomic plan file {}", plan.display()))?;
-            let candidate_text = std::fs::read_to_string(&candidate).with_context(|| {
-                format!("reading interaction candidate file {}", candidate.display())
-            })?;
-            let candidate: AcceptanceInteractionCandidate = serde_json::from_str(&candidate_text)
-                .with_context(|| {
-                format!(
-                    "decoding interaction candidate file {}",
-                    candidate.display()
-                )
-            })?;
-            let (provider, model) = advisor.resolve();
-            let gateway = provider.gateway()?;
-            let summary = author_interaction_evidence_with_gateway(
-                gateway.as_ref(),
-                &model,
-                &resolved.guidance,
+            planning_commands::author_interaction_evidence(
+                goal,
+                contract,
                 &plan,
                 &candidate,
                 &trace_dir,
+                advisor,
                 max_output_tokens,
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&summary)?);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1505,12 +1275,6 @@ fn usage_error(message: &str) -> anyhow::Error {
     anyhow::Error::new(RunOutcome::Usage {
         message: message.to_string(),
     })
-}
-
-/// The reply without surrounding blank lines or trailing whitespace. Leading
-/// spaces on the first line are kept, so an indented block stays intact.
-fn plain_reply(reply: &str) -> &str {
-    reply.trim_start_matches(['\n', '\r']).trim_end()
 }
 
 const MAX_STDIN_BYTES: u64 = 1024 * 1024;

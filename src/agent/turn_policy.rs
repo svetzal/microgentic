@@ -6,7 +6,8 @@
 //! has effects. The order of the checks in [`decide_turn`] and
 //! [`decide_completion`] is policy.
 
-use super::{RequestedValidationLedger, is_done_response, is_fail_response};
+use super::validation_ledger::RequestedValidationLedger;
+use super::{is_done_response, is_fail_response};
 use crate::acceptance_ledger::AcceptanceLedgerSnapshot;
 use crate::outcome::{HardStopCause, RunOutcome, WithheldGate};
 use crate::runtime::{RuntimeDecision, TerminalToken, terminal_token};

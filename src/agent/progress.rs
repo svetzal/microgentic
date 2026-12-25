@@ -1,10 +1,10 @@
 //! The outside world a model stream consults to judge progress: recorded
 //! throughput, runner activity, the check interval and the time of day.
 
-use super::{
-    Provider, RunnerActivitySample, ThroughputSample, append_throughput_sample,
-    progress_status_interval, read_throughput_samples, sample_runner_activity,
-};
+use super::Provider;
+use super::runner_activity::{RunnerActivitySample, sample_runner_activity};
+use super::stream_policy::DEFAULT_PROGRESS_STATUS_INTERVAL_SECONDS;
+use super::throughput::{ThroughputSample, append_throughput_sample, read_throughput_samples};
 use crate::project_io::RunIo;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -53,4 +53,14 @@ impl ProgressSource for SystemProgress {
     fn now(&self) -> DateTime<Utc> {
         (self.io.utc_now)()
     }
+}
+
+/// The interval between checks of a quiet stream, given the value of
+/// `HARNESS_PROGRESS_STATUS_INTERVAL_SECONDS`.
+fn progress_status_interval(configured: Option<&std::ffi::OsStr>) -> Duration {
+    configured
+        .and_then(|value| value.to_str()?.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_PROGRESS_STATUS_INTERVAL_SECONDS))
 }

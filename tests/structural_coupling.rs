@@ -37,10 +37,33 @@ macro_rules! sources {
 /// The agent runtime: the turn loop in `src/agent.rs` and its modules.
 const AGENT_SOURCES: &[(&str, &str)] = sources![
     "src/agent.rs",
+    "src/agent/context_ledger.rs",
+    "src/agent/file_observations.rs",
+    "src/agent/model_call.rs",
     "src/agent/progress.rs",
+    "src/agent/prompts.rs",
     "src/agent/run_setup.rs",
+    "src/agent/runner_activity.rs",
+    "src/agent/stream_events.rs",
     "src/agent/stream_policy.rs",
+    "src/agent/throughput.rs",
+    "src/agent/tool_calls.rs",
+    "src/agent/tool_result_compaction.rs",
     "src/agent/turn_policy.rs",
+    "src/agent/validation_ledger.rs",
+];
+
+/// The project tools: `src/tools.rs` and its modules.
+const TOOLS_SOURCES: &[(&str, &str)] = sources![
+    "src/tools.rs",
+    "src/tools/edit.rs",
+    "src/tools/patch.rs",
+    "src/tools/patch_text.rs",
+    "src/tools/probe.rs",
+    "src/tools/read.rs",
+    "src/tools/shell.rs",
+    "src/tools/text_edit.rs",
+    "src/tools/workspace_view.rs",
 ];
 
 /// Modules that decide from plain data and must have no effects.
@@ -48,18 +71,24 @@ const EFFECT_FREE_SOURCES: &[(&str, &str)] = sources![
     "src/runtime.rs",
     "src/agent/stream_policy.rs",
     "src/agent/turn_policy.rs",
+    "src/tools/patch_text.rs",
+    "src/tools/text_edit.rs",
 ];
 
 /// Core production source files that must contain no domain-specific
 /// literals. `src/profile/**`, `src/baseline.rs` are intentionally excluded
 /// (see module doc).
-/// The agent's own files are in [`AGENT_SOURCES`].
+/// The agent's own files are in [`AGENT_SOURCES`], the tools' in
+/// [`TOOLS_SOURCES`].
 const CORE_SOURCES: &[(&str, &str)] = sources![
     "src/acceptance_plan.rs",
     "src/project_io.rs",
-    "src/tools.rs",
     "src/contract.rs",
     "src/cli.rs",
+    "src/cli/inspection_commands.rs",
+    "src/cli/planning_commands.rs",
+    "src/cli/run_commands.rs",
+    "src/cli/session_commands.rs",
     "src/trace.rs",
     "src/trace_analysis.rs",
     "src/runtime_events.rs",
@@ -79,10 +108,10 @@ const FORBIDDEN_TOKENS: &[&str] = &[
     "go test", "gradle", "mvn", "mix test", "rspec",
 ];
 
-/// Remove every `#[cfg(test)]\nmod tests { ... }` block from `source`,
-/// matching nested braces so the whole test module (including any nested
-/// blocks) is stripped, not just up to the first inner `}`. Any other
-/// `#[cfg(test)]` item stays, along with the production code after it.
+/// Remove every top-level `#[cfg(test)]\nmod tests { ... }` block from
+/// `source`, up to the closing `}` in column 0, so nested blocks go with it.
+/// Any other `#[cfg(test)]` item stays, along with the production code after
+/// it.
 fn strip_test_modules(source: &str) -> String {
     let mut result = String::new();
     let mut rest = source;
@@ -107,28 +136,11 @@ fn strip_test_modules(source: &str) -> String {
         // Keep everything before the attribute.
         result.push_str(&rest[..attr_offset]);
 
-        // Walk forward from the opening brace, tracking nesting depth
-        // (ignoring braces inside string/char literals is unnecessary here:
-        // this is our own well-formed source, and any mismatch just means
-        // we consume to end-of-file, which still satisfies "stripped").
-        let bytes = rest.as_bytes();
-        let mut depth = 0usize;
-        let mut idx = open_brace;
-        let mut close_brace = rest.len();
-        while idx < bytes.len() {
-            match bytes[idx] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close_brace = idx + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            idx += 1;
-        }
+        // The module's own `}` is the only one in column 0. Counting braces
+        // instead would trip over the ones in test strings.
+        let close_brace = rest[open_brace..]
+            .find("\n}")
+            .map_or(rest.len(), |offset| open_brace + offset + "\n}".len());
 
         rest = &rest[close_brace..];
     }
@@ -154,6 +166,8 @@ fn runtime_reducer_and_policy_are_effect_free() {
         "Utc::now",
         "std::env",
         "TraceRecorder",
+        "ToolScope",
+        "ProjectIo",
         "use super::*",
     ];
     for (path, source) in EFFECT_FREE_SOURCES {
@@ -171,9 +185,8 @@ fn runtime_reducer_and_policy_are_effect_free() {
 
 #[test]
 fn orchestration_adapters_do_not_reintroduce_transition_state() {
-    let tools: &[(&str, &str)] = sources!["src/tools.rs"];
     let forbidden = [
-        (tools, "struct ToolPolicyState"),
+        (TOOLS_SOURCES, "struct ToolPolicyState"),
         (AGENT_SOURCES, "struct ActionBoundaryNoActionTracker"),
         (AGENT_SOURCES, "struct RepairNoActionTracker"),
     ];
@@ -219,7 +232,11 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
 fn core_runtime_files_contain_no_domain_specific_literals() {
     let mut failures = Vec::new();
 
-    for (relative_path, source) in CORE_SOURCES.iter().chain(AGENT_SOURCES) {
+    for (relative_path, source) in CORE_SOURCES
+        .iter()
+        .chain(AGENT_SOURCES)
+        .chain(TOOLS_SOURCES)
+    {
         let stripped = strip_test_modules(source);
 
         for token in FORBIDDEN_TOKENS {
@@ -239,15 +256,11 @@ fn core_runtime_files_contain_no_domain_specific_literals() {
 
 #[test]
 fn core_runtime_has_no_second_domain_identity_or_benchmark_literals() {
-    let guarded: &[(&str, &str)] = sources![
-        "src/runtime.rs",
-        "src/tools.rs",
-        "src/contract.rs",
-        "src/trace_analysis.rs",
-    ];
+    let guarded: &[(&str, &str)] =
+        sources!["src/runtime.rs", "src/contract.rs", "src/trace_analysis.rs",];
     let forbidden = ["text_transform", "Project Aurora", "brief.md", "Mia Chen"];
     let mut failures = Vec::new();
-    for (relative, source) in guarded.iter().chain(AGENT_SOURCES) {
+    for (relative, source) in guarded.iter().chain(AGENT_SOURCES).chain(TOOLS_SOURCES) {
         let production = strip_test_modules(source);
         for literal in forbidden {
             if production.contains(literal) {
@@ -283,6 +296,48 @@ fn resolved_run_orchestration_never_reselects_a_default_or_coding_profile() {
     }
 }
 
+/// The files behind `source`'s own `mod name;` lines, for a parent module at
+/// `src/<parent>.rs`.
+fn child_module_paths(parent: &str, source: &str) -> Vec<String> {
+    source
+        .lines()
+        .filter(|line| !line.starts_with(char::is_whitespace))
+        .filter_map(|line| {
+            let (visibility, name) = line.strip_suffix(';')?.split_once("mod ")?;
+            (visibility.is_empty() || visibility.starts_with("pub")).then_some(name)
+        })
+        .map(|name| format!("src/{parent}/{name}.rs"))
+        .collect()
+}
+
+#[test]
+fn every_agent_and_tools_module_is_guarded() {
+    for (parent, sources) in [("agent", AGENT_SOURCES), ("tools", TOOLS_SOURCES)] {
+        let root = format!("src/{parent}.rs");
+        let (_, source) = sources
+            .iter()
+            .find(|(path, _)| *path == root)
+            .unwrap_or_else(|| panic!("{root} must be in its own source list"));
+        let missing = child_module_paths(parent, source)
+            .into_iter()
+            .filter(|module| !sources.iter().any(|(path, _)| path == module))
+            .collect::<Vec<_>>();
+        assert!(
+            missing.is_empty(),
+            "add these modules to the source list that has {root}: {missing:?}"
+        );
+    }
+}
+
+#[test]
+fn child_module_paths_reads_module_lines_only() {
+    let source = "mod a;\npub(crate) mod b;\nuse self::a::X;\n// mod c;\n#[cfg(test)]\nmod tests {\n    mod d;\n}\n";
+    assert_eq!(
+        child_module_paths("agent", source),
+        ["src/agent/a.rs", "src/agent/b.rs"]
+    );
+}
+
 #[test]
 fn strip_test_modules_removes_nested_braces_and_keeps_surrounding_code() {
     let source = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn helper() { if true { 1 } else { 2 } }\n    const X: &str = \"cargo test\";\n}\nfn b() {}\n";
@@ -291,6 +346,19 @@ fn strip_test_modules_removes_nested_braces_and_keeps_surrounding_code() {
     assert!(stripped.contains("fn b() {}"));
     assert!(!stripped.contains("cargo"));
     assert!(!stripped.contains("mod tests"));
+}
+
+#[test]
+fn strip_test_modules_ignores_unbalanced_braces_in_test_strings() {
+    for brace in ["{", "}"] {
+        let source = format!(
+            "fn a() {{}}\n#[cfg(test)]\nmod tests {{\n    const B: &str = \"{brace}\";\n    const X: &str = \"cargo test\";\n}}\nfn b() {{}}\n"
+        );
+        let stripped = strip_test_modules(&source);
+        assert!(stripped.contains("fn a() {}"));
+        assert!(stripped.contains("fn b() {}"));
+        assert!(!stripped.contains("cargo"));
+    }
 }
 
 #[test]

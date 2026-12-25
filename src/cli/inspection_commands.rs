@@ -1,0 +1,38 @@
+//! Commands that read traces, contracts and the preserved baseline without
+//! calling a model.
+
+use super::contract_source;
+use crate::baseline::{load_matrix_baseline, summarize_matrix};
+use crate::contract::{Budgets, resolve_contract};
+use crate::transcript::RenderTranscriptConfig;
+use anyhow::Result;
+use std::path::PathBuf;
+
+pub(super) fn analyze_trace(traces: &[PathBuf]) -> Result<()> {
+    let summaries = traces
+        .iter()
+        .map(crate::trace_analysis::analyze_trace)
+        .collect::<Result<Vec<_>>>()?;
+    println!("{}", serde_json::to_string_pretty(&summaries)?);
+    Ok(())
+}
+
+pub(super) fn render_transcript(config: RenderTranscriptConfig) -> Result<()> {
+    let summary = crate::transcript::render_transcript(config)?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+pub(super) fn matrix_summary() -> Result<()> {
+    let baseline = load_matrix_baseline();
+    let summary = summarize_matrix(&baseline.cells);
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+pub(super) fn resolved_contract(goal: Option<PathBuf>, contract: Option<PathBuf>) -> Result<()> {
+    let source = contract_source(goal, contract)?;
+    let resolved = resolve_contract(source, Budgets::default())?;
+    println!("{}", serde_json::to_string_pretty(&resolved)?);
+    Ok(())
+}

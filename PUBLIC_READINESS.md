@@ -57,8 +57,10 @@ measurement. Gateway choice remains open, including larger models when useful.
   and credential redaction for known provider environment variables.
 - Mock gateway and recovery integration tests, plus preserved benchmark evidence.
 
-Source starting points: [CLI](src/cli.rs), [agent](src/agent.rs),
-[tools](src/tools.rs), [runtime](src/runtime.rs),
+Source starting points: [CLI](src/cli.rs) and its command handlers in
+[src/cli](src/cli), [agent](src/agent.rs) and its modules in
+[src/agent](src/agent), [tools](src/tools.rs) and their modules in
+[src/tools](src/tools), [runtime](src/runtime.rs),
 [context assembly](src/initial_context.rs), and [tracing](src/trace.rs).
 
 ## Next improvements after v0.1.0
@@ -134,7 +136,8 @@ have a stable meaning. Keep existing stop, validation, recovery, and patience
 policies.
 
 Source seams: [trace creation](src/trace.rs), [run summary](src/agent.rs),
-[command dispatch](src/cli.rs), and [conversation events](src/conversation.rs).
+[command dispatch](src/cli.rs), [run commands](src/cli/run_commands.rs), and
+[conversation events](src/conversation.rs).
 
 ### 2. Make setup lead to a working provider
 
@@ -161,6 +164,7 @@ constructs an oMLX gateway.
 Begin with the existing two providers and one saved default. Add named profiles
 and hosted gateways after this workflow works; neither is a prerequisite for it.
 Source seams: [preferences](src/preferences.rs), [setup](src/cli.rs),
+[planning commands](src/cli/planning_commands.rs),
 [acceptance planning](src/acceptance_plan.rs), and
 [interaction planning](src/acceptance_interactions.rs).
 
