@@ -18,6 +18,10 @@ struct State {
 }
 tokio::task_local! { pub(crate) static ACTIVE: Arc<Clock>; }
 impl Clock {
+    pub(crate) fn now(&self) -> Duration {
+        self.state.lock().unwrap().now
+    }
+
     pub(crate) fn advance(&self, delta: Duration) {
         let mut state = self.state.lock().unwrap();
         state.now += delta;

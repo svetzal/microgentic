@@ -296,6 +296,7 @@ pub(super) fn execute_input_result(
         .unwrap();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
+    let metadata = provider.metadata.clone();
     // State is scoped to this call, just like its gateway and stdin.
     let io = Arc::new(OutcomeIo {
         run_io: workspace.files.run_io(),
@@ -304,8 +305,9 @@ pub(super) fn execute_input_result(
         streams: Mutex::new(provider.turns.clone().into()),
         calls: AtomicUsize::new(0),
         discoveries: AtomicUsize::new(0),
+        discovery_clock: Arc::default(),
         stdin: (!stdin.is_empty()).then(|| String::from_utf8(stdin.to_vec()).unwrap()),
-        metadata: provider.metadata.clone(),
+        metadata: Box::new(move || Box::pin(std::future::ready(Ok(metadata.clone())))),
         requests: Mutex::new(Vec::new()),
         metadata_models: Mutex::new(Vec::new()),
     });

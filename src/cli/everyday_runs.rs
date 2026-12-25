@@ -925,6 +925,7 @@ fn discovered_window(wire: Wire) {
         (wire == Wire::Ollama).then(|| json!(262_144))
     );
     assert_eq!(window["source"], "provider");
+    assert_eq!(window["discovery_ms"], 0);
     assert_eq!(
         window["field"],
         match wire {
@@ -935,6 +936,7 @@ fn discovered_window(wire: Wire) {
     );
     let fallback = resolved(&before);
     assert_eq!(fallback["source"], "unknown");
+    assert_eq!(fallback["discovery_ms"], 0);
     assert!(fallback["tokens"].is_null());
     assert!(
         fallback["discovery_error"]

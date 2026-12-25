@@ -282,9 +282,9 @@ workers. The environment keys select prepared fixture directories.
   conversation setup, and `sessions::refresh_intent` from the TUI session
   summary refresh. Its metadata, summary completion and streaming operations
   touch the fixture directory after the override reads the script variable.
-  Context discovery tests pass a lookup directly to `discover_within` or take
-  the injected outcome gateway. The in-process session tests exercise
-  summarization with an injected gateway.
+  Context discovery and CLI outcome tests call `ContextWindow::discover` with
+  the injected outcome gateway and a manual clock. The in-process session
+  tests exercise summarization with an injected gateway.
 - Both ignored timeout cases call `assert_timeout_kills_descendants` with
   `Some("timeout-probe")` or `None` and enter the same private
   `ShellCommandTool::shell_effect` as the in-memory test. The integration helper

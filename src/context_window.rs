@@ -87,12 +87,25 @@ impl ContextWindow {
     /// Ask the provider unless an explicit window was given. A provider
     /// answer beats the table; a failure keeps the configured window and
     /// records why.
+    ///
+    /// ```no_run
+    /// use adaptive_agent_harness::{agent::Provider, context_window::ContextWindow};
+    ///
+    /// # async fn example() {
+    /// let window = ContextWindow::configured(None, Some(32_768))
+    ///     .discover(Provider::Ollama, "qwen3.8:27b-mxfp8")
+    ///     .await;
+    /// # }
+    /// ```
     pub async fn discover(self, provider: Provider, model: &str) -> Self {
         #[cfg(test)]
         if let Ok(io) = crate::outcome_test_io::ACTIVE.try_with(std::sync::Arc::clone) {
             use mojentic::llm::gateway::LlmGateway;
-            return self
-                .discover_within(io.get_model_context_window(model), DISCOVERY_TIMEOUT)
+            return crate::test_clock::ACTIVE
+                .scope(
+                    io.discovery_clock.clone(),
+                    self.discover_within(io.get_model_context_window(model), DISCOVERY_TIMEOUT),
+                )
                 .await;
         }
         #[cfg(all(
@@ -119,11 +132,10 @@ impl ContextWindow {
         if self.source == WindowSource::Explicit {
             return self;
         }
-        let started = Instant::now();
-        let answer = tokio::time::timeout(limit, lookup).await;
-        let discovery_ms = Some(started.elapsed().as_millis() as u64);
+        let (answer, elapsed) = timed_lookup(limit, lookup).await;
+        let discovery_ms = Some(elapsed.as_millis() as u64);
         match answer {
-            Ok(Ok(Some(found))) => {
+            Some(Ok(Some(found))) => {
                 let (tokens, field) = accounted(found);
                 Self {
                     tokens: Some(tokens),
@@ -135,25 +147,37 @@ impl ContextWindow {
                     advertised_tokens: None,
                 }
             }
-            Ok(Ok(None)) => Self {
+            Some(Ok(None)) => Self {
                 discovery_error: Some(
                     "the provider does not advertise a window for this model".into(),
                 ),
                 discovery_ms,
                 ..self
             },
-            Ok(Err(error)) => Self {
+            Some(Err(error)) => Self {
                 discovery_error: Some(error.to_string()),
                 discovery_ms,
                 ..self
             },
-            Err(_) => Self {
+            None => Self {
                 discovery_error: Some(format!("no answer within {} ms", limit.as_millis())),
                 discovery_ms,
                 ..self
             },
         }
     }
+}
+
+async fn timed_lookup<F: Future>(limit: Duration, lookup: F) -> (Option<F::Output>, Duration) {
+    #[cfg(test)]
+    if let Ok(clock) = crate::test_clock::ACTIVE.try_with(std::sync::Arc::clone) {
+        let started = clock.now();
+        let answer = crate::test_clock::timeout(limit, lookup).await;
+        return (answer.ok(), clock.now() - started);
+    }
+    let started = Instant::now();
+    let answer = tokio::time::timeout(limit, lookup).await;
+    (answer.ok(), started.elapsed())
 }
 
 /// The window Microgentic accounts against and the provider field it came
@@ -171,8 +195,11 @@ fn accounted(window: ModelContextWindow) -> (usize, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outcome_test_io::{ACTIVE, OutcomeIo};
+    use crate::project_io::memory::MemoryProject;
     use mojentic::error::MojenticError;
     use std::num::NonZeroUsize;
+    use std::sync::{Arc, Mutex};
 
     fn advertised(tokens: usize, field: &str) -> ModelContextWindow {
         ModelContextWindow {
@@ -182,45 +209,81 @@ mod tests {
         }
     }
 
+    fn gateway(
+        lookup: impl Future<Output = mojentic::Result<Option<ModelContextWindow>>> + Send + 'static,
+    ) -> Arc<OutcomeIo> {
+        let lookup = Mutex::new(Some(lookup));
+        Arc::new(OutcomeIo {
+            run_io: MemoryProject::new().run_io(),
+            state: Default::default(),
+            tool_root: Default::default(),
+            streams: Default::default(),
+            calls: Default::default(),
+            discoveries: Default::default(),
+            discovery_clock: Arc::default(),
+            stdin: None,
+            metadata: Box::new(move || {
+                Box::pin(lookup.lock().unwrap().take().expect("one metadata lookup"))
+            }),
+            requests: Default::default(),
+            metadata_models: Default::default(),
+        })
+    }
+
     async fn discover(
         window: ContextWindow,
-        answer: mojentic::error::Result<Option<ModelContextWindow>>,
+        answer: mojentic::Result<Option<ModelContextWindow>>,
     ) -> ContextWindow {
-        window
-            .discover_within(async { answer }, DISCOVERY_TIMEOUT)
+        ACTIVE
+            .scope(
+                gateway(std::future::ready(answer)),
+                window.discover(Provider::Omlx, "m"),
+            )
             .await
     }
 
     #[tokio::test]
-    async fn the_fallback_order_is_explicit_then_provider_then_table() {
-        let explicit = discover(
-            ContextWindow::configured(Some(8_192), Some(262_144)),
-            Ok(Some(advertised(131_072, "max_model_len"))),
-        )
-        .await;
-        assert_eq!(
-            (explicit.tokens, explicit.source),
-            (Some(8_192), WindowSource::Explicit)
-        );
-        assert_eq!(
-            explicit.discovery_ms, None,
-            "an explicit window skips discovery"
-        );
+    async fn an_explicit_window_skips_lookup_and_timing() {
+        let configured = ContextWindow::configured(Some(8_192), Some(262_144));
+        let io = gateway(async { panic!("an explicit window must skip metadata lookup") });
+        let discovered = ACTIVE
+            .scope(io.clone(), configured.clone().discover(Provider::Omlx, "m"))
+            .await;
+        assert_eq!(discovered, configured);
+        assert!(io.metadata_models.lock().unwrap().is_empty());
+        assert!(io.discovery_clock.requested().is_empty());
+    }
 
-        let discovered = discover(
-            ContextWindow::configured(None, Some(262_144)),
-            Ok(Some(advertised(131_072, "max_model_len"))),
-        )
-        .await;
-        assert_eq!(
-            (
-                discovered.tokens,
-                discovered.source,
-                discovered.field.as_deref()
-            ),
-            (Some(131_072), WindowSource::Provider, Some("max_model_len"))
+    #[tokio::test]
+    async fn a_provider_window_keeps_the_field_and_exact_elapsed_time() {
+        let (respond, response) = tokio::sync::oneshot::channel();
+        let io = gateway(async { Ok(Some(response.await.unwrap())) });
+        io.discovery_clock.advance(Duration::from_secs(8));
+        let discovery = ACTIVE.scope(
+            io.clone(),
+            ContextWindow::configured(None, Some(262_144)).discover(Provider::Omlx, "m"),
         );
+        tokio::pin!(discovery);
+        assert!(futures::poll!(&mut discovery).is_pending());
+        io.discovery_clock.advance(Duration::from_millis(37));
+        respond.send(advertised(131_072, "max_model_len")).unwrap();
+        let std::task::Poll::Ready(discovered) = futures::poll!(&mut discovery) else {
+            panic!("discovery must finish when the provider responds");
+        };
+        assert_eq!(
+            discovered,
+            ContextWindow {
+                tokens: Some(131_072),
+                source: WindowSource::Provider,
+                field: Some("max_model_len".into()),
+                discovery_ms: Some(37),
+                ..ContextWindow::configured(None, None)
+            }
+        );
+    }
 
+    #[tokio::test]
+    async fn missing_or_failed_metadata_keeps_the_configured_window() {
         let table = discover(ContextWindow::configured(None, Some(262_144)), Ok(None)).await;
         assert_eq!(
             (table.tokens, table.source),
@@ -313,13 +376,31 @@ mod tests {
 
     #[tokio::test]
     async fn a_silent_provider_times_out_and_falls_back() {
-        let window = ContextWindow::configured(None, Some(262_144))
-            .discover_within(std::future::pending(), Duration::from_millis(20))
-            .await;
+        let io = gateway(std::future::pending());
+        let discovery = ACTIVE.scope(
+            io.clone(),
+            ContextWindow::configured(None, Some(262_144)).discover(Provider::Omlx, "m"),
+        );
+        tokio::pin!(discovery);
+
+        assert!(futures::poll!(&mut discovery).is_pending());
+        assert_eq!(*io.metadata_models.lock().unwrap(), ["m"]);
+        io.discovery_clock.advance(Duration::from_millis(1_999));
+        assert!(
+            futures::poll!(&mut discovery).is_pending(),
+            "discovery must stay pending one millisecond before the deadline"
+        );
+        io.discovery_clock.advance(Duration::from_millis(1));
+        let std::task::Poll::Ready(window) = futures::poll!(&mut discovery) else {
+            panic!("discovery must finish at the deadline");
+        };
+
+        assert_eq!(window.tokens, Some(262_144));
         assert_eq!(window.source, WindowSource::FallbackTable);
+        assert_eq!(window.discovery_ms, Some(2_000));
         assert_eq!(
             window.discovery_error.as_deref(),
-            Some("no answer within 20 ms")
+            Some("no answer within 2000 ms")
         );
     }
 }

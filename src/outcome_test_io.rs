@@ -1,5 +1,6 @@
 //! Task-scoped gateway and intake doubles for CLI outcome tests. Never compiled into binaries.
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use futures::{StreamExt, stream};
 use mojentic::llm::gateway::{ModelContextWindow, StreamChunk};
 use mojentic::llm::models::LlmGatewayResponse;
@@ -18,6 +19,9 @@ tokio::task_local! {
     pub(crate) static ACTIVE: Arc<OutcomeIo>;
 }
 
+type MetadataLookup =
+    dyn Fn() -> BoxFuture<'static, mojentic::Result<Option<ModelContextWindow>>> + Send + Sync;
+
 pub(crate) struct OutcomeIo {
     pub(crate) run_io: crate::project_io::RunIo,
     pub(crate) state: PathBuf,
@@ -25,8 +29,9 @@ pub(crate) struct OutcomeIo {
     pub(crate) streams: Mutex<VecDeque<Vec<StreamChunk>>>,
     pub(crate) calls: AtomicUsize,
     pub(crate) discoveries: AtomicUsize,
+    pub(crate) discovery_clock: Arc<crate::test_clock::Clock>,
     pub(crate) stdin: Option<String>,
-    pub(crate) metadata: Option<ModelContextWindow>,
+    pub(crate) metadata: Box<MetadataLookup>,
     pub(crate) requests: Mutex<Vec<Value>>,
     pub(crate) metadata_models: Mutex<Vec<String>>,
 }
@@ -63,7 +68,7 @@ impl LlmGateway for OutcomeIo {
     ) -> mojentic::Result<Option<ModelContextWindow>> {
         self.discoveries.fetch_add(1, Ordering::SeqCst);
         self.metadata_models.lock().unwrap().push(model.to_owned());
-        Ok(self.metadata.clone())
+        (self.metadata)().await
     }
     fn complete_stream<'a>(
         &'a self,
