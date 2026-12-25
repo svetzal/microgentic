@@ -406,6 +406,46 @@ fn workspace() -> (MemoryProject, Arc<RecoveryIo>) {
     });
     (dir, io)
 }
+#[cfg(all(
+    feature = "termination-test-provider",
+    microgentic_termination_test_build,
+    unix
+))]
+#[tokio::test(start_paused = true)]
+async fn public_run_uses_injected_gateway_without_consulting_executable_overrides() {
+    let (_dir, io) = workspace();
+    let mut run_io = io.run_io.clone();
+    run_io.variable = |name| match name {
+        "MICROGENTIC_TERMINATION_SCRIPT" | "MICROGENTIC_TUI_SCRIPT" => {
+            panic!("in-process recovery run consulted executable override {name}")
+        }
+        _ => None,
+    };
+    io.turns.lock().unwrap().push_back(Script::turn(vec![
+        RecoveryStreamEvent::Content("DONE".into()),
+        completed(vec![]),
+    ]));
+    let result = crate::project_io::memory::RUN_IO
+        .scope(
+            run_io,
+            ACTIVE.scope(io.clone(), run_agent(config(&io.tool_root))),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.final_summary, "DONE");
+    let requests = io.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one completion request, got {}", requests.len());
+    };
+    assert_eq!(
+        crate::sha256::sha256_hex(request.to_string().as_bytes()),
+        // Pin the entire request, including both prompts, tool schemas and controls.
+        "a110914fb0f1b715bf8975bb100db7a80c3580210d4725e831af0bc8e051d507",
+        "complete gateway request: {request}"
+    );
+}
+
 #[tokio::test]
 async fn public_run_rejects_fragmented_credentials_before_tool_execution() {
     let (dir, io) = workspace();

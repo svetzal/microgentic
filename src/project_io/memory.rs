@@ -205,14 +205,15 @@ impl MemoryProject {
         }
     }
 
-    /// A run in this project, with an empty environment and an unknown
-    /// harness checkout.
+    /// A run in this project, with an empty environment, a fixed clock and
+    /// an unknown harness checkout.
     pub(crate) fn run_io(&self) -> RunIo {
         RunIo {
             project: self.io(),
             harness_source_state: HarnessSourceState::default,
             variable: |_| None,
             working_dir: || Ok(PathBuf::from("/memory/project")),
+            utc_now: || chrono::DateTime::UNIX_EPOCH,
         }
     }
 

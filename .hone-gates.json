@@ -35,5 +35,63 @@
       "command": "mdbook build book",
       "required": true
     }
-  ]
+  ],
+  "verification": {
+    "candidate_commit": null,
+    "base_commit": "dcfc114c95dc984dd03e2155656a78f199a8fbd2",
+    "candidate_source_diff_sha256": "8da4847b6fbf33c5765c611f374976b9e0a6da0ba9571b0e3b9322e3c80a78f8",
+    "candidate_status": "Uncommitted candidate awaiting Foundry finalization",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "regression": {
+      "command": "cargo test --locked --all-features --lib recovery_test_io::public_run_uses_injected_gateway_without_consulting_executable_overrides -- --exact",
+      "exit_code": 0,
+      "expected_request_sha256": "a110914fb0f1b715bf8975bb100db7a80c3580210d4725e831af0bc8e051d507",
+      "expected_final_summary": "DONE"
+    },
+    "spot_mutations": [
+      {
+        "change": "Consult MICROGENTIC_TERMINATION_SCRIPT on the injected recovery gateway branch in src/agent.rs",
+        "exit_code": 101,
+        "observed": "in-process recovery run consulted executable override MICROGENTIC_TERMINATION_SCRIPT"
+      },
+      {
+        "change": "Consult MICROGENTIC_TUI_SCRIPT on the injected recovery gateway branch in src/agent.rs",
+        "exit_code": 101,
+        "observed": "in-process recovery run consulted executable override MICROGENTIC_TUI_SCRIPT"
+      }
+    ],
+    "gate_results": {
+      "format": {
+        "exit_code": 0
+      },
+      "clippy": {
+        "exit_code": 0
+      },
+      "test": {
+        "exit_code": 0,
+        "environment": {
+          "NO_COLOR": null
+        }
+      },
+      "release-build": {
+        "exit_code": 0
+      },
+      "collection-tests": {
+        "exit_code": 0
+      },
+      "outcome-reader-tests": {
+        "exit_code": 0
+      },
+      "docs": {
+        "exit_code": 0
+      }
+    },
+    "test_gate_initial_failure": {
+      "exit_code": 101,
+      "environment": {
+        "NO_COLOR": "1"
+      },
+      "observed": "Six existing TUI color assertions failed because Crossterm disabled ANSI colors"
+    }
+  }
 }

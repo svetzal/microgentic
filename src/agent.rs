@@ -460,46 +460,49 @@ async fn run_agent_entry(
     };
     let gateway: Box<dyn LlmGateway> = match gateway {
         Some(gateway) => gateway,
-        None => match config.provider {
-            Provider::Omlx => Box::new(crate::recovery::WorkerGateway::new(
-                OmlxGateway::new(),
-                &config.recovery,
-                call,
-                evidence.clone(),
-            )?),
-            Provider::Ollama => Box::new(crate::recovery::WorkerGateway::new(
-                OllamaGateway::new(),
-                &config.recovery,
-                call,
-                evidence.clone(),
-            )?),
-            Provider::Vllm => Box::new(crate::recovery::WorkerGateway::new(
-                OpenAiCompatibleGateway::from_env(Dialect::Vllm),
-                &config.recovery,
-                call,
-                evidence.clone(),
-            )?),
-            Provider::Lmstudio => Box::new(crate::recovery::WorkerGateway::new(
-                OpenAiCompatibleGateway::from_env(Dialect::Lmstudio),
-                &config.recovery,
-                call,
-                evidence.clone(),
-            )?),
-        },
+        None => {
+            let gateway: Box<dyn LlmGateway> = match config.provider {
+                Provider::Omlx => Box::new(crate::recovery::WorkerGateway::new(
+                    OmlxGateway::new(),
+                    &config.recovery,
+                    call,
+                    evidence.clone(),
+                )?),
+                Provider::Ollama => Box::new(crate::recovery::WorkerGateway::new(
+                    OllamaGateway::new(),
+                    &config.recovery,
+                    call,
+                    evidence.clone(),
+                )?),
+                Provider::Vllm => Box::new(crate::recovery::WorkerGateway::new(
+                    OpenAiCompatibleGateway::from_env(Dialect::Vllm),
+                    &config.recovery,
+                    call,
+                    evidence.clone(),
+                )?),
+                Provider::Lmstudio => Box::new(crate::recovery::WorkerGateway::new(
+                    OpenAiCompatibleGateway::from_env(Dialect::Lmstudio),
+                    &config.recovery,
+                    call,
+                    evidence.clone(),
+                )?),
+            };
+            #[cfg(all(
+                feature = "termination-test-provider",
+                microgentic_termination_test_build,
+                unix
+            ))]
+            let gateway = {
+                let gateway = crate::termination_test_provider::override_gateway(
+                    gateway,
+                    cancellation.clone(),
+                )
+                .await?;
+                crate::tui_test_provider::gateway(cancellation.clone()).unwrap_or(gateway)
+            };
+            gateway
+        }
     };
-    #[cfg(all(
-        feature = "termination-test-provider",
-        microgentic_termination_test_build,
-        unix
-    ))]
-    let gateway =
-        crate::termination_test_provider::override_gateway(gateway, cancellation.clone()).await?;
-    #[cfg(all(
-        feature = "termination-test-provider",
-        microgentic_termination_test_build,
-        unix
-    ))]
-    let gateway = crate::tui_test_provider::gateway(cancellation.clone()).unwrap_or(gateway);
     // Shared with any subagent this run starts, so it reaches the same
     // provider through the same recovery and cancellation.
     let gateway: Arc<dyn LlmGateway> = Arc::from(gateway);

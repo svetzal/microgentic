@@ -17,7 +17,8 @@ use tokio::net::unix::pipe::Receiver as FifoReceiver;
 pub(crate) fn gateway(
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Option<Box<dyn LlmGateway>> {
-    std::env::var_os("MICROGENTIC_TUI_SCRIPT")
+    let variable = crate::project_io::RunIo::current().variable;
+    variable("MICROGENTIC_TUI_SCRIPT")
         .map(|root| Box::new(Gateway(PathBuf::from(root), cancellation)) as Box<dyn LlmGateway>)
 }
 

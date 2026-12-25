@@ -51,6 +51,6 @@ impl ProgressSource for SystemProgress {
     }
 
     fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+        (self.io.utc_now)()
     }
 }

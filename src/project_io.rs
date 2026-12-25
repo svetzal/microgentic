@@ -517,6 +517,7 @@ pub(crate) struct RunIo {
     /// Look up one environment variable.
     pub(crate) variable: fn(&str) -> Option<OsString>,
     pub(crate) working_dir: fn() -> io::Result<PathBuf>,
+    pub(crate) utc_now: fn() -> chrono::DateTime<chrono::Utc>,
 }
 
 impl RunIo {
@@ -526,6 +527,7 @@ impl RunIo {
             harness_source_state: crate::provenance::capture,
             variable: |name| std::env::var_os(name),
             working_dir: std::env::current_dir,
+            utc_now: chrono::Utc::now,
         }
     }
 

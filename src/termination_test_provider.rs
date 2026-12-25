@@ -15,7 +15,8 @@ pub(crate) async fn override_gateway(
     original: Box<dyn LlmGateway>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<Box<dyn LlmGateway>> {
-    let Some(root) = std::env::var_os("MICROGENTIC_TERMINATION_SCRIPT") else {
+    let variable = crate::project_io::RunIo::current().variable;
+    let Some(root) = variable("MICROGENTIC_TERMINATION_SCRIPT") else {
         return Ok(original);
     };
     let root = std::path::PathBuf::from(root);
