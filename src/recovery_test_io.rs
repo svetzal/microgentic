@@ -740,9 +740,9 @@ async fn public_run_dropped_reasoning_stream_retains_ordered_cancellation_and_ca
     );
 }
 
-// Failure has private cause/body fields and no public constructor. Obtain an
-// empty typed error by rejecting request preparation before any HTTP operation,
-// then specify its public safe metadata. This is fixture construction only.
+// Mojentic 4.0.1 exposes inspection and keeps Failure construction private.
+// This fixture rejects request preparation before HTTP dispatch. Building
+// RecoveryGateway still initializes reqwest and reads proxy configuration.
 impl RecoveryProvider for Gateway {
     fn recovery_provider(&self) -> Provider {
         Provider::Omlx

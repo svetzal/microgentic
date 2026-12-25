@@ -61,37 +61,67 @@ passes production calls straight to Mojentic's existing recovery gateway;
 policy construction is shared, including the actual operator-admission callback.
 No public API, provider contract, runtime, dependency, feature or stop policy changes.
 
-The double emits Mojentic 3.0.1 lifecycle-bearing completions and wire-observer
-inputs in process. It never opens a connection or decodes provider HTTP. Opaque
-`Failure` fixtures start from a rejected request preparation (no transport call),
-then specify public metadata. This is consumer fixture construction, not a
-Mojentic transport seam or provider verification. The registered harnesses in
+The double emits Mojentic lifecycle-bearing completions and wire-observer
+inputs in process. Some cases construct an opaque `Failure` by calling
+`RecoveryGateway::complete_with_recovery` with an adapter that rejects request
+preparation. With the locked Mojentic 4.0.1, `RecoveryGateway::new` has already
+built a reqwest 0.13.5 client and read system proxy configuration, including
+environment variables. The preparation rejection precedes recovery-engine
+execution and HTTP dispatch. These cases still have a process-environment
+dependency during failure construction. The registered harnesses in
 `fixtures/recovery/` and `fixtures/progress/` remain unchanged and are no longer
 invoked by repository tests; `tests/recovery_worker.rs` is removed.
 
 Focused command: `cargo test --locked --lib recovery_test_io`.
 All R labels below name tests in that module:
 
-| Label | Test suffix after `public_run_` |
-| --- | --- |
-| R1 | `rejects_fragmented_credentials_before_tool_execution` |
-| R2 | `retains_complete_lifecycle_identity_and_exact_capture_without_optional_metrics` |
-| R3 | `capture_failure_rejects_completed_tools` |
-| R4 | `dropped_reasoning_stream_retains_ordered_cancellation_and_capture` |
-| R5 | `settlement_uses_exactly_five_seconds_of_injected_time` |
-| R6 | `propagates_all_terminal_outcomes_with_full_failure_payloads_both_providers` |
-| R7 | `tool_fragments_are_not_executed_and_completed_tool_executes_once` |
-| R8 | `filters_credentials_in_every_semantic_and_tool_fragment_channel` |
-| R9 | `admission_binds_full_failure_digest_and_attempt_identity` |
-| R10 | `validates_every_recovery_setting_before_dispatch_or_trace_creation` |
-| R11 | `wire_credentials_are_redacted_in_exactly_identified_captures` |
-| R12 | `retains_retry_identities_ordered_lifecycle_metrics_and_both_capture_bodies` |
-| R13 | `safe_prefix_mismatch_and_empty_fragments_preserve_visible_bytes` |
-| R14 | `failure_without_identity_uses_history_for_settlement_and_retains_absent_evidence` |
-| R15 | `preserves_permanent_status_and_partial_output_failure_evidence` |
-| R16 | `safe_tool_key_boundaries_keep_truncated_fragments_inert` |
-| R17 | `rejects_an_admission_command_that_never_answers`; with a real process, the integration test `pending_admission_expires_on_injected_time_without_replaying` |
-| R18 | `cancellation_before_terminal_delivery_prevents_completed_tool_execution` |
+| Label | Test suffix after `public_run_` | `run_agent` call line at `9863f0a` | Reachability |
+| --- | --- | --- | --- |
+| R1 | `rejects_fragmented_credentials_before_tool_execution` | 469 | Scripted stream rejects contaminated semantic output. |
+| R2 | `retains_complete_lifecycle_identity_and_exact_capture_without_optional_metrics` | 556 | Successful scripted stream writes captures through the memory project. |
+| R3 | `capture_failure_rejects_completed_tools` | 610 | Scripted capture settlement fails after the observer has run. |
+| R4 | `dropped_reasoning_stream_retains_ordered_cancellation_and_capture` | 691 | Scripted stream drop emits cancellation evidence and settles the capture. |
+| R5 | `settlement_uses_exactly_five_seconds_of_injected_time` | 641 | Scripted stream omits the terminal event and uses the injected settlement clock. |
+| R6 | `propagates_all_terminal_outcomes_with_full_failure_payloads_both_providers` | 976 | Calls `failure` before dispatch for each provider and outcome. |
+| R7 | `tool_fragments_are_not_executed_and_completed_tool_executes_once` | 1024 | Executes the completed tool through scripted commands. |
+| R8 | `filters_credentials_in_every_semantic_and_tool_fragment_channel` | 1120 | Scripted stream rejects contaminated semantic and tool data. |
+| R9 | `admission_binds_full_failure_digest_and_attempt_identity` | 1243 | Calls `failure` before dispatch. The contaminated-header case also calls it through the wire observer rejection and skips the admission command. |
+| R10 | `validates_every_recovery_setting_before_dispatch_or_trace_creation` | 1323 | Settings validation returns before gateway selection or trace creation. |
+| R11 | `wire_credentials_are_redacted_in_exactly_identified_captures` | 1369 | Calls `failure` during the scripted stream when the wire observer rejects the credential. |
+| R12 | `retains_retry_identities_ordered_lifecycle_metrics_and_both_capture_bodies` | 1493 | Calls `failure` before dispatch to script the first attempt's lifecycle. |
+| R13 | `safe_prefix_mismatch_and_empty_fragments_preserve_visible_bytes` | 1412 | Scripted stream completes after emitting safe fragments. |
+| R14 | `failure_without_identity_uses_history_for_settlement_and_retains_absent_evidence` | 1545 | Calls `failure` before dispatch, then clears its identity. |
+| R15 | `preserves_permanent_status_and_partial_output_failure_evidence` | 1600 | Calls `failure` before dispatch for each status. |
+| R16 | `safe_tool_key_boundaries_keep_truncated_fragments_inert` | 1662 | The completed-call variant executes through scripted commands. The fragment-only variant completes without executing a tool. |
+| R17 | `rejects_an_admission_command_that_never_answers` | 1714 | `reject_pending_admission` calls `failure` before dispatch. The scripted command times out on the injected clock. |
+| R18 | `cancellation_before_terminal_delivery_prevents_completed_tool_execution` | 1809 | Scripted cancellation stops delivery of the completed tool. |
+
+The executable-override regression at line 431 exercises public dispatch with
+a successful scripted completion. The scoped recovery gateway bypasses the
+production provider constructors, signal registration and executable test
+overrides. `RunIo` supplies in-memory project operations, an empty environment
+and a fixed UTC clock. The typed output-limit regression at line 864 reaches
+`failure_fixture` directly before dispatch. The untyped and cancelled
+output-limit checks call the fixture at lines 911 and 924 without entering
+`run_agent`. The ignored real-process admission case at line 1788 also uses
+`reject_pending_admission`.
+
+The in-memory failure-construction slice is blocked. Registry Mojentic 4.0.1
+comes from `b0c56fa0550aed5daa478ca9bb88e438a65b90b2`. Both that revision and
+the provider main commit checked for this slice,
+`eb9ec70ae6c8a64524345c0205c186b5dc6162fa`, keep `Failure::new`,
+`with_cause` and `with_boxed_cause` crate-private. Microgentic needs a
+provider revision consumable under normal locked gates and required-gate
+results for a shared versioned executable contract covering construction
+with and without a cause, downcasting through a wrapped cause, serialized and
+debug privacy, and existing recovery behavior. The gate and override-mutation
+results in `.hone-gates.json` apply to the landed override fix at `9863f0a`.
+
+On Microgentic base `16459f99f6b24c700625105266446faa7748fae5`, selecting
+the untyped `GatewayError` branch in place of the wrapped
+`CompletionDecodeError::Length` made the public output-limit regression fail
+with `lost output limit diagnosis` (exit 101). Restoring the typed cause
+passed (exit 0). This diagnostic used the existing reqwest-based fixture.
 
 The following inventory characterizes every `CASES` entry, including expansion
 of `CREDENTIAL_REGRESSIONS`, `BOUNDARY_CREDENTIALS` and `BOUNDARY_CONTROLS`.

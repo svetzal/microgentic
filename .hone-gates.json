@@ -37,10 +37,10 @@
     }
   ],
   "verification": {
-    "candidate_commit": null,
+    "candidate_commit": "9863f0ae4ca77329d16d4a9bbb31ad7624f90ffe",
     "base_commit": "dcfc114c95dc984dd03e2155656a78f199a8fbd2",
     "candidate_source_diff_sha256": "8da4847b6fbf33c5765c611f374976b9e0a6da0ba9571b0e3b9322e3c80a78f8",
-    "candidate_status": "Uncommitted candidate awaiting Foundry finalization",
+    "candidate_status": "Landed. The source diff of the landed commit, excluding .hone-gates.json, matches the recorded SHA-256.",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "regression": {
       "command": "cargo test --locked --all-features --lib recovery_test_io::public_run_uses_injected_gateway_without_consulting_executable_overrides -- --exact",
