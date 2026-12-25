@@ -28,11 +28,8 @@ use crossterm::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
         KeyModifiers,
     },
-    execute, queue,
-    terminal::{
-        self, BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen,
-        LeaveAlternateScreen,
-    },
+    execute,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use history::History;
 use launch::Scene;
@@ -571,11 +568,7 @@ fn paint(
         Some(elapsed) => launch::frame(&scene, elapsed),
         None => scene.rest,
     };
-    let mut bytes = Vec::new();
-    queue!(bytes, BeginSynchronizedUpdate)?;
-    bytes.extend_from_slice(&canvas.paint(palette)?);
-    queue!(bytes, EndSynchronizedUpdate)?;
-    Ok(bytes)
+    Ok(canvas.paint(palette)?)
 }
 
 fn draw(bytes: &[u8]) -> Result<()> {

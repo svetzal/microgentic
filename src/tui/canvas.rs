@@ -1,15 +1,15 @@
 //! A screen-sized grid of styled cells.
 //!
 //! Layout composes the screen into a canvas, the launch animation overlays
-//! it, and painting turns it into terminal output. Composing and overlaying
-//! are pure; only `paint` writes to the terminal.
-use super::styled::{Palette, Role};
+//! it, and painting encodes the resulting synchronized frame in memory.
+use super::styled::{Palette, Role, RunStyle};
 use crossterm::{
+    Command,
     cursor::MoveTo,
-    queue,
-    style::PrintStyledContent,
-    terminal::{Clear, ClearType},
+    style::{ResetColor, SetAttribute},
+    terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
 };
+use std::fmt::{self, Write};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,10 +136,12 @@ impl Canvas {
         }
     }
 
-    /// Terminal output that clears the screen and draws every written cell.
-    pub(super) fn paint(&self, palette: Palette) -> std::io::Result<Vec<u8>> {
-        let mut out = Vec::new();
-        queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+    /// One synchronized update that clears the screen and draws every written cell.
+    pub(super) fn paint(&self, palette: Palette) -> Result<Vec<u8>, fmt::Error> {
+        let mut out = String::new();
+        BeginSynchronizedUpdate.write_ansi(&mut out)?;
+        MoveTo(0, 0).write_ansi(&mut out)?;
+        Clear(ClearType::All).write_ansi(&mut out)?;
         for (row, cells) in self.cells.iter().enumerate() {
             let Some(first) = cells.iter().position(|cell| *cell != Cell::Empty) else {
                 continue;
@@ -148,7 +150,7 @@ impl Canvas {
                 .iter()
                 .rposition(|cell| *cell != Cell::Empty)
                 .unwrap_or(first);
-            queue!(out, MoveTo(first as u16, row as u16))?;
+            MoveTo(first as u16, row as u16).write_ansi(&mut out)?;
             let mut run: Option<(Role, String)> = None;
             for cell in &cells[first..=last] {
                 let (ch, role) = match cell {
@@ -160,18 +162,37 @@ impl Canvas {
                     Some((current, text)) if *current == role => text.push(ch),
                     _ => {
                         if let Some((current, text)) = run.take() {
-                            queue!(out, PrintStyledContent(palette.style(current).apply(text)))?;
+                            write_run(&mut out, palette.style(current), &text)?;
                         }
                         run = Some((role, ch.to_string()));
                     }
                 }
             }
             if let Some((current, text)) = run {
-                queue!(out, PrintStyledContent(palette.style(current).apply(text)))?;
+                write_run(&mut out, palette.style(current), &text)?;
             }
         }
-        Ok(out)
+        EndSynchronizedUpdate.write_ansi(&mut out)?;
+        Ok(out.into_bytes())
     }
+}
+
+fn write_run(out: &mut String, style: RunStyle, text: &str) -> fmt::Result {
+    // Crossterm's foreground formatter also consults NO_COLOR. The startup
+    // palette already made that decision for this frame.
+    if let Some(index) = style.foreground_color {
+        write!(out, "\x1b[38;5;{index}m")?;
+    }
+    for &attribute in style.attributes {
+        SetAttribute(attribute).write_ansi(out)?;
+    }
+    out.write_str(text)?;
+    if !style.attributes.is_empty() {
+        ResetColor.write_ansi(out)?;
+    } else if style.foreground_color.is_some() {
+        out.write_str("\x1b[39m")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -205,5 +226,32 @@ mod tests {
         assert!(!mono.contains("\u{1b}[2;"), "an empty row was painted");
         let colour = String::from_utf8(canvas.paint(Palette { colour: true }).unwrap()).unwrap();
         assert!(colour.contains("38;5;"));
+    }
+
+    #[test]
+    fn explicit_palettes_write_exact_synchronized_frame_bytes() {
+        let mut canvas = Canvas::new(1, 20);
+        canvas.put(
+            0,
+            0,
+            &[
+                (Role::UserLabel, "You:".into()),
+                (Role::Plain, " hi ".into()),
+                (Role::Dirty, "*".into()),
+                (Role::Plain, " end".into()),
+            ],
+        );
+
+        let colour = canvas.paint(Palette { colour: true }).unwrap();
+        assert_eq!(
+            String::from_utf8(colour).unwrap(),
+            "\x1b[?2026h\x1b[1;1H\x1b[2J\x1b[1;1H\x1b[38;5;6m\x1b[1mYou:\x1b[0m hi \
+             \x1b[38;5;208m*\x1b[39m end\x1b[?2026l"
+        );
+        let mono = canvas.paint(Palette { colour: false }).unwrap();
+        assert_eq!(
+            String::from_utf8(mono).unwrap(),
+            "\x1b[?2026h\x1b[1;1H\x1b[2J\x1b[1;1H\x1b[1mYou:\x1b[0m hi * end\x1b[?2026l"
+        );
     }
 }

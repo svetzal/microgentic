@@ -1,5 +1,5 @@
 //! Styled text: roles, the colour palette, and Unicode-aware wrapping.
-use crossterm::style::{Attribute, Color, ContentStyle};
+use crossterm::style::Attribute;
 use unicode_width::UnicodeWidthChar;
 
 /// What a run of text means on screen. Every role stays readable without colour.
@@ -48,6 +48,12 @@ pub(super) struct Palette {
     pub(super) colour: bool,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct RunStyle {
+    pub(super) foreground_color: Option<u8>,
+    pub(super) attributes: &'static [Attribute],
+}
+
 impl Palette {
     /// `NO_COLOR` (<https://no-color.org>) disables colour when present and
     /// non-empty. Attributes such as bold and dim remain, as the convention allows.
@@ -57,42 +63,44 @@ impl Palette {
         }
     }
 
-    pub(super) fn style(self, role: Role) -> ContentStyle {
-        let (colour, attributes): (Option<Color>, &[Attribute]) = match role {
+    pub(super) fn style(self, role: Role) -> RunStyle {
+        const DARK_RED: u8 = 1;
+        const DARK_GREEN: u8 = 2;
+        const DARK_YELLOW: u8 = 3;
+        const DARK_MAGENTA: u8 = 5;
+        const DARK_CYAN: u8 = 6;
+
+        let (colour, attributes): (Option<u8>, &[Attribute]) = match role {
             Role::Plain => (None, &[]),
-            Role::AgentLabel | Role::Wordmark => (Some(Color::DarkMagenta), &[Attribute::Bold]),
-            Role::Spark => (Some(Color::DarkMagenta), &[]),
-            Role::SparkDim => (Some(Color::DarkMagenta), &[Attribute::Dim]),
+            Role::AgentLabel | Role::Wordmark => (Some(DARK_MAGENTA), &[Attribute::Bold]),
+            Role::Spark => (Some(DARK_MAGENTA), &[]),
+            Role::SparkDim => (Some(DARK_MAGENTA), &[Attribute::Dim]),
             // Bold default foreground: bright on dark themes, dark on light ones.
             Role::Flash => (None, &[Attribute::Bold]),
-            Role::UserLabel | Role::Prompt => (Some(Color::DarkCyan), &[Attribute::Bold]),
+            Role::UserLabel | Role::Prompt => (Some(DARK_CYAN), &[Attribute::Bold]),
             Role::Muted | Role::Evidence => (None, &[Attribute::Dim]),
             Role::System => (None, &[Attribute::Italic]),
             // The model's thinking: dim and italic, so it reads apart from replies
             // with or without colour.
             Role::Thinking => (None, &[Attribute::Dim, Attribute::Italic]),
-            Role::Success | Role::Fresh => (Some(Color::DarkGreen), &[Attribute::Bold]),
-            Role::Rewritten => (Some(Color::DarkYellow), &[Attribute::Italic]),
-            Role::Model => (Some(Color::DarkGreen), &[]),
-            Role::Effort => (Some(Color::DarkYellow), &[]),
+            Role::Success | Role::Fresh => (Some(DARK_GREEN), &[Attribute::Bold]),
+            Role::Rewritten => (Some(DARK_YELLOW), &[Attribute::Italic]),
+            Role::Model => (Some(DARK_GREEN), &[]),
+            Role::Effort => (Some(DARK_YELLOW), &[]),
             Role::Folder => (None, &[Attribute::Bold]),
-            Role::Branch => (Some(Color::DarkCyan), &[]),
+            Role::Branch => (Some(DARK_CYAN), &[]),
             // Orange has no named ANSI colour; 208 reads on light and dark themes.
-            Role::Dirty => (Some(Color::AnsiValue(208)), &[]),
-            Role::Failure => (Some(Color::DarkRed), &[Attribute::Bold]),
-            Role::Error => (Some(Color::DarkRed), &[]),
-            Role::Ready => (Some(Color::DarkGreen), &[Attribute::Bold]),
-            Role::Working => (Some(Color::DarkYellow), &[Attribute::Bold]),
-            Role::Stopped => (Some(Color::DarkRed), &[Attribute::Bold]),
+            Role::Dirty => (Some(208), &[]),
+            Role::Failure => (Some(DARK_RED), &[Attribute::Bold]),
+            Role::Error => (Some(DARK_RED), &[]),
+            Role::Ready => (Some(DARK_GREEN), &[Attribute::Bold]),
+            Role::Working => (Some(DARK_YELLOW), &[Attribute::Bold]),
+            Role::Stopped => (Some(DARK_RED), &[Attribute::Bold]),
         };
-        let mut style = ContentStyle::new();
-        if self.colour {
-            style.foreground_color = colour;
+        RunStyle {
+            foreground_color: colour.filter(|_| self.colour),
+            attributes,
         }
-        for attribute in attributes {
-            style.attributes.set(*attribute);
-        }
-        style
     }
 }
 
@@ -219,8 +227,12 @@ mod tests {
             assert!(colour.style(role).foreground_color.is_some(), "{role:?}");
             assert!(mono.style(role).foreground_color.is_none(), "{role:?}");
         }
-        assert!(mono.style(Role::AgentLabel).attributes.has(Attribute::Bold));
-        assert!(mono.style(Role::Muted).attributes.has(Attribute::Dim));
-        assert_eq!(colour.style(Role::Plain), ContentStyle::new());
+        assert!(
+            mono.style(Role::AgentLabel)
+                .attributes
+                .contains(&Attribute::Bold)
+        );
+        assert!(mono.style(Role::Muted).attributes.contains(&Attribute::Dim));
+        assert_eq!(colour.style(Role::Plain), RunStyle::default());
     }
 }
