@@ -31,14 +31,17 @@ pub(super) struct History {
 impl History {
     /// Rebuild a readable history without turning saved tool calls into live
     /// activity or implying their old observations are fresh checks.
-    pub(super) fn restore(&mut self, messages: &[mojentic::llm::models::LlmMessage]) {
+    pub(super) fn restore(
+        &mut self,
+        messages: &[mojentic::llm::models::LlmMessage],
+        secrets: &[String],
+    ) {
         use mojentic::llm::models::MessageRole;
-        let secrets = crate::recovery::credentials();
         for message in messages {
             let Ok(mut value) = serde_json::to_value(message) else {
                 continue;
             };
-            crate::recovery::redact_value(&mut value, &secrets);
+            crate::recovery::redact_value(&mut value, secrets);
             let Ok(message) = serde_json::from_value::<mojentic::llm::models::LlmMessage>(value)
             else {
                 continue;

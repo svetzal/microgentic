@@ -8,9 +8,11 @@ use crate::agent::Provider;
 use crate::agent_file::{self, AgentFile};
 use crate::conversation::SessionState;
 use crate::guidance::{Discovery, Scope, Status};
+use crate::model_gateways::ModelGateways;
 use crate::preferences::Preferences;
-use crate::project_io::DiskFiles;
+use crate::project_io::{DiskFiles, RunIo};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
@@ -26,6 +28,7 @@ fn effort_label(settings: &Preferences) -> &str {
 /// Session-only settings and conversation state. Commands change these;
 /// nothing here is written to the configuration file.
 pub(super) struct Session {
+    pub(super) io: RunIo,
     pub(super) root: PathBuf,
     pub(super) settings: Preferences,
     /// None until the first message, and again after `/clear` or a model
@@ -50,8 +53,9 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(root: PathBuf, settings: Preferences) -> Self {
+    pub(super) fn new(io: RunIo, root: PathBuf, settings: Preferences) -> Self {
         Self {
+            io,
             root,
             settings,
             state: None,
@@ -77,7 +81,10 @@ impl Session {
     pub(super) fn refresh_summary(&mut self) {
         self.stop_summary();
         if let Some(path) = self.state.clone() {
-            self.summary = Some(tokio::spawn(crate::sessions::refresh_intent(path)));
+            self.summary = Some(tokio::spawn(crate::sessions::refresh_intent(
+                self.io.clone(),
+                path,
+            )));
         }
     }
 
@@ -264,7 +271,10 @@ pub(super) fn run_command_with_io(
         Command::ShowModel => {
             let provider = session.settings.provider;
             if session.model_listing.is_none() {
-                session.model_listing = Some(tokio::spawn(available_models(provider)));
+                session.model_listing = Some(tokio::spawn(available_models(
+                    Arc::clone(&session.io.models),
+                    provider,
+                )));
             }
             // The picker opens when the provider answers.
             view.panel = Some(Panel::Loading("Loading models…".into()));
@@ -462,8 +472,11 @@ pub(super) async fn finish_model_listing(view: &mut View, session: &mut Session)
 
 /// Ask the provider for its models, bounded so a stalled server cannot
 /// leave the request open.
-async fn available_models(provider: Provider) -> Result<Vec<String>, String> {
-    let request = async { provider.gateway()?.get_available_models().await };
+async fn available_models(
+    models: Arc<dyn ModelGateways>,
+    provider: Provider,
+) -> Result<Vec<String>, String> {
+    let request = async { models.direct(provider)?.get_available_models().await };
     match tokio::time::timeout(MODEL_LIST_TIMEOUT, request).await {
         Ok(result) => result.map_err(|error| error.to_string()),
         Err(_) => Err(format!(
@@ -483,6 +496,7 @@ pub(super) mod tests {
 
     fn session() -> Session {
         let mut session = Session::new(
+            crate::project_io::memory::MemoryProject::new().run_io(),
             PathBuf::from("/p"),
             Preferences {
                 model: "first".into(),

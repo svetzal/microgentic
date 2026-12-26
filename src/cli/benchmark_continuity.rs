@@ -1,5 +1,6 @@
 //! Socket-free continuity through the real CLI dispatcher and gateway boundary.
 use super::test_support::*;
+use crate::project_io::memory::SteppingClock;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -47,7 +48,13 @@ struct Experiment {
 
 impl Experiment {
     fn new() -> Self {
-        let workspace = Workspace::new();
+        let mut workspace = Workspace::new();
+        // A sequence is named for the time it ends, and one workspace runs
+        // two of them.
+        workspace.io.clock = std::sync::Arc::new(SteppingClock::new(
+            chrono::DateTime::UNIX_EPOCH,
+            chrono::Duration::microseconds(1),
+        ));
         let base = workspace.base.clone();
         let root = workspace.project.clone();
         // Project guidance must never reach benchmark or contract runs.

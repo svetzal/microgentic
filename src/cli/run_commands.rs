@@ -5,27 +5,33 @@ use super::{
     BenchmarkCommand, RunArgs, SequentialArgs, absolute, prepare_benchmark_run, prepare_run,
     prepare_run_with_mode, usage_error,
 };
-use crate::agent::{AgentRunConfig, run_agent};
+use crate::agent::{AgentRunConfig, run_agent_in};
 use crate::project_io::RunIo;
 use crate::retry::SequentialRunConfig;
 use anyhow::{Context, Result, bail};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 pub(super) async fn run(
+    io: &RunIo,
     run: RunArgs,
     config_path: Option<&Path>,
     legacy: bool,
+    stdin: Option<&mut (dyn Read + Send)>,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
 ) -> Result<ExitCode> {
     let json = run.json || legacy;
-    let mut config = prepare_run(run, config_path, legacy)?;
+    let mut config = prepare_run(io, run, config_path, legacy, stdin)?;
     if let Some(window) = config.context_window.take() {
-        config.context_window = Some(window.discover(config.provider, &config.model).await);
+        config.context_window = Some(
+            window
+                .discover_in(io.models.as_ref(), config.provider, &config.model)
+                .await,
+        );
     }
-    let summary = run_agent(config).await?;
+    let summary = run_agent_in(io.clone(), config, None).await?;
     let output = if json {
         serde_json::to_string_pretty(&summary)?
     } else {
@@ -62,9 +68,11 @@ pub(super) async fn run(
 }
 
 pub(super) async fn conversation_worker(
+    io: &RunIo,
     run: RunArgs,
     session_state: &Path,
     config_path: Option<PathBuf>,
+    stdin: Option<&mut (dyn Read + Send)>,
 ) -> Result<()> {
     if run.experiment.is_some() || run.goal.is_some() || run.contract.is_some() {
         bail!("conversation workers cannot accept benchmark contracts or experiments");
@@ -73,32 +81,35 @@ pub(super) async fn conversation_worker(
         .prompt
         .clone()
         .context("conversation worker requires --prompt")?;
-    let session_state = absolute(&RunIo::current(), session_state)?;
+    let session_state = absolute(io, session_state)?;
     // The TUI already resolved and sealed its settings at session entry.
-    let config = prepare_run_with_mode(run, config_path.as_deref(), true, true)?;
-    crate::conversation::run_worker(config, prompt, session_state, config_path).await
+    let config = prepare_run_with_mode(io, run, config_path.as_deref(), true, true, stdin)?;
+    crate::conversation::run_worker(io.clone(), config, prompt, session_state, config_path).await
 }
 
 pub(super) async fn benchmark(
+    io: &RunIo,
     command: BenchmarkCommand,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     match command {
         BenchmarkCommand::Run(run) => {
-            let summary = run_agent(prepare_benchmark_run(run)?).await?;
+            let summary = run_agent_in(io.clone(), prepare_benchmark_run(io, run)?, None).await?;
             writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
             Ok(())
         }
         BenchmarkCommand::RunSequential(args) => {
-            run_attempts(args, prepare_benchmark_run, stdout).await
+            run_attempts(io, args, |run| prepare_benchmark_run(io, run), stdout).await
         }
     }
 }
 
 pub(super) async fn run_sequential(
+    io: &RunIo,
     args: SequentialArgs,
     config_path: Option<&Path>,
     legacy: bool,
+    stdin: Option<&mut (dyn Read + Send)>,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     if args.run.agent.is_some() {
@@ -106,31 +117,34 @@ pub(super) async fn run_sequential(
             "run-sequential does not accept --agent; use it with microgentic run or the conversation",
         ));
     }
-    run_attempts(args, |run| prepare_run(run, config_path, legacy), stdout).await
+    run_attempts(
+        io,
+        args,
+        |run| prepare_run(io, run, config_path, legacy, stdin),
+        stdout,
+    )
+    .await
 }
 
 /// Run the attempts `args` asks for, on the run `prepare` makes of its flags.
 async fn run_attempts(
+    io: &RunIo,
     args: SequentialArgs,
     prepare: impl FnOnce(RunArgs) -> Result<AgentRunConfig>,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let summary = crate::retry::run_sequential(SequentialRunConfig {
-        agent: prepare(args.run)?,
-        artifact: args.artifact,
-        expected_artifact: args.expected_artifact,
-        max_attempts: args.max_attempts,
-        max_failed_repair_cycles: args.max_failed_repair_cycles,
-        max_consecutive_unchanged_attempts: args.max_consecutive_unchanged_attempts,
-    })
+    let summary = crate::retry::run_sequential_in(
+        io,
+        SequentialRunConfig {
+            agent: prepare(args.run)?,
+            artifact: args.artifact,
+            expected_artifact: args.expected_artifact,
+            max_attempts: args.max_attempts,
+            max_failed_repair_cycles: args.max_failed_repair_cycles,
+            max_consecutive_unchanged_attempts: args.max_consecutive_unchanged_attempts,
+        },
+    )
     .await?;
-    #[cfg(not(test))]
-    {
-        // Production prints directly; only tests capture this output.
-        let _ = stdout;
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    }
-    #[cfg(test)]
     writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
     Ok(())
 }

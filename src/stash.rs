@@ -30,7 +30,7 @@ pub(crate) async fn git(
 }
 
 pub async fn capture(root: &Path) -> Inventory {
-    capture_in(RunIo::current().project.commands.as_ref(), root).await
+    capture_in(RunIo::real().project.commands.as_ref(), root).await
 }
 
 pub(crate) async fn capture_in(commands: &dyn ProjectCommands, root: &Path) -> Inventory {

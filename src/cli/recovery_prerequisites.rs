@@ -24,7 +24,11 @@ fn progress(
 }
 
 fn baseline(wire: Wire) {
-    let workspace = Workspace::new();
+    let mut workspace = Workspace::new();
+    workspace.io.variable = |name| match name {
+        "OMLX_API_KEY" => Some(CREDENTIAL.into()),
+        name => state_variable(name),
+    };
     workspace
         .files
         .write(workspace.base.join("task.md"), "Finish with DONE.\n")
@@ -56,31 +60,29 @@ fn baseline(wire: Wire) {
     }
     let response_artifact = format!("{chunks:?}");
     let gateway = ScriptedGateway::replying(wire, chunks);
-    let output = crate::recovery::TEST_CREDENTIALS.sync_scope(vec![CREDENTIAL.into()], || {
-        execute(
-            legacy_binary(),
-            &[
-                "run",
-                "--experiment",
-                workspace.base.to_str().unwrap(),
-                "--provider",
-                wire.name(),
-                "--model",
-                "synthetic-model",
-                "--max-iterations",
-                "1",
-                "--max-model-interactions",
-                "1",
-                "--reasoning-effort",
-                "enabled",
-                "--preserve-reasoning",
-                "--max-tokens",
-                "8192",
-            ],
-            &gateway,
-            &workspace,
-        )
-    });
+    let output = execute(
+        legacy_binary(),
+        &[
+            "run",
+            "--experiment",
+            workspace.base.to_str().unwrap(),
+            "--provider",
+            wire.name(),
+            "--model",
+            "synthetic-model",
+            "--max-iterations",
+            "1",
+            "--max-model-interactions",
+            "1",
+            "--reasoning-effort",
+            "enabled",
+            "--preserve-reasoning",
+            "--max-tokens",
+            "8192",
+        ],
+        &gateway,
+        &workspace,
+    );
     assert!(output.status.success(), "{}", stderr(&output));
     let mut messages = initial_messages();
     messages[1]["content"] = json!(messages[1]["content"].as_str().unwrap().replace(

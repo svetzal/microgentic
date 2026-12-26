@@ -1133,11 +1133,14 @@ pub async fn run() -> Result<ExitCode> {
 
 async fn dispatch(legacy: bool) -> Result<ExitCode> {
     let cli = Cli::from_arg_matches(&command_definition().get_matches())?;
-    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut stdin = std::io::stdin();
+    let stdin_is_terminal = stdin.is_terminal();
     dispatch_cli(
+        &RunIo::real(),
         cli,
         legacy,
-        terminal,
+        stdin_is_terminal && std::io::stdout().is_terminal(),
+        (!stdin_is_terminal).then_some(&mut stdin as &mut (dyn Read + Send)),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     )
@@ -1146,10 +1149,13 @@ async fn dispatch(legacy: bool) -> Result<ExitCode> {
 
 /// Run one parsed command. `terminal` says whether standard input and output
 /// are both a terminal, which the conversation and setup's questions need.
+/// `stdin` is piped or redirected input, and `None` when it is a terminal.
 async fn dispatch_cli(
+    io: &RunIo,
     cli: Cli,
     legacy: bool,
     terminal: bool,
+    stdin: Option<&mut (dyn Read + Send)>,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
 ) -> Result<ExitCode> {
@@ -1158,7 +1164,7 @@ async fn dispatch_cli(
             max_tokens: cli.max_tokens,
             max_model_interactions: cli.max_model_interactions,
         };
-        session_commands::converse(cli.config, cli.agent, overrides, terminal).await?;
+        session_commands::converse(io, cli.config, cli.agent, overrides, terminal).await?;
         return Ok(ExitCode::SUCCESS);
     };
     if cli.agent.is_some() {
@@ -1179,18 +1185,18 @@ async fn dispatch_cli(
     let config_path = cli.config.as_deref();
     match command {
         Command::Session { command } => {
-            session_commands::session(command, cli.config, terminal, stdout, stderr).await?;
+            session_commands::session(io, command, cli.config, terminal, stdout, stderr).await?;
         }
-        Command::Setup(args) => setup(args, config_path, terminal)?,
+        Command::Setup(args) => setup(io, args, config_path, terminal)?,
         Command::Run(run) => {
-            return run_commands::run(run, config_path, legacy, stdout, stderr).await;
+            return run_commands::run(io, run, config_path, legacy, stdin, stdout, stderr).await;
         }
         Command::ConversationWorker { run, session_state } => {
-            run_commands::conversation_worker(run, &session_state, cli.config).await?;
+            run_commands::conversation_worker(io, run, &session_state, cli.config, stdin).await?;
         }
-        Command::Benchmark { command } => run_commands::benchmark(command, stdout).await?,
+        Command::Benchmark { command } => run_commands::benchmark(io, command, stdout).await?,
         Command::RunSequential(args) => {
-            run_commands::run_sequential(args, config_path, legacy, stdout).await?;
+            run_commands::run_sequential(io, args, config_path, legacy, stdin, stdout).await?;
         }
         Command::AnalyzeTrace { traces } => inspection_commands::analyze_trace(&traces)?,
         Command::RenderTranscript {
@@ -1206,7 +1212,7 @@ async fn dispatch_cli(
         })?,
         Command::SummarizeMatrix => inspection_commands::matrix_summary()?,
         Command::ResolveContract { goal, contract } => {
-            inspection_commands::resolved_contract(goal, contract)?;
+            inspection_commands::resolved_contract(io, TaskFile { goal, contract })?;
         }
         Command::PlanTask {
             goal,
@@ -1217,8 +1223,8 @@ async fn dispatch_cli(
             max_output_tokens,
         } => {
             planning_commands::plan_task(
-                goal,
-                contract,
+                io,
+                TaskFile { goal, contract },
                 &trace_dir,
                 advisor,
                 max_items,
@@ -1236,8 +1242,8 @@ async fn dispatch_cli(
             max_output_tokens,
         } => {
             planning_commands::plan_interactions(
-                goal,
-                contract,
+                io,
+                TaskFile { goal, contract },
                 &plan,
                 &trace_dir,
                 advisor,
@@ -1256,8 +1262,8 @@ async fn dispatch_cli(
             max_output_tokens,
         } => {
             planning_commands::author_interaction_evidence(
-                goal,
-                contract,
+                io,
+                TaskFile { goal, contract },
                 &plan,
                 &candidate,
                 &trace_dir,
@@ -1279,18 +1285,13 @@ fn usage_error(message: &str) -> anyhow::Error {
 
 const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 
-fn read_stdin() -> Result<Option<String>> {
-    #[cfg(test)]
-    if let Ok(input) = crate::outcome_test_io::ACTIVE.try_with(|io| io.stdin.clone()) {
-        return Ok(input);
-    }
-    if std::io::stdin().is_terminal() {
+/// All of a piped or redirected standard input; `None` for a terminal.
+fn read_stdin(stdin: Option<&mut (dyn Read + Send)>) -> Result<Option<String>> {
+    let Some(stdin) = stdin else {
         return Ok(None);
-    }
+    };
     let mut bytes = Vec::new();
-    std::io::stdin()
-        .take(MAX_STDIN_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    stdin.take(MAX_STDIN_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_STDIN_BYTES {
         bail!("stdin exceeds the 1 MiB input limit; supply a smaller prompt or reference");
     }
@@ -1370,18 +1371,6 @@ fn project_root(io: &RunIo, dir: &Path) -> Result<PathBuf> {
         .context("opening --dir project directory")
 }
 
-// The process owns its working directory in production. In-process outcome
-// tests supply that filesystem boundary through the task-scoped I/O double.
-fn enter_tool_root(root: &Path) -> Result<()> {
-    #[cfg(test)]
-    if let Ok(tool_root) = crate::outcome_test_io::ACTIVE.try_with(|io| io.tool_root.clone()) {
-        assert_eq!(root, tool_root);
-        return Ok(());
-    }
-    std::env::set_current_dir(root)?;
-    Ok(())
-}
-
 /// A prompt given with a contract must be the contract's guidance, word for
 /// word: the contract is authoritative.
 fn require_contract_prompt(prompt: &str, contract: &serde_json::Value) -> Result<()> {
@@ -1391,7 +1380,7 @@ fn require_contract_prompt(prompt: &str, contract: &serde_json::Value) -> Result
     Ok(())
 }
 
-fn prepare_benchmark_run(mut run: RunArgs) -> Result<AgentRunConfig> {
+fn prepare_benchmark_run(io: &RunIo, mut run: RunArgs) -> Result<AgentRunConfig> {
     if run.no_project_guidance {
         bail!("benchmark mode never reads project guidance; remove --no-project-guidance");
     }
@@ -1407,32 +1396,38 @@ fn prepare_benchmark_run(mut run: RunArgs) -> Result<AgentRunConfig> {
         .experiment
         .as_ref()
         .context("benchmark mode requires --experiment")?;
-    let io = RunIo::current();
-    run.experiment = Some(absolute(&io, experiment)?);
+    run.experiment = Some(absolute(io, experiment)?);
     if let Some(trace) = &mut run.trace_dir {
-        *trace = absolute(&io, trace)?;
+        *trace = absolute(io, trace)?;
     }
-    let root = project_root(&io, &run.dir)?;
+    let root = project_root(io, &run.dir)?;
     if !io.files().is_dir(&root) {
         bail!("--dir must name a project directory");
     }
     // No personal defaults, stdin intake, prompt files, or conversation state.
-    enter_tool_root(&root)?;
+    (io.enter_dir)(&root)?;
     run.into_config()
 }
 
-fn prepare_run(run: RunArgs, config_path: Option<&Path>, legacy: bool) -> Result<AgentRunConfig> {
-    prepare_run_with_mode(run, config_path, legacy, false)
+fn prepare_run(
+    io: &RunIo,
+    run: RunArgs,
+    config_path: Option<&Path>,
+    legacy: bool,
+    stdin: Option<&mut (dyn Read + Send)>,
+) -> Result<AgentRunConfig> {
+    prepare_run_with_mode(io, run, config_path, legacy, false, stdin)
 }
 
 fn prepare_run_with_mode(
+    io: &RunIo,
     mut run: RunArgs,
     config_path: Option<&Path>,
     legacy: bool,
     conversational: bool,
+    stdin: Option<&mut (dyn Read + Send)>,
 ) -> Result<AgentRunConfig> {
-    let io = RunIo::current();
-    let root = project_root(&io, &run.dir)?;
+    let root = project_root(io, &run.dir)?;
     if !io.files().is_dir(&root) {
         return Err(usage_error("--dir must name a project directory"));
     }
@@ -1451,7 +1446,7 @@ fn prepare_run_with_mode(
                 "the adaptive-agent-harness compatibility executable does not accept --agent; use microgentic run --agent",
             ));
         }
-        Some(value) => Some(load_agent(&value, config_path)?),
+        Some(value) => Some(load_agent(io, &value, config_path)?),
     };
     // Everyday runs and the conversation reply naturally, with the calculator
     // and project guidance; advanced and historical invocations keep their
@@ -1459,8 +1454,8 @@ fn prepare_run_with_mode(
     let everyday = conversational || (!legacy && !advanced);
     // Benchmark and historical invocations must not inherit personal defaults.
     if !legacy && !advanced {
-        let path = crate::preferences::config_path(config_path)?;
-        if let Some(prefs) = crate::preferences::load(&path)? {
+        let path = crate::preferences::config_path_in(io, config_path)?;
+        if let Some(prefs) = crate::preferences::load_in(io, &path)? {
             // A run flag beats the configuration, which beats the default.
             run.standing_context_limit =
                 run.standing_context_limit.or(prefs.standing_context_limit);
@@ -1492,7 +1487,7 @@ fn prepare_run_with_mode(
             .or(Some(DEFAULT_MAX_MODEL_INTERACTIONS));
     }
     let input = if !advanced || run.prompt.is_some() {
-        read_stdin()?
+        read_stdin(stdin)?
     } else {
         None
     };
@@ -1504,7 +1499,7 @@ fn prepare_run_with_mode(
             let base = run
                 .experiment
                 .as_ref()
-                .map(|p| absolute(&io, p))
+                .map(|p| absolute(io, p))
                 .transpose()?
                 .unwrap_or(root.clone());
             let path = if contract.is_absolute() {
@@ -1528,9 +1523,9 @@ fn prepare_run_with_mode(
             prompt_document(run.prompt.take(), input)?
         };
         let base = if let Some(experiment) = &run.experiment {
-            absolute(&io, experiment)?
+            absolute(io, experiment)?
         } else {
-            let state = crate::preferences::state_root()?;
+            let state = crate::preferences::state_root_in(io)?;
             io.files().create_dir_all(&state)?;
             if io.files().canonicalize(&state)?.starts_with(&root) {
                 bail!(
@@ -1550,12 +1545,12 @@ fn prepare_run_with_mode(
     }
     // Resolve relative management paths before changing the one process tool cwd.
     if let Some(experiment) = &mut run.experiment {
-        *experiment = absolute(&io, experiment)?;
+        *experiment = absolute(io, experiment)?;
     }
     if let Some(trace) = &mut run.trace_dir {
-        *trace = absolute(&io, trace)?;
+        *trace = absolute(io, trace)?;
     }
-    enter_tool_root(&root)?;
+    (io.enter_dir)(&root)?;
     let no_project_guidance = run.no_project_guidance;
     let explicit_window = run.context_window_tokens;
     let mut config = run.into_config()?;
@@ -1580,7 +1575,7 @@ fn prepare_run_with_mode(
     };
     config.project_guidance = everyday && !no_project_guidance;
     if config.project_guidance {
-        config.user_guidance_file = crate::preferences::config_path(config_path)?
+        config.user_guidance_file = crate::preferences::config_path_in(io, config_path)?
             .parent()
             .map(|directory| directory.join("AGENTS.md"));
     }
@@ -1591,11 +1586,11 @@ fn prepare_run_with_mode(
 /// directory, or a name searched for beside the configuration file and then
 /// in `~/.claude/agents/`. Problems are usage errors.
 pub(crate) fn load_agent(
+    io: &RunIo,
     value: &str,
     config_path: Option<&Path>,
 ) -> Result<crate::agent_file::AgentFile> {
-    let io = RunIo::current();
-    let config_dir = crate::preferences::config_path(config_path)?
+    let config_dir = crate::preferences::config_path_in(io, config_path)?
         .parent()
         .map(Path::to_path_buf);
     let home = (io.variable)("HOME").map(PathBuf::from);
@@ -1628,9 +1623,9 @@ fn configured(
     prefs
 }
 
-fn setup(args: SetupArgs, explicit_path: Option<&Path>, terminal: bool) -> Result<()> {
-    let path = crate::preferences::config_path(explicit_path)?;
-    let before = crate::preferences::load(&path)?;
+fn setup(io: &RunIo, args: SetupArgs, explicit_path: Option<&Path>, terminal: bool) -> Result<()> {
+    let path = crate::preferences::config_path_in(io, explicit_path)?;
+    let before = crate::preferences::load_in(io, &path)?;
     let prefs = before.clone().unwrap_or_default();
     let wizard = args.provider.is_none()
         && args.model.is_none()
@@ -1679,7 +1674,7 @@ fn setup(args: SetupArgs, explicit_path: Option<&Path>, terminal: bool) -> Resul
     }
     prefs.validate()?;
     if args.apply {
-        crate::preferences::save(&path, &prefs)?;
+        crate::preferences::save_in(io, &path, &prefs)?;
     }
     if args.json {
         writeln!(
@@ -1780,14 +1775,20 @@ fn ask(label: &str, default: &str) -> Result<String> {
     })
 }
 
-fn contract_source(goal: Option<PathBuf>, contract: Option<PathBuf>) -> Result<ContractSource> {
-    match (goal, contract) {
+/// The file that says what to do: exactly one of these.
+struct TaskFile {
+    goal: Option<PathBuf>,
+    contract: Option<PathBuf>,
+}
+
+fn contract_source(io: &RunIo, task: TaskFile) -> Result<ContractSource> {
+    match (task.goal, task.contract) {
         (Some(_), Some(_)) => {
             bail!("--goal and --contract are mutually exclusive; supply exactly one")
         }
         (None, None) => bail!("one of --goal or --contract is required"),
         (Some(goal), None) => {
-            let goal_text = RunIo::current()
+            let goal_text = io
                 .files()
                 .read_to_string(&goal)
                 .with_context(|| format!("reading goal file {}", goal.display()))?;
@@ -1797,7 +1798,7 @@ fn contract_source(goal: Option<PathBuf>, contract: Option<PathBuf>) -> Result<C
             })
         }
         (None, Some(contract)) => {
-            let json_text = RunIo::current()
+            let json_text = io
                 .files()
                 .read_to_string(&contract)
                 .with_context(|| format!("reading contract file {}", contract.display()))?;

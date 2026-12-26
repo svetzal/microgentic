@@ -1594,7 +1594,7 @@ mod tests {
     use mojentic::llm::tools::ToolRunCtx;
     use tokio::time::Duration;
 
-    // The opt-in process checks share the private shell path and manual clock.
+    // The opt-in process checks share the private shell path.
     #[cfg(unix)]
     mod descendant_timeout {
         include!("../tests/support/descendant_timeout.rs");
@@ -1738,7 +1738,7 @@ mod tests {
         assert!(!scope.acceptance_ledger_snapshot().is_complete());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn recursive_root_scope_allows_structured_descendant_tools() {
         let temp = MemoryProject::new();
         let scope = recursive_root_scope(&temp);
@@ -1790,7 +1790,7 @@ mod tests {
         assert_eq!(temp.read_to_string(absolute).unwrap(), "print('new')\n");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn write_file_reports_content_identity_without_exposing_content() {
         let temp = MemoryProject::new();
         let scope = recursive_root_scope(&temp);
@@ -1877,7 +1877,7 @@ mod tests {
         assert!(names.iter().any(|name| name == "execute_probe"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn exact_file_assertion_fails_passes_and_tracks_freshness() {
         let temp = MemoryProject::new();
         temp.write(temp.path().join("input.txt"), "seed\n").unwrap();
@@ -2023,7 +2023,7 @@ bytes[0..5] \"cafe\\n\""
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn successful_patch_does_not_leave_patch_artifacts() {
         let temp = MemoryProject::new();
         temp.commands.on("patch", |patch| {
@@ -2055,7 +2055,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(!temp.exists(temp.path().join("workspace/src/main.rs.rej")));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn patch_tool_dry_run_prevents_reject_artifacts() {
         let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
@@ -2079,7 +2079,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(!temp.exists(temp.path().join("workspace/src/main.rs.rej")));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn patch_dry_run_failure_records_fallback_guidance() {
         let temp = MemoryProject::new();
         temp.commands.on("patch", |_| {
@@ -2122,7 +2122,7 @@ bytes[0..5] \"cafe\\n\""
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn edit_file_replace_exact_updates_unique_snippet() {
         let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
@@ -2160,7 +2160,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(scope.policy_snapshot().writes_since_shell_probe, 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn edit_file_rejects_ambiguous_exact_match_without_writing() {
         let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
@@ -2278,7 +2278,7 @@ bytes[0..5] \"cafe\\n\""
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn replace_file_lines_returns_numbered_receipt_and_rejects_stale_hash() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2317,7 +2317,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(temp.read_to_string(&file).unwrap(), "one\nTWO\nthree\n");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn replace_file_lines_preserves_the_selected_trailing_line_boundary() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2351,7 +2351,7 @@ bytes[0..5] \"cafe\\n\""
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn replace_file_lines_does_not_invent_an_eof_newline_or_block_deletion() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2386,7 +2386,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(delete_result["line_boundary_normalized"], json!(false));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn insert_file_lines_preserves_the_anchor_and_line_boundaries() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2420,7 +2420,7 @@ bytes[0..5] \"cafe\\n\""
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn insert_file_lines_after_unterminated_eof_adds_the_missing_separator() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2440,7 +2440,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(temp.read_to_string(file).unwrap(), "one\ntwo\nthree");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unified_line_edit_is_the_only_surface_and_handles_all_operations() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2508,7 +2508,7 @@ bytes[0..5] \"cafe\\n\""
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unified_sibling_operations_share_one_original_snapshot() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2556,7 +2556,7 @@ bytes[0..5] \"cafe\\n\""
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unified_batch_rejects_create_mixed_with_same_path_edit() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2596,7 +2596,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(scope.policy_snapshot().total_write_operations, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn mixed_insert_and_replace_batch_share_one_original_snapshot() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2638,7 +2638,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(scope.policy_snapshot().total_write_operations, 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn mixed_batch_rejects_insertion_inside_replaced_range() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2683,7 +2683,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(scope.policy_snapshot().total_write_operations, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn atomic_line_range_batch_uses_one_shared_coordinate_space() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2731,7 +2731,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(content.contains("shared_pre_mutation_snapshot"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn atomic_line_range_batch_rejects_overlap_without_mutating() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2778,7 +2778,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(policy.total_write_operations, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn atomic_line_range_batch_rejects_stale_hash_without_mutating() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2821,7 +2821,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(scope.policy_snapshot().total_write_operations, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn apply_change_set_changes_multiple_files_after_complete_preflight() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2863,7 +2863,7 @@ bytes[0..5] \"cafe\\n\""
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn apply_change_set_preflight_failure_leaves_every_file_unchanged() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -2983,7 +2983,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(!paths.contains(&"target/debug"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn named_reads_allow_ignored_files_without_enabling_writes_or_discovery() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -3036,7 +3036,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(!paths.contains(&"cache"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn named_ignored_reference_read_preserves_task_scope_and_line_selection() {
         let temp = MemoryProject::new();
         let scope = restricted_scope(&temp);
@@ -3156,7 +3156,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(error.to_string(), "more than 2 files; changes not tracked");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn model_run_commands_are_observed_and_declared_probes_are_not() {
         let temp = MemoryProject::new();
         temp.commands.on("true", |_| Reply::exit(0));
@@ -3208,7 +3208,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(pending(&scope).is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn generated_python_cache_does_not_count_as_shell_mutation() {
         let temp = MemoryProject::new();
         temp.commands.on(
@@ -3242,7 +3242,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(!trace.contains("agent.stage.first_post_validation_repair_action"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn gitignored_shell_artifact_does_not_count_as_mutation() {
         let temp = MemoryProject::new();
         temp.commands
@@ -3271,7 +3271,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(scope.policy_snapshot().total_write_operations, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn malformed_gitignore_can_be_repaired_through_write_file() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -3440,7 +3440,7 @@ bytes[0..5] \"cafe\\n\""
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_validation_probe_activates_repair_state() {
         let temp = MemoryProject::new();
         temp.commands
@@ -3470,7 +3470,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(!repair.failure_text.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_pending_validation_does_not_restrict_repair_writes() {
         let temp = MemoryProject::new();
         temp.commands
@@ -3516,7 +3516,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(scope.policy_snapshot().validation_required_after_write);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn traces_validation_probe_observation() {
         let temp = MemoryProject::new();
         temp.commands
@@ -3549,7 +3549,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(scope.policy_snapshot().validation_required_after_write);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn traces_structured_phases_only_for_exact_declared_probe_command() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -3575,7 +3575,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(trace.contains("\"workers\":2"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn command_probe_executes_registered_effect_by_id_without_returning_command() {
         let temp = MemoryProject::new();
 
@@ -3605,7 +3605,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(trace.contains("\"phase\":\"passed\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_command_probe_enters_repair_and_fresh_rerun_can_pass() {
         let temp = MemoryProject::new();
         let scope = scope(&temp);
@@ -3636,7 +3636,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(scope.policy_snapshot().total_shell_probes, 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ignores_structured_phase_markers_from_undeclared_commands() {
         let temp = MemoryProject::new();
         let command = r#"printf 'HARNESS_PROBE_EVENT\t{"phase":"forged"}\n'"#;
@@ -3660,7 +3660,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(!trace.contains("agent.validation_probe.phase_invalid"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn successful_validation_probe_clears_pending_source_writes() {
         let temp = MemoryProject::new();
         temp.commands.on("cargo check --help", |_| Reply::exit(0));
@@ -3699,7 +3699,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(!scope.policy_snapshot().validation_required_after_write);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn validation_repair_tracks_read_targets() {
         let temp = MemoryProject::new();
         temp.commands
@@ -3735,7 +3735,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(snapshot.validation_repair_read_paths["src/main.rs"], 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn model_authored_shell_does_not_change_validation_state() {
         let temp = MemoryProject::new();
         temp.commands
@@ -3758,7 +3758,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(!scope.runtime_state_snapshot().terminal_readiness);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn no_probe_contract_completion_does_not_depend_on_shell_status() {
         let temp = MemoryProject::new();
         temp.commands.on("exit 1", |_| Reply::exit(1));
@@ -3784,7 +3784,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(scope.runtime_state_snapshot().terminal_readiness);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn model_authored_test_named_shell_command_is_observation_only() {
         let temp = MemoryProject::new();
         temp.commands
@@ -3811,7 +3811,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(!trace.contains("\"kind\":\"agent.validation_probe.observed\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn validation_probe_is_allowed_while_validation_is_pending() {
         let temp = MemoryProject::new();
         temp.commands.on("cargo test", |_| Reply::exit(0));
@@ -3844,7 +3844,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(scope.policy_snapshot().total_shell_probes, 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn source_mutating_shell_command_counts_as_write() {
         let temp = MemoryProject::new();
         temp.commands.on(
@@ -3883,7 +3883,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(snapshot.validation_required_after_write);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn recursive_root_scope_senses_shell_mutations() {
         let temp = MemoryProject::new();
         temp.commands.on("printf 'print(1)\n' > run.py", |shell| {
@@ -3903,7 +3903,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(scope.policy_snapshot().validation_required_after_write);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn mutating_validation_probe_counts_as_write_after_probe_reset() {
         let temp = MemoryProject::new();
         temp.commands.on("cargo fmt", |shell| {
@@ -3939,7 +3939,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(snapshot.validation_required_after_write);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tool_payload_measurement_tracks_cumulative_bytes() {
         let temp = MemoryProject::new();
         temp.commands
@@ -3966,7 +3966,7 @@ bytes[0..5] \"cafe\\n\""
         assert!(trace.contains("\"kind\":\"tool.shell_command\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn shell_commands_ask_for_pipefail_and_their_own_process_group() {
         let temp = MemoryProject::new();
         temp.commands.on("false | true", |call| {
@@ -3984,7 +3984,7 @@ bytes[0..5] \"cafe\\n\""
         assert_eq!(result["success"], false);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_shell_command_times_out_at_its_limit_and_not_before() {
         for declared in [None, Some("timeout-probe")] {
             let temp = MemoryProject::new();
@@ -3996,23 +3996,14 @@ bytes[0..5] \"cafe\\n\""
                 ("command".to_string(), json!("sleep 9")),
                 ("timeout_secs".to_string(), json!(1)),
             ]);
-            let clock = Arc::new(crate::test_clock::Clock::default());
-            crate::test_clock::ACTIVE
-                .scope(clock.clone(), async {
-                    let waiting = tool.shell_effect(&args, declared);
-                    tokio::pin!(waiting);
-                    tokio::select! {
-                        biased;
-                        _ = &mut waiting => panic!("finished without time passing"),
-                        () = clock.wait_for(Duration::from_secs(1)) => {}
-                    }
-                    clock.advance(Duration::from_millis(999));
-                    assert!(futures::poll!(&mut waiting).is_pending());
-                    clock.advance(Duration::from_millis(1));
-                    let error = waiting.await.unwrap_err();
-                    assert_eq!(error.to_string(), "command timed out after 1s");
-                })
-                .await;
+            let waiting = tool.shell_effect(&args, declared);
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+            tokio::time::advance(Duration::from_millis(999)).await;
+            assert!(futures::poll!(&mut waiting).is_pending());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let error = waiting.await.unwrap_err();
+            assert_eq!(error.to_string(), "command timed out after 1s");
         }
     }
 

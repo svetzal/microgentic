@@ -8,6 +8,7 @@
 //! alive: after the grace period, or on a second signal, `force` runs and
 //! ends the process with the conventional status for that signal.
 use anyhow::{Context, Result};
+use std::io::Write;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
@@ -33,6 +34,25 @@ where
         }
         force(first);
     }))
+}
+
+/// Asked to stop, with the signal's number.
+pub(crate) type StopRequest = Box<dyn FnOnce(i32) + Send>;
+
+/// Watch for a termination signal during an agent run. Work that does not
+/// notice `request` within the grace period is ended anyway, with the
+/// signal's conventional status.
+pub(crate) fn end_run_on_termination(request: StopRequest) -> Result<JoinHandle<()>> {
+    on_termination(GRACE, request, |signal| {
+        // Standard error may be gone with the parent, so a failed write must
+        // not panic this task before the exit below.
+        let _ = writeln!(
+            std::io::stderr(),
+            "microgentic: {} ended the run before its work could stop",
+            name(signal)
+        );
+        std::process::exit(exit_status(signal));
+    })
 }
 
 /// The exit status a shell reports for a process ended by `signal`.

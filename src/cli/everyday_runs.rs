@@ -1,5 +1,5 @@
 //! Everyday CLI behavior through argument parsing, dispatch and the public agent
-//! entry point, with task-scoped doubles at the gateway and intake boundaries.
+//! entry point, with injected doubles at the gateway and intake boundaries.
 use super::test_support::*;
 use mojentic::llm::gateway::{ModelContextWindow, StreamChunk, StreamMetrics};
 use serde_json::{Value, json};

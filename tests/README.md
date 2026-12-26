@@ -24,13 +24,26 @@ Files and commands go through the gateways in `src/project_io.rs`. Its `memory`
 module holds the in-memory project and the scripted commands that the gate's
 tests use. Symbolic links exist only in the integration tests.
 
+Every effect of a run is a field of `RunIo`: files, commands, environment
+lookup, working directory, wall clock, model gateways and the termination watch.
+Public functions such as `agent::run_agent` pass `RunIo::real()` to the function
+that does the work, for example `run_agent_in`. Tests call that same function
+with other values. No code looks an effect up from a task or thread, and no
+production code is compiled out under test: `tests/structural_coupling.rs`
+rejects `task_local!`, `.try_with(` and `cfg(not(test))` in these modules.
+
+The wall clock is the `Clock` trait. `memory::SteppingClock` gives a fixed time,
+or a new time at each reading where one workspace needs different file names.
+Durations and timeouts use Tokio's clock, which tests pause and advance.
+
 The recovery caller tests still construct a `reqwest` client, which loads the
 system's CA certificates. They send no request.
 
 ## Trace recording
 
 The tests in `trace::tests` use a fixed clock by default. Two tests drive
-`TraceRecorder::create` with in-memory project files and scripted UTC times.
+`TraceRecorder::create_in`, which public `TraceRecorder::create` wraps, with
+in-memory project files and scripted UTC times.
 
 | Test | Coverage |
 | --- | --- |
@@ -53,13 +66,14 @@ cargo test --locked --all-features --lib trace::tests::rapid_and_concurrent_reco
 ## Recovery caller boundary and worker characterization
 
 Stacey's revised 2026-10-19 boundary supersedes the earlier retirement of
-Microgentic's recovery consumption. `src/recovery_test_io.rs` calls public
-`agent::run_agent`, through its shared settings validation, completion controls,
-actual `WorkerGateway`, tool dispatch, trace binding and evidence settlement.
-The task-local gateway and clock exist only under `cfg(test)`. This path does
-not use the older `outcome_test_io` early return. The private completion adapter
-passes production calls straight to Mojentic's existing recovery gateway;
-policy construction is shared, including the actual operator-admission callback.
+Microgentic's recovery consumption. `src/recovery_test_io.rs` calls
+`agent::run_agent_at`, the function behind public `agent::run_agent`, through its
+settings validation, completion controls, actual `WorkerGateway`, tool dispatch,
+trace binding and evidence settlement. The test passes its double in as
+`RunIo::models` (`src/model_gateways.rs`) and pauses Tokio's clock.
+`ModelGateways::worker` is the only step that differs from a shipped run: there,
+`ProviderGateways` puts Mojentic's recovery gateway inside the `WorkerGateway`.
+Policy construction is shared, including the actual operator-admission callback.
 The build resolves Mojentic 4.0.2, which adds the public `Failure::new` and
 `Failure::with_cause` constructors for callers such as Microgentic.
 
@@ -78,7 +92,7 @@ All R labels below name tests in that module:
 | R2 | `retains_complete_lifecycle_identity_and_exact_capture_without_optional_metrics` | 556 | Successful scripted stream writes captures through the memory project. |
 | R3 | `capture_failure_rejects_completed_tools` | 610 | Scripted capture settlement fails after the observer has run. |
 | R4 | `dropped_reasoning_stream_retains_ordered_cancellation_and_capture` | 691 | Scripted stream drop emits cancellation evidence and settles the capture. |
-| R5 | `settlement_uses_exactly_five_seconds_of_injected_time` | 641 | Scripted stream omits the terminal event and uses the injected settlement clock. |
+| R5 | `settlement_uses_exactly_five_seconds_of_injected_time` | 641 | Scripted stream omits the terminal event and the test advances the paused clock. |
 | R6 | `propagates_all_terminal_outcomes_with_full_failure_payloads_both_providers` | 976 | Calls `failure` before dispatch for each provider and outcome. |
 | R7 | `tool_fragments_are_not_executed_and_completed_tool_executes_once` | 1024 | Executes the completed tool through scripted commands. |
 | R8 | `filters_credentials_in_every_semantic_and_tool_fragment_channel` | 1120 | Scripted stream rejects contaminated semantic and tool data. |
@@ -90,16 +104,19 @@ All R labels below name tests in that module:
 | R14 | `failure_without_identity_uses_history_for_settlement_and_retains_absent_evidence` | 1545 | Calls `failure` before dispatch, then clears its identity. |
 | R15 | `preserves_permanent_status_and_partial_output_failure_evidence` | 1600 | Calls `failure` before dispatch for each status. |
 | R16 | `safe_tool_key_boundaries_keep_truncated_fragments_inert` | 1662 | The completed-call variant executes through scripted commands. The fragment-only variant completes without executing a tool. |
-| R17 | `rejects_an_admission_command_that_never_answers` | 1714 | `reject_pending_admission` calls `failure` before dispatch. The scripted command times out on the injected clock. |
+| R17 | `rejects_an_admission_command_that_never_answers` | 1714 | `reject_pending_admission` calls `failure` before dispatch. The scripted command times out on the paused clock. |
 | R18 | `cancellation_before_terminal_delivery_prevents_completed_tool_execution` | 1809 | Scripted cancellation stops delivery of the completed tool. |
 
 The executable-override regression
 `public_run_uses_injected_gateway_without_consulting_executable_overrides`
-exercises public dispatch with a successful scripted completion and environment
-tripwires for both overrides. The scoped recovery gateway selects the injected
-branch before production provider construction, signal registration or overrides.
-`RunIo` supplies in-memory project operations, an empty environment by default
-and a fixed UTC clock. The untyped and cancelled output-limit cases also use the
+exercises the run with a successful scripted completion and environment
+tripwires for both overrides. Provider construction and the overrides belong to
+`ProviderGateways`, which the injected gateways replace. `RunIo` supplies
+in-memory project operations, an empty environment by default, a fixed UTC clock
+and a termination watch that never fires.
+`a_termination_signal_cancels_the_request_and_names_itself_in_the_outcome`
+passes in a watch that reports signal 15. Real signals stay in
+`tests/termination.rs`. The untyped and cancelled output-limit cases also use the
 in-memory fixture. The separately ignored real-process admission case uses
 `reject_pending_admission` with its real command gateway.
 
@@ -230,8 +247,8 @@ These unchanged local contracts do not verify the Mojentic dependency.
 The hardest acceptance probe disables only WorkerGateway's content credential
 filter, observes a completed shell tool write its marker (rejection), then
 restores the filter and observes the same public run reject before execution.
-The five-second evidence drain and operator wait use a task-local manual clock;
-production keeps its existing Tokio timeout and durations.
+The five-second evidence drain and operator wait use the shipped Tokio timeouts;
+the tests pause and advance Tokio's clock.
 
 ## Remaining timing and I/O audit
 
@@ -274,22 +291,23 @@ the executable with `MICROGENTIC_TERMINATION_SCRIPT`. The ignored
 `tests/tui.rs` cases supply `MICROGENTIC_TUI_SCRIPT` when launching the TUI and
 workers. The environment keys select prepared fixture directories.
 
-- `run_agent_entry` reaches `termination_test_provider::override_gateway` and
-  then `tui_test_provider::gateway` only on the native gateway branch. Injected
-  recovery tests take the other branch. The termination override reads the
-  fixture command and opens the control and event FIFOs.
-- The TUI override also serves `ContextWindow::discover` from CLI run and
-  conversation setup, and `sessions::refresh_intent` from the TUI session
+- Only `ProviderGateways::worker` reaches
+  `termination_test_provider::override_gateway` and then
+  `tui_test_provider::gateway`. In-process tests pass in other gateways. The
+  termination override reads the fixture command and opens the control and event
+  FIFOs.
+- The TUI override, through `ProviderGateways::direct`, also serves
+  `ContextWindow::discover_in` from CLI run and conversation setup, and `sessions::refresh_intent` from the TUI session
   summary refresh. Its metadata, summary completion and streaming operations
   touch the fixture directory after the override reads the script variable.
-  Context discovery and CLI outcome tests call `ContextWindow::discover` with
-  the injected outcome gateway and a manual clock. The in-process session
+  Context discovery and CLI outcome tests call `ContextWindow::discover_in` with
+  the injected outcome gateway and a paused clock. The in-process session
   tests exercise summarization with an injected gateway.
 - Both ignored timeout cases call `assert_timeout_kills_descendants` with
   `Some("timeout-probe")` or `None` and enter the same private
   `ShellCommandTool::shell_effect` as the in-memory test. The integration helper
   lives under `tests/support/` and is included in the Unix lib test build so it
-  can reuse `shell_effect` and the private clock.
+  can reuse `shell_effect`. The cases pause and advance Tokio's clock.
 - `Gateway::complete_stream_with_recovery` constructs the request value in the
   scripted `Step::Wire` arm and attaches the supplied byte body.
   `WireObserver::observe` passes `WireEvent::Request` to `Evidence`, which reads
@@ -354,7 +372,7 @@ Replacement evidence (`cargo test --locked --lib cli::recovery_prerequisites`):
 | Same Ollama case, ordered telemetry | Progress frames 1–4: `(content_chars, thinking_chars, done)` = `(0,0,false)`, `(0,20,false)`, `(4,0,false)`, `(0,0,true)`; both tool counts zero throughout. States WaitingForFirstToken, Generating, Generating, DoneFrame; cumulative and per-call frame counts 1–4. Event order: progress, progress, thinking, progress, content (`agent.stream.chunk`), progress, metrics. Native reasoning preview is `Synthetic reasoning.` (20 chars). |
 | Same Ollama case, metrics and throughput | Exact metrics payload: prompt count 11, eval count 7, total/load/prompt/eval durations 2,000,000,000 / 100,000,000 / 400,000,000 / 1,000,000,000 ns, throughput 7.0; turn 1, depth 0, thinking 20, packet multi-file-edit, expected output 4096, context band unknown. The throughput trace and single persisted sample retain independently expected provider/model/count/duration/budget values. Timestamp and host identity are not fixed; persisted sample must equal its trace record. |
 | `omlx_baseline_preserves_native_reasoning_and_controls` | Same complete request, DONE, one interaction/trace and native reasoning; provider controls `max_tokens: 8192`, `enable_thinking: true`, absent named effort (`null`), `chat_template_kwargs: {preserve_thinking: true}`. Thinking precedes content; no progress/metrics fabricated for this provider and no throughput file. |
-| Both cases, credential boundary | A task-scoped credential source supplies a private canary without process environment mutation. Stdout, stderr, trace, scripted response and complete captured request exclude it. The seam and both cases are `cfg(test)` only. This proves credential-free Microgentic artifacts at this boundary, not HTTP authentication. |
+| Both cases, credential boundary | The injected `RunIo::variable` supplies a private canary, which `RunIo::credentials` reads, without process environment mutation. Stdout, stderr, trace, scripted response and complete captured request exclude it. This proves credential-free Microgentic artifacts at this boundary, not HTTP authentication. |
 
 The complete messages and descriptors reuse the existing versioned
 `tests/fixtures/benchmark_continuity.json` request specification
@@ -370,7 +388,7 @@ conformance harness files are unchanged.
 ## Gateway request migration
 
 `src/cli/gateway_requests.rs` drives the real argument parser, dispatcher and
-public `run_agent` through the existing task-scoped `LlmGateway` double.
+the function behind public `run_agent` with the injected `LlmGateway` double.
 `src/semantic_advisory.rs` exercises public `request_semantic_advisory` with its
 in-process structured-completion gateway. Neither replacement opens sockets,
 starts a provider, invokes Python, sleeps, or asserts wall-clock timing. The
@@ -385,7 +403,7 @@ Characterization of every case remaining before this migration:
 | Original `tests/omlx_gateway.rs` case | Preserved assertions and replacement evidence | Transport-only assertions retired |
 | --- | --- | --- |
 | `microgentic_and_legacy_entry_points_preserve_exact_provider_requests` | `modern_and_legacy_contract_requests_are_complete_and_equal`: both providers, malformed personal config ignored, Unicode guidance, explicit workspace, DONE, modern/legacy token and interaction aliases. Both complete requests match independent expectations, including literal `inspect-1` on assistant and tool result, then match across dispatch paths. Existing `benchmark_continuity` also fixes complete requests, packets and ledgers for contract/goal/sequential modes. | Executable startup and HTTP route/auth/framing; no claim of testing an old external executable. |
-| `saved_defaults_and_stdin_prompt_reach_the_public_worker_without_stdout_noise` | `saved_setup_and_unicode_stdin_keep_stdout_and_workspace_clean`: real setup persists provider/model/effort; saved-default/stdin and explicit-argument runs each independently match a complete expected request, including literal conversational system guidance, multiline Unicode input, all descriptors (including calculate), model, controls and optional-field presence/absence. Exact plain stdout, metadata model, two traces and empty workspace remain checked for both providers. | OS stdin pipe plumbing and HTTP metadata/chat exchange. Intake is task-scoped at the I/O boundary. |
+| `saved_defaults_and_stdin_prompt_reach_the_public_worker_without_stdout_noise` | `saved_setup_and_unicode_stdin_keep_stdout_and_workspace_clean`: real setup persists provider/model/effort; saved-default/stdin and explicit-argument runs each independently match a complete expected request, including literal conversational system guidance, multiline Unicode input, all descriptors (including calculate), model, controls and optional-field presence/absence. Exact plain stdout, metadata model, two traces and empty workspace remain checked for both providers. | OS stdin pipe plumbing and HTTP metadata/chat exchange. The dispatcher takes stdin as a reader. |
 | `built_worker_preserves_entry_stash_and_rejects_new_stash_both_providers` | `entry_stash_is_preserved_and_new_stash_rejects_done_both_providers`: real dispatcher, Git inventory and shell tool; complete expected sequences for the preserved-entry case (one request) and new-stash case (initial, tool continuation, repair). Exact entry inventory, literal `stash-tool` IDs in assistant and tool messages, full serialized shell result, DONE history and repair text are specified independently. Original object IDs, final summary and rejection trace remain checked for both providers. Existing `run_outcomes` separately fixes withheld-stash outcome/exit policy. | Provider encoding of the shell tool response. |
 | `worker_effort_and_token_budgets_reach_omlx_on_the_wire` | `worker_efforts_and_both_token_flags_reach_the_gateway`: absent, disabled, low, medium, high, xhigh and enabled effort; both output-token aliases; exact complete requests including every completion control and descriptor, model, temperature and context. Trace packets separately fix provider-control mappings and exclude `test-key`. | HTTP `stream`, oMLX field placement and omission of Ollama fields; Mojentic owns those translations. |
 | `omlx_tool_results_survive_but_native_reasoning_is_only_traced` | `literal_ids_and_reasoning_survive_tools_and_outer_turns`: literal `inspect-1`, exact tool result, reasoning absent by default from complete subsequent requests and retained in trace. Covers both token aliases in the controls test. | SSE parsing and wire `tool_call_id` spelling. Normalized gateway messages carry the literal ID in `tool_calls`. |
@@ -465,8 +483,8 @@ remain unchanged.
 `src/cli/capped_reasoning.rs` replaces only
 `tests/omlx_gateway.rs::capped_partial_reasoning_is_not_retained_as_completed_native_history`.
 The test parses the compatibility executable's `run --experiment` arguments and
-uses the real dispatcher and public `run_agent` with the existing task-scoped
-`LlmGateway` double. It opens no sockets and starts no subprocess or provider.
+uses the real dispatcher and the function behind public `run_agent` with the
+injected `LlmGateway` double. It opens no sockets and starts no subprocess or provider.
 
 | Former evidence | Replacement evidence |
 | --- | --- |
@@ -514,20 +532,21 @@ for byte with the canonical fixture. Both suites use in-memory data at test
 runtime. The Python suite also covers old untyped traces, optional detail/reason
 fields, unknown outcomes and error handling.
 
-The gateway is installed with a Tokio task-local scope, including metadata
-discovery. Unexpected advisory, listing and embedding requests fail in the
+The gateway is passed in as `RunIo::models`, including for metadata discovery.
+It stands in for the whole worker gateway, so these suites do not cover
+`WorkerGateway`; the recovery caller tests do. Unexpected advisory, listing and embedding requests fail in the
 double before any transport. Stdin defaults to empty and can be supplied per
 execution; state lives in the in-memory workspace. Metadata answers are normalized
 `ModelContextWindow` values. The driver captures model names, actual messages,
-complete tool descriptors, completion controls and metadata model arguments. The test I/O scope supplies the tool root after CLI path validation, so tests
-never change the process working directory or environment variables.
+complete tool descriptors, completion controls and metadata model arguments. `RunIo` supplies the working directory and the environment, so tests
+never change those of the process.
 Streams are immediately ready. There are no sockets, servers, Python harnesses,
 sleeps, or assertions about elapsed time in this suite.
 
-All injection sites and the CLI test modules are guarded by `cfg(test)`. Release
-builds cannot select the double through flags, configuration or environment.
-The production dispatcher only gains output writers; runtime policy, provider
-requests and public API signatures remain unchanged.
+The doubles and the CLI test modules are guarded by `cfg(test)`. Release
+builds cannot select a double through flags, configuration or environment.
+The dispatcher takes `RunIo`, stdin and the output writers as parameters, in
+production and under test; public API signatures remain unchanged.
 
 Run producer verification with `cargo test --locked --lib cli::run_outcomes`
 and consumer verification with
@@ -559,7 +578,7 @@ summary is fabricated, and no renderer is called directly.
 
 Run report verification with `cargo test --locked --lib cli::run_report`.
 The all-targets Rust test gate runs both migrated suites. The gateway double,
-state/intake scope and filesystem fixtures are shared; neither migrated suite
+state, stdin and filesystem fixtures are shared; neither migrated suite
 opens sockets, starts servers or Python harnesses, sleeps, or measures wall time.
 Provider selection coverage is retained for both oMLX and Ollama; these are
 gateway conformance tests, not HTTP wire-format tests. The provider transport
@@ -571,7 +590,7 @@ termination suite; the obsolete server, terminal driver and module were removed.
 The following characterization was made from the original assertions before
 migration. All original test names are retained under `cli::everyday_runs`.
 Each case parses CLI arguments and dispatches through the same entry as the
-public CLI, reaching public `run_agent` (or the conversation worker entry).
+public CLI, reaching `run_agent_in` (or the conversation worker entry).
 The shared driver supplies stdin and gateways without changing process cwd or
 environment. User guidance lives beside the explicitly selected in-memory config;
 its complete absolute identity is asserted, rather than masked or counted alone.
@@ -591,9 +610,7 @@ its complete absolute identity is asserted, rather than masked or counted alone.
 | `benchmark_runs_record_explicit_residency_settings_only` | Explicit setting recorded only when passed; ledger has neither residency nor residency_settings, and no metadata calls occur. Personal config settings/model, user/project guidance and nonempty stdin are supplied and excluded from captured benchmark requests; calculate stays excluded. |
 
 Run this suite with `cargo test --locked --lib cli::everyday_runs`.
-The initial guidance-reload acceptance probe rejects the old test injection,
-which dropped conversation state, and passes when the `cfg(test)` entry forwards
-that state into the existing gateway execution path. Production behavior is frozen.
+Conversation state takes the same path in these tests as in a shipped run.
 The landed outcome and report suites still share the same driver and fixtures,
 and remain part of the all-targets gate.
 
@@ -624,7 +641,7 @@ Registered Python recovery/progress harnesses and experiment inputs are unchange
 ## Agent files
 
 `src/cli/agent_runs.rs` drives `run --agent` and the conversation worker through
-the real parser and dispatcher with the task-scoped gateway double. Each case
+the real parser and dispatcher with the injected gateway double. Each case
 compares complete gateway requests from the same scripted journey with and
 without `--agent`: the requests must be equal except for the system message,
 which must equal the request without the flag plus the expected agent text,
@@ -692,9 +709,9 @@ of `tool()` retain their `call-{name}` IDs. Only the unused server-side
 replacements remain in `src/cli/everyday_runs.rs`.
 
 The module registration and driver are `cfg(test)`, as is `OutcomeIo` in
-`src/lib.rs`. Sequential stdout capture and retry worker-root injection also use
-`cfg(test)`; release builds keep the original println and cwd path. No runtime,
-dependency, edition, MSRV, feature or public API behavior changes are introduced.
+`src/lib.rs`. Sequential attempts write to the dispatcher's stdout writer, and
+`retry::run_sequential_in` takes the working directory from `RunIo`, in release
+builds and under test alike.
 This fixture is an internal regression specification, not a changed contract
 between repositories. The existing terminal-outcome contract and its Rust/Python
 producer/consumer verification remain unchanged and run in the required gates.

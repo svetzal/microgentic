@@ -7,16 +7,64 @@ use std::path::Component;
 use std::sync::Mutex;
 use std::time::Duration;
 
-tokio::task_local! { pub(crate) static RUN_IO: RunIo; }
-
-/// The `RunIo` an in-process test scoped, if any.
-pub(crate) fn scoped() -> Option<RunIo> {
-    RUN_IO
-        .try_with(Clone::clone)
-        .or_else(|_| crate::outcome_test_io::ACTIVE.try_with(|io| io.run_io.clone()))
-        .or_else(|_| crate::recovery_test_io::ACTIVE.try_with(|io| io.run_io.clone()))
-        .ok()
+/// A time of day that moves only by its own step, once per reading.
+#[derive(Debug)]
+pub(crate) struct SteppingClock {
+    next: Mutex<DateTime<Utc>>,
+    step: chrono::Duration,
 }
+
+impl SteppingClock {
+    pub(crate) fn new(start: DateTime<Utc>, step: chrono::Duration) -> Self {
+        Self {
+            next: Mutex::new(start),
+            step,
+        }
+    }
+
+    pub(crate) fn fixed(at: DateTime<Utc>) -> Self {
+        Self::new(at, chrono::Duration::zero())
+    }
+}
+
+impl Clock for SteppingClock {
+    fn utc_now(&self) -> DateTime<Utc> {
+        let mut next = self.next.lock().expect("clock mutex poisoned");
+        let now = *next;
+        *next += self.step;
+        now
+    }
+}
+
+/// For runs that must not ask for a model.
+#[derive(Debug)]
+struct NoModels;
+
+#[async_trait]
+impl ModelGateways for NoModels {
+    fn direct(
+        &self,
+        provider: crate::agent::Provider,
+    ) -> mojentic::Result<Arc<dyn mojentic::llm::LlmGateway>> {
+        panic!(
+            "unexpected {} gateway: none was scripted",
+            provider.as_str()
+        )
+    }
+
+    async fn worker(
+        &self,
+        provider: crate::agent::Provider,
+        _: &crate::recovery::RecoverySettings,
+        _: mojentic::llm::recovery::RecoveryCall,
+        _: Arc<crate::recovery::Evidence>,
+    ) -> anyhow::Result<Arc<dyn mojentic::llm::LlmGateway>> {
+        panic!("unexpected {} worker: none was scripted", provider.as_str())
+    }
+}
+
+/// Where every memory project is.
+const ROOT: &str = "/memory/project";
 
 #[derive(Debug, Clone)]
 enum Node {
@@ -182,7 +230,7 @@ impl MemoryProject {
     pub(crate) fn new() -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         let project = Self {
-            root: PathBuf::from("/memory/project"),
+            root: PathBuf::from(ROOT),
             commands: ScriptedCommands::new(Arc::clone(&state)),
             state,
         };
@@ -205,15 +253,24 @@ impl MemoryProject {
         }
     }
 
-    /// A run in this project, with an empty environment, a fixed clock and
-    /// an unknown harness checkout.
+    /// A run in this project, with an empty environment, a fixed clock, an
+    /// unknown harness checkout, no model and no termination signal.
     pub(crate) fn run_io(&self) -> RunIo {
         RunIo {
             project: self.io(),
             harness_source_state: HarnessSourceState::default,
             variable: |_| None,
-            working_dir: || Ok(PathBuf::from("/memory/project")),
-            utc_now: || chrono::DateTime::UNIX_EPOCH,
+            working_dir: || Ok(PathBuf::from(ROOT)),
+            enter_dir: |path| {
+                if path == Path::new(ROOT) {
+                    Ok(())
+                } else {
+                    Err(missing())
+                }
+            },
+            clock: Arc::new(SteppingClock::fixed(DateTime::UNIX_EPOCH)),
+            models: Arc::new(NoModels),
+            watch_termination: |_| Ok(tokio::spawn(async {})),
         }
     }
 

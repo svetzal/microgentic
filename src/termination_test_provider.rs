@@ -12,10 +12,10 @@ use std::fs::OpenOptions;
 use tokio::net::unix::pipe::{Receiver as FifoReceiver, Sender as FifoSender};
 
 pub(crate) async fn override_gateway(
+    variable: fn(&str) -> Option<std::ffi::OsString>,
     original: Box<dyn LlmGateway>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<Box<dyn LlmGateway>> {
-    let variable = crate::project_io::RunIo::current().variable;
     let Some(root) = variable("MICROGENTIC_TERMINATION_SCRIPT") else {
         return Ok(original);
     };

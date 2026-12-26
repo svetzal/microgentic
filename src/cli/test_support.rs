@@ -1,6 +1,6 @@
-//! Shared in-process CLI driver with a task-scoped gateway double.
+//! Shared in-process CLI driver with a scripted model gateway.
 use super::*;
-use crate::outcome_test_io::{ACTIVE, OutcomeIo};
+use crate::outcome_test_io::OutcomeIo;
 use crate::project_io::memory::{MemoryProject, Reply};
 use mojentic::llm::{gateway::StreamChunk, models::LlmToolCall};
 use serde_json::Value;
@@ -17,6 +17,14 @@ pub(super) struct Workspace {
     pub(super) project: PathBuf,
     pub(super) state: PathBuf,
     pub(super) config: PathBuf,
+    /// What each run is given, apart from its model. Its environment names
+    /// `state` and nothing else.
+    pub(super) io: RunIo,
+}
+
+/// Where [`Workspace`] keeps state, as the variable that names it.
+pub(super) fn state_variable(name: &str) -> Option<std::ffi::OsString> {
+    (name == "XDG_STATE_HOME").then(|| "/memory/state".into())
 }
 
 impl Workspace {
@@ -29,6 +37,10 @@ impl Workspace {
             .to_owned();
         script_commands(&files);
         Self {
+            io: RunIo {
+                variable: state_variable,
+                ..files.run_io()
+            },
             state: base.join("state"),
             config: base.join("config.json"),
             project,
@@ -292,21 +304,16 @@ pub(super) fn execute_input_result(
     let cli = Cli::from_arg_matches(&parse(&argv)).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .start_paused(true)
         .build()
         .unwrap();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let metadata = provider.metadata.clone();
-    // State is scoped to this call, just like its gateway and stdin.
     let io = Arc::new(OutcomeIo {
-        run_io: workspace.files.run_io(),
-        state: workspace.state.clone(),
-        tool_root: workspace.project.clone(),
         streams: Mutex::new(provider.turns.clone().into()),
         calls: AtomicUsize::new(0),
         discoveries: AtomicUsize::new(0),
-        discovery_clock: Arc::default(),
-        stdin: (!stdin.is_empty()).then(|| String::from_utf8(stdin.to_vec()).unwrap()),
         metadata: Box::new(move || Box::pin(std::future::ready(Ok(metadata.clone())))),
         requests: Mutex::new(Vec::new()),
         metadata_models: Mutex::new(Vec::new()),
@@ -320,15 +327,20 @@ pub(super) fn execute_input_result(
     );
     let everyday = binary != legacy_binary()
         && matches!(&cli.command, Some(Command::Run(run)) if run.experiment.is_none() && run.contract.is_none());
-    let result = runtime.block_on(ACTIVE.scope(
-        io.clone(),
-        dispatch_cli(
-            cli,
-            binary == legacy_binary(),
-            false,
-            &mut stdout,
-            &mut stderr,
-        ),
+    let run_io = RunIo {
+        models: Arc::new(io.clone()),
+        ..workspace.io.clone()
+    };
+    // No input stands for a terminal, which is never read.
+    let mut stdin = stdin;
+    let result = runtime.block_on(dispatch_cli(
+        &run_io,
+        cli,
+        binary == legacy_binary(),
+        false,
+        (!stdin.is_empty()).then_some(&mut stdin as &mut (dyn Read + Send)),
+        &mut stdout,
+        &mut stderr,
     ));
     if everyday && result.is_ok() {
         assert_eq!(

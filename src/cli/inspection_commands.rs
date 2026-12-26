@@ -1,9 +1,10 @@
 //! Commands that read traces, contracts and the preserved baseline without
 //! calling a model.
 
-use super::contract_source;
+use super::{TaskFile, contract_source};
 use crate::baseline::{load_matrix_baseline, summarize_matrix};
 use crate::contract::{Budgets, resolve_contract};
+use crate::project_io::RunIo;
 use crate::transcript::RenderTranscriptConfig;
 use anyhow::Result;
 use std::path::PathBuf;
@@ -30,8 +31,8 @@ pub(super) fn matrix_summary() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn resolved_contract(goal: Option<PathBuf>, contract: Option<PathBuf>) -> Result<()> {
-    let source = contract_source(goal, contract)?;
+pub(super) fn resolved_contract(io: &RunIo, task: TaskFile) -> Result<()> {
+    let source = contract_source(io, task)?;
     let resolved = resolve_contract(source, Budgets::default())?;
     println!("{}", serde_json::to_string_pretty(&resolved)?);
     Ok(())

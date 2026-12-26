@@ -3,8 +3,12 @@
 //! Everything that decides takes these traits, so the suite that runs on
 //! every build drives it against [`memory`], which does no I/O. The real
 //! implementations only forward to the standard library and Tokio.
+use crate::model_gateways::{ModelGateways, ProviderGateways};
+use crate::openai_compatible::Dialect;
 use crate::provenance::HarnessSourceState;
+use crate::signals::StopRequest;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::fs::TryLockError;
@@ -13,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Arc;
 use std::time::SystemTime;
+use tokio::task::JoinHandle;
 
 #[cfg(test)]
 pub(crate) mod memory;
@@ -508,8 +513,21 @@ impl Drop for ProcessGroup {
     }
 }
 
-/// Everything outside the process that one agent run reads or changes, apart
-/// from its model.
+/// The time of day. Durations come from Tokio's clock, which tests pause.
+pub(crate) trait Clock: Debug + Send + Sync {
+    fn utc_now(&self) -> DateTime<Utc>;
+}
+
+#[derive(Debug)]
+pub(crate) struct SystemClock;
+
+impl Clock for SystemClock {
+    fn utc_now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+/// Everything outside the process that one agent run reads or changes.
 #[derive(Debug, Clone)]
 pub(crate) struct RunIo {
     pub(crate) project: ProjectIo,
@@ -517,27 +535,44 @@ pub(crate) struct RunIo {
     /// Look up one environment variable.
     pub(crate) variable: fn(&str) -> Option<OsString>,
     pub(crate) working_dir: fn() -> io::Result<PathBuf>,
-    pub(crate) utc_now: fn() -> chrono::DateTime<chrono::Utc>,
+    /// Change the working directory.
+    pub(crate) enter_dir: fn(&Path) -> io::Result<()>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) models: Arc<dyn ModelGateways>,
+    /// Watch for a request from the operating system to stop, and pass on the
+    /// signal's number. Abort the returned task once the work has ended.
+    pub(crate) watch_termination: fn(StopRequest) -> anyhow::Result<JoinHandle<()>>,
 }
 
 impl RunIo {
     pub(crate) fn real() -> Self {
+        let variable = |name: &str| std::env::var_os(name);
         Self {
             project: ProjectIo::real(),
             harness_source_state: crate::provenance::capture,
-            variable: |name| std::env::var_os(name),
+            variable,
             working_dir: std::env::current_dir,
-            utc_now: chrono::Utc::now,
+            enter_dir: |path| std::env::set_current_dir(path),
+            clock: Arc::new(SystemClock),
+            models: Arc::new(ProviderGateways { variable }),
+            watch_termination: crate::signals::end_run_on_termination,
         }
     }
 
-    /// The real files and processes, or the ones an in-process test scoped.
-    pub(crate) fn current() -> Self {
-        #[cfg(test)]
-        if let Some(io) = memory::scoped() {
-            return io;
-        }
-        Self::real()
+    /// The provider keys this process was given, which no trace, capture or
+    /// saved text may contain.
+    pub(crate) fn credentials(&self) -> Vec<String> {
+        [
+            "OMLX_API_KEY",
+            "OPENAI_API_KEY",
+            "OLLAMA_API_KEY",
+            Dialect::Vllm.key_variable(),
+            Dialect::Lmstudio.key_variable(),
+        ]
+        .into_iter()
+        .filter_map(|key| (self.variable)(key)?.into_string().ok())
+        .filter(|secret| !secret.is_empty())
+        .collect()
     }
 
     pub(crate) fn files(&self) -> &dyn ProjectFiles {
@@ -562,5 +597,20 @@ mod tests {
         assert_eq!(select(Some("/missing"), &all), Path::new("/bin/bash"));
         assert_eq!(select(None, &["/bin/sh"]), Path::new("/bin/sh"));
         assert_eq!(select(None, &[]), Path::new("/bin/sh"));
+    }
+
+    #[test]
+    fn credentials_are_the_nonempty_provider_keys_of_the_given_environment() {
+        let io = RunIo {
+            variable: |name| match name {
+                "OMLX_API_KEY" => Some("omlx-key".into()),
+                "OPENAI_API_KEY" => Some("".into()),
+                "VLLM_API_KEY" => Some("vllm-key".into()),
+                "UNRELATED_API_KEY" => Some("unrelated".into()),
+                _ => None,
+            },
+            ..memory::MemoryProject::new().run_io()
+        };
+        assert_eq!(io.credentials(), ["omlx-key", "vllm-key"]);
     }
 }

@@ -13,6 +13,7 @@ pub mod contract;
 mod conversation;
 pub mod guidance;
 pub mod initial_context;
+mod model_gateways;
 mod openai_compatible;
 pub mod outcome;
 pub mod preferences;
@@ -56,6 +57,3 @@ mod tui_test_provider;
 
 #[cfg(test)]
 mod recovery_test_io;
-
-#[cfg(test)]
-mod test_clock;

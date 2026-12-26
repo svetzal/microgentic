@@ -1,8 +1,6 @@
 //! Worker request recovery, operator admission, and credential-safe persistence.
 //! The Mojentic engine owns retries; this module never replays an agent or a tool.
 use crate::project_io::{CommandRequest, ProjectIo, RunIo};
-#[cfg(test)]
-use crate::test_clock::timeout as recovery_timeout;
 use crate::{sha256::sha256_hex, trace::TraceRecorder};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -23,8 +21,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-#[cfg(not(test))]
-use tokio::time::timeout as recovery_timeout;
 
 // The CLI uses a multi-thread runtime. Embedded current-thread callers still work:
 // a synchronous Mojentic observer cannot await disk I/O on that runtime.
@@ -81,7 +77,7 @@ impl Default for RecoverySettings {
 }
 impl RecoverySettings {
     pub fn validate(&self, tool_root: &std::path::Path) -> Result<()> {
-        self.validate_in(&RunIo::current(), tool_root)
+        self.validate_in(&RunIo::real(), tool_root)
     }
 
     pub(crate) fn validate_in(&self, io: &RunIo, tool_root: &std::path::Path) -> Result<()> {
@@ -144,33 +140,6 @@ impl RecoverySettings {
     }
 }
 
-// Credential-source injection for in-process CLI tests; absent from every binary.
-#[cfg(test)]
-tokio::task_local! {
-    pub(crate) static TEST_CREDENTIALS: Vec<String>;
-}
-
-/// Tests never read credentials from the environment: a test that needs some
-/// scopes them.
-#[cfg(test)]
-pub(crate) fn credentials() -> Vec<String> {
-    TEST_CREDENTIALS.try_with(Clone::clone).unwrap_or_default()
-}
-
-#[cfg(not(test))]
-pub(crate) fn credentials() -> Vec<String> {
-    [
-        "OMLX_API_KEY",
-        "OPENAI_API_KEY",
-        "OLLAMA_API_KEY",
-        crate::openai_compatible::Dialect::Vllm.key_variable(),
-        crate::openai_compatible::Dialect::Lmstudio.key_variable(),
-    ]
-    .into_iter()
-    .filter_map(|key| std::env::var(key).ok())
-    .filter(|s| !s.is_empty())
-    .collect()
-}
 pub(crate) fn redact_value(value: &mut Value, secrets: &[String]) -> bool {
     match value {
         Value::String(s) => {
@@ -482,11 +451,11 @@ pub(crate) struct Evidence {
     terminal: tokio::sync::Notify,
 }
 impl Evidence {
-    fn new(io: ProjectIo, capture: Option<PathBuf>) -> Self {
+    fn new(io: &RunIo, capture: Option<PathBuf>) -> Self {
         Self {
-            io,
+            io: io.project.clone(),
             state: Mutex::new(EvidenceState::default()),
-            secrets: credentials(),
+            secrets: io.credentials(),
             capture,
             terminal: tokio::sync::Notify::new(),
         }
@@ -619,7 +588,7 @@ impl Evidence {
                 notified.await;
             }
         };
-        if recovery_timeout(Duration::from_secs(5), drain)
+        if tokio::time::timeout(Duration::from_secs(5), drain)
             .await
             .is_err()
         {
@@ -822,7 +791,7 @@ impl Admission for OperatorAdmission {
             serde_json::from_slice::<Value>(&output.stdout).ok()
         };
         // Dropping either timeout or Mojentic's cancellable admission future kills our child.
-        let Ok(Some(mut proof)) = recovery_timeout(Duration::from_secs(5), proof).await else {
+        let Ok(Some(mut proof)) = tokio::time::timeout(Duration::from_secs(5), proof).await else {
             return AdmissionDecision::Reject;
         };
         if redact_value(&mut proof, &self.evidence.secrets) {
@@ -942,23 +911,24 @@ pub(crate) struct WorkerGateway<G> {
     call: RecoveryCall,
 }
 impl<G: RecoveryProvider> WorkerGateway<RecoveryGateway<G>> {
-    pub(crate) fn new(
+    /// `inner` behind Mojentic's recovery engine, under the policy `settings`
+    /// describe.
+    pub(crate) fn recovering(
         inner: G,
         settings: &RecoverySettings,
         call: RecoveryCall,
         evidence: Arc<Evidence>,
     ) -> Result<Self> {
         let policy = worker_policy(settings, evidence.clone())?;
-        Ok(Self {
-            inner: RecoveryGateway::new(inner, policy)?,
+        Ok(Self::new(
+            RecoveryGateway::new(inner, policy)?,
             evidence,
             call,
-        })
+        ))
     }
 }
 impl<G: RecoveryCompletion> WorkerGateway<G> {
-    #[cfg(test)]
-    pub(crate) fn scripted(inner: G, evidence: Arc<Evidence>, call: RecoveryCall) -> Self {
+    pub(crate) fn new(inner: G, evidence: Arc<Evidence>, call: RecoveryCall) -> Self {
         Self {
             inner,
             evidence,
@@ -1013,11 +983,8 @@ impl<G: RecoveryCompletion> WorkerGateway<G> {
     }
 }
 
-pub(crate) fn evidence(io: &ProjectIo, settings: &RecoverySettings) -> Arc<Evidence> {
-    Arc::new(Evidence::new(
-        io.clone(),
-        settings.recovery_capture_dir.clone(),
-    ))
+pub(crate) fn evidence(io: &RunIo, settings: &RecoverySettings) -> Arc<Evidence> {
+    Arc::new(Evidence::new(io, settings.recovery_capture_dir.clone()))
 }
 
 // Preserve stream order by holding the queue from its earliest unsafe prefix.

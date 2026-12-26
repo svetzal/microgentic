@@ -17,7 +17,7 @@ mod tool_lines;
 mod wrap;
 
 use crate::conversation::ConversationEvent;
-use crate::project_io::DiskFiles;
+use crate::project_io::RunIo;
 use anyhow::{Context, Result};
 use canvas::Canvas;
 use commands::{Command, Submission, complete, footer, parse_submission};
@@ -393,10 +393,13 @@ fn start_reply(
     session.stop_summary();
     let state = match &session.state {
         Some(state) => state.clone(),
-        None => session.state.insert(create_session(&session.root)?).clone(),
+        None => session
+            .state
+            .insert(create_session(&session.io, &session.root)?)
+            .clone(),
     };
     if session.owner.is_none() {
-        session.owner = Some(crate::sessions::Lease::owner(&DiskFiles, &state)?);
+        session.owner = Some(crate::sessions::Lease::owner(session.io.files(), &state)?);
     }
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command
@@ -666,25 +669,27 @@ pub struct Overrides {
     pub max_model_interactions: Option<usize>,
 }
 
-pub async fn run(
+pub(crate) async fn run(
+    io: RunIo,
     config: Option<PathBuf>,
     agent: Option<crate::agent_file::AgentFile>,
     overrides: Overrides,
 ) -> Result<()> {
-    run_session(config, agent, None, overrides).await
+    run_session(io, config, agent, None, overrides).await
 }
 
 pub(crate) async fn resume(
+    io: RunIo,
     config: Option<PathBuf>,
     id: &str,
     agent: Option<String>,
     overrides: Overrides,
 ) -> Result<()> {
-    let path = crate::sessions::resolve(&DiskFiles, &crate::preferences::state_root()?, id)?;
-    let owner = crate::sessions::Lease::owner(&DiskFiles, &path)?;
-    let worker = crate::sessions::Lease::worker(&DiskFiles, &path)?;
-    let state = crate::conversation::load_saved(&DiskFiles, &path)?;
-    if !state.root.is_dir() {
+    let path = crate::sessions::resolve(io.files(), &crate::preferences::state_root_in(&io)?, id)?;
+    let owner = crate::sessions::Lease::owner(io.files(), &path)?;
+    let worker = crate::sessions::Lease::worker(io.files(), &path)?;
+    let state = crate::conversation::load_saved(io.files(), &path)?;
+    if !io.files().is_dir(&state.root) {
         anyhow::bail!(
             "saved project {} is unavailable; restore it before resuming",
             state.root.display()
@@ -693,19 +698,27 @@ pub(crate) async fn resume(
     let prefs = crate::sessions::preferences(&state)?;
     let config = config.or(state.config_path.clone());
     let agent = if let Some(agent) = agent {
-        Some(crate::cli::load_agent(&agent, config.as_deref())?)
+        Some(crate::cli::load_agent(&io, &agent, config.as_deref())?)
     } else {
         state
             .agent_path
             .as_deref()
-            .map(crate::agent_file::load)
+            .map(|path| crate::agent_file::load_in(io.files(), path))
             .transpose()?
     };
     drop(worker);
-    run_session(config, agent, Some((path, state, prefs, owner)), overrides).await
+    run_session(
+        io,
+        config,
+        agent,
+        Some((path, state, prefs, owner)),
+        overrides,
+    )
+    .await
 }
 
 async fn run_session(
+    io: RunIo,
     config: Option<PathBuf>,
     agent: Option<crate::agent_file::AgentFile>,
     resumed: Option<(
@@ -716,13 +729,15 @@ async fn run_session(
     )>,
     overrides: Overrides,
 ) -> Result<()> {
-    let path = std::env::current_dir()?.join(crate::preferences::config_path(config.as_deref())?);
+    let path =
+        (io.working_dir)()?.join(crate::preferences::config_path_in(&io, config.as_deref())?);
     let mut session = Session::new(
-        std::env::current_dir()?,
+        io.clone(),
+        (io.working_dir)()?,
         if resumed.is_some() {
             Default::default()
         } else {
-            crate::preferences::load(&path)?.unwrap_or_default()
+            crate::preferences::load_in(&io, &path)?.unwrap_or_default()
         },
     );
     let mut restored = None;
@@ -733,7 +748,7 @@ async fn run_session(
         session.owner = Some(owner);
         session.preserve_reasoning = state.preserve_reasoning;
         state.resume_notice = true;
-        crate::conversation::save_saved(&DiskFiles, &path, &state)?;
+        crate::conversation::save_saved(io.files(), &path, &state)?;
         restored = Some(state);
     }
     if let Some(limit) = overrides.max_tokens {
@@ -752,7 +767,7 @@ async fn run_session(
         && (overrides.max_tokens.is_some() || overrides.max_model_interactions.is_some())
     {
         crate::conversation::save_saved(
-            &DiskFiles,
+            io.files(),
             session.state.as_ref().context("resumed session path")?,
             state,
         )?;
@@ -810,7 +825,7 @@ async fn run_session(
     view.history.reset();
     let resuming = restored.is_some();
     if let Some(state) = restored {
-        view.history.restore(&state.messages);
+        view.history.restore(&state.messages, &io.credentials());
         view.history.start_block();
         let id = session
             .state
@@ -1081,18 +1096,17 @@ async fn advance_exchange(
     Ok(())
 }
 
-fn create_session(root: &std::path::Path) -> Result<PathBuf> {
-    let state = crate::preferences::state_root()?;
-    std::fs::create_dir_all(&state)?;
-    if state.canonicalize()?.starts_with(root) {
+fn create_session(io: &RunIo, root: &std::path::Path) -> Result<PathBuf> {
+    let files = io.files();
+    let state = crate::preferences::state_root_in(io)?;
+    files.create_dir_all(&state)?;
+    if files.canonicalize(&state)?.starts_with(root) {
         anyhow::bail!(
             "Microgentic state must be outside the project; set XDG_STATE_HOME to another directory"
         );
     }
-    Ok(tempfile::Builder::new()
-        .prefix("session-")
-        .tempdir_in(state)?
-        .keep()
+    Ok(files
+        .create_unique_dir(&state, "session-")?
         .join("conversation.json"))
 }
 
@@ -1295,6 +1309,7 @@ mod tests {
 
     fn session() -> Session {
         let mut session = Session::new(
+            crate::project_io::memory::MemoryProject::new().run_io(),
             PathBuf::from("/p"),
             Preferences {
                 model: "first".into(),

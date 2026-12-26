@@ -96,10 +96,12 @@ pub(crate) struct Listing {
 }
 
 pub(crate) fn list(
-    files: &dyn ProjectFiles,
+    io: &RunIo,
     root: &Path,
     project: Option<&Path>,
 ) -> Result<(Vec<Listing>, Vec<String>)> {
+    let files = io.files();
+    let secrets = io.credentials();
     let entries = match files.list(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], vec![])),
@@ -121,14 +123,15 @@ pub(crate) fn list(
         let loaded = (|| -> Result<Listing> {
             let path = resolve(files, root, &id)?;
             let state = load_saved(files, &path)?;
-            let cache = cached_intent(files, &path);
+            let cache = cached_intent(files, &path, &secrets);
             let intent_source = if cache.is_some() {
                 "model"
             } else {
                 "first_message"
             };
-            let mut intent = serde_json::Value::String(cache.unwrap_or_else(|| fallback(&state)));
-            crate::recovery::redact_value(&mut intent, &crate::recovery::credentials());
+            let mut intent =
+                serde_json::Value::String(cache.unwrap_or_else(|| fallback(&state, &secrets)));
+            crate::recovery::redact_value(&mut intent, &secrets);
             let intent = intent.as_str().unwrap_or_default().to_owned();
             let status =
                 if locked(files, &path, "owner.lock") || locked(files, &path, "worker.lock") {
@@ -176,19 +179,19 @@ pub(crate) fn plain(text: &str, limit: usize) -> String {
         .collect()
 }
 
-fn display_text(text: &str, limit: usize) -> String {
+fn display_text(text: &str, limit: usize, secrets: &[String]) -> String {
     let mut value = serde_json::Value::String(text.into());
-    crate::recovery::redact_value(&mut value, &crate::recovery::credentials());
+    crate::recovery::redact_value(&mut value, secrets);
     plain(value.as_str().unwrap_or_default(), limit)
 }
 
-fn fallback(state: &SessionState) -> String {
+fn fallback(state: &SessionState, secrets: &[String]) -> String {
     state
         .messages
         .iter()
         .find(|m| m.role == MessageRole::User)
         .and_then(|m| m.content.as_deref())
-        .map(|text| display_text(text, 200))
+        .map(|text| display_text(text, 200, secrets))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Conversation with no saved user message".into())
 }
@@ -222,9 +225,9 @@ fn read_intent(files: &dyn ProjectFiles, path: &Path) -> Option<Intent> {
     let cache: Intent = serde_json::from_slice(&bytes).ok()?;
     (!plain(&cache.summary, 240).is_empty()).then_some(cache)
 }
-fn cached_intent(files: &dyn ProjectFiles, path: &Path) -> Option<String> {
+fn cached_intent(files: &dyn ProjectFiles, path: &Path, secrets: &[String]) -> Option<String> {
     let cache = read_intent(files, path)?;
-    let text = display_text(&cache.summary, 240);
+    let text = display_text(&cache.summary, 240, secrets);
     (!text.is_empty()).then_some(text)
 }
 
@@ -240,11 +243,9 @@ fn digest(state: &SessionState) -> String {
     crate::sha256::sha256_hex(serde_json::to_vec(&prompts(state)).expect("strings serialize"))
 }
 
-async fn summarize<G: LlmGateway + ?Sized>(
-    files: &dyn ProjectFiles,
-    path: &Path,
-    gateway: &G,
-) -> Result<()> {
+async fn summarize<G: LlmGateway + ?Sized>(io: &RunIo, path: &Path, gateway: &G) -> Result<()> {
+    let files = io.files();
+    let secrets = io.credentials();
     let state = load_saved(files, path)?;
     let source_digest = digest(&state);
     let cache_path = path.parent().context("session parent")?.join("intent.json");
@@ -259,7 +260,7 @@ async fn summarize<G: LlmGateway + ?Sized>(
     }
     let mut selected = Vec::new();
     if let Some(first) = users.first() {
-        selected.push(display_text(first, 1000));
+        selected.push(display_text(first, 1000, &secrets));
     }
     for text in users
         .iter()
@@ -270,10 +271,9 @@ async fn summarize<G: LlmGateway + ?Sized>(
         .into_iter()
         .rev()
     {
-        selected.push(display_text(text, 1000));
+        selected.push(display_text(text, 1000, &secrets));
     }
     let mut input = serde_json::json!({"user_messages":selected});
-    let secrets = crate::recovery::credentials();
     crate::recovery::redact_value(&mut input, &secrets);
     let messages = [
         LlmMessage::system(INTENT_PROMPT),
@@ -286,7 +286,7 @@ async fn summarize<G: LlmGateway + ?Sized>(
     };
     let mut attempt = SummaryAttempt {
         trace: crate::trace::TraceRecorder::create_in(
-            files,
+            io,
             &path
                 .parent()
                 .context("session parent")?
@@ -352,32 +352,19 @@ async fn summarize<G: LlmGateway + ?Sized>(
     Ok(())
 }
 
-pub(crate) async fn refresh_intent(path: PathBuf) {
-    let io = RunIo::current();
-    let files = io.files();
-    let Ok(state) = load_saved(files, &path) else {
+pub(crate) async fn refresh_intent(io: RunIo, path: PathBuf) {
+    let Ok(state) = load_saved(io.files(), &path) else {
         return;
     };
-    let cancellation = tokio_util::sync::CancellationToken::new();
-    #[cfg(all(
-        feature = "termination-test-provider",
-        microgentic_termination_test_build,
-        unix
-    ))]
-    if let Some(gateway) = crate::tui_test_provider::gateway(cancellation.clone()) {
-        let _ = summarize(files, &path, gateway.as_ref()).await;
-        return;
-    }
-    let _ = cancellation;
-    if let Ok(gateway) = state.provider.gateway() {
-        let _ = summarize(files, &path, gateway.as_ref()).await;
+    if let Ok(gateway) = io.models.direct(state.provider) {
+        let _ = summarize(&io, &path, gateway.as_ref()).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_io::{DiskFiles, memory::MemoryProject};
+    use crate::project_io::memory::MemoryProject;
     use async_trait::async_trait;
     use mojentic::llm::{models::LlmGatewayResponse, tools::LlmTool};
     use serde_json::{Value, json};
@@ -476,14 +463,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn summaries_are_model_written_cached_and_cannot_change_history_or_settings() {
         let dir = MemoryProject::new();
+        let io = dir.run_io();
         let path = saved(&dir, dir.path(), "session-first", Path::new("/project"));
         let before = dir.read(&path).unwrap();
         let gateway = Summarizer::default();
-        summarize(&dir, &path, &gateway).await.unwrap();
-        summarize(&dir, &path, &gateway).await.unwrap();
+        summarize(&io, &path, &gateway).await.unwrap();
+        summarize(&io, &path, &gateway).await.unwrap();
         assert_eq!(dir.read(&path).unwrap(), before);
         let calls = gateway.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1);
@@ -497,7 +485,7 @@ mod tests {
                 .contains("quoted conversation data")
         );
         drop(calls);
-        let (rows, warnings) = list(&dir, dir.path(), Some(Path::new("/project"))).unwrap();
+        let (rows, warnings) = list(&io, dir.path(), Some(Path::new("/project"))).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(
             rows[0].intent,
@@ -514,11 +502,11 @@ mod tests {
             .messages
             .push(LlmMessage::user("Now add the player's input controls."));
         crate::conversation::save_saved(&dir, &path, &state).unwrap();
-        summarize(&dir, &path, &gateway).await.unwrap();
+        summarize(&io, &path, &gateway).await.unwrap();
         assert_eq!(gateway.calls.lock().unwrap().len(), 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_truncated_and_superseded_summaries_never_replace_the_cache() {
         for (finish, fail, change) in [
             ("length", false, false),
@@ -526,6 +514,7 @@ mod tests {
             ("stop", false, true),
         ] {
             let dir = MemoryProject::new();
+            let io = dir.run_io();
             let path = saved(&dir, dir.path(), "session-first", Path::new("/project"));
             let gateway = Summarizer {
                 finish,
@@ -533,68 +522,69 @@ mod tests {
                 change: change.then(|| (dir.clone(), path.clone())),
                 ..Default::default()
             };
-            let result = summarize(&dir, &path, &gateway).await;
+            let result = summarize(&io, &path, &gateway).await;
             assert_eq!(result.is_ok(), change);
             assert!(!dir.exists(path.parent().unwrap().join("intent.json")));
-            let (rows, _) = list(&dir, dir.path(), None).unwrap();
+            let (rows, _) = list(&io, dir.path(), None).unwrap();
             assert_eq!(rows[0].intent_source, "first_message");
             assert!(rows[0].intent.contains("world scrolling"));
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn credentials_are_filtered_before_excerpt_and_label_truncation() {
         let dir = MemoryProject::new();
         let path = saved(&dir, dir.path(), "session-first", Path::new("/project"));
-        let secret = "private-credential-that-must-never-escape";
+        const SECRET: &str = "private-credential-that-must-never-escape";
         let mut state = load_saved(&dir, &path).unwrap();
         state.messages[0].content = Some(format!(
             "{}{} {}{}",
             "x".repeat(190),
-            secret,
+            SECRET,
             "y".repeat(760),
-            secret
+            SECRET
         ));
         crate::conversation::save_saved(&dir, &path, &state).unwrap();
         let before = dir.read(&path).unwrap();
         let gateway = Summarizer {
-            output: format!("{}{}", "x".repeat(235), secret),
+            output: format!("{}{}", "x".repeat(235), SECRET),
             ..Default::default()
         };
-        crate::recovery::TEST_CREDENTIALS
-            .scope(vec![secret.into()], async {
-                assert!(summarize(&dir, &path, &gateway).await.is_err());
-                assert!(
-                    !gateway.calls.lock().unwrap()[0]["messages"]
-                        .to_string()
-                        .contains("private-credential")
-                );
-                assert!(
-                    !list(&dir, dir.path(), None).unwrap().0[0]
-                        .intent
-                        .contains("private-cred")
-                );
-            })
-            .await;
+        let io = RunIo {
+            variable: |name| (name == "OMLX_API_KEY").then(|| SECRET.into()),
+            ..dir.run_io()
+        };
+        assert!(summarize(&io, &path, &gateway).await.is_err());
+        assert!(
+            !gateway.calls.lock().unwrap()[0]["messages"]
+                .to_string()
+                .contains("private-credential")
+        );
+        assert!(
+            !list(&io, dir.path(), None).unwrap().0[0]
+                .intent
+                .contains("private-cred")
+        );
         assert_eq!(dir.read(path).unwrap(), before);
     }
 
     #[test]
     fn discovery_handles_legacy_corrupt_and_other_project_sessions_without_mutation() {
         let dir = MemoryProject::new();
+        let io = dir.run_io();
         let first = saved(&dir, dir.path(), "session-first", Path::new("/project"));
         saved(&dir, dir.path(), "session-other", Path::new("/other"));
         let bad = saved(&dir, dir.path(), "session-bad", Path::new("/project"));
         dir.write(bad, "broken json").unwrap();
         let before = dir.read(&first).unwrap();
-        let (rows, warnings) = list(&dir, dir.path(), Some(Path::new("/project"))).unwrap();
+        let (rows, warnings) = list(&io, dir.path(), Some(Path::new("/project"))).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(warnings.len(), 1);
         assert_eq!(rows[0].id, "session-first");
         assert_eq!(rows[0].status, "ready");
         assert_eq!(dir.read(&first).unwrap(), before);
         assert!(!dir.exists(first.parent().unwrap().join("owner.lock")));
-        assert_eq!(list(&dir, dir.path(), None).unwrap().0.len(), 2);
+        assert_eq!(list(&io, dir.path(), None).unwrap().0.len(), 2);
         assert!(resolve(&dir, dir.path(), "../session-first").is_err());
         assert!(resolve(&dir, dir.path(), "session-missing").is_err());
     }
@@ -615,9 +605,10 @@ mod tests {
         );
     }
 
-    fn leases_are_exclusive_and_released(files: &dyn ProjectFiles, state: &Path) {
+    fn leases_are_exclusive_and_released(io: &RunIo, state: &Path) {
+        let files = io.files();
         let path = saved(files, state, "session-first", Path::new("/project"));
-        let status = || list(files, state, None).unwrap().0[0].status;
+        let status = || list(io, state, None).unwrap().0[0].status;
         let owner = Lease::owner(files, &path).unwrap();
         assert!(Lease::owner(files, &path).is_err());
         assert_eq!(status(), "active");
@@ -634,13 +625,13 @@ mod tests {
     #[test]
     fn owner_and_worker_leases_are_exclusive_and_released() {
         let dir = MemoryProject::new();
-        leases_are_exclusive_and_released(&dir, dir.path());
+        leases_are_exclusive_and_released(&dir.run_io(), dir.path());
     }
 
     #[test]
     #[ignore = "integration: real file locks"]
     fn real_leases_are_exclusive_and_release_without_stale_pid_files() {
         let dir = tempfile::tempdir().unwrap();
-        leases_are_exclusive_and_released(&DiskFiles, dir.path());
+        leases_are_exclusive_and_released(&RunIo::real(), dir.path());
     }
 }

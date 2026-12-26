@@ -4,17 +4,13 @@ use super::patch_text::{patch_path_names, patch_strip_level};
 use super::text_edit::mutation_receipt;
 use super::{PatchFallbackSnapshot, ToolScope, required_str, to_mojentic_error};
 use crate::project_io::{CommandFailure, CommandRequest, ProjectFiles, ProjectIo};
-#[cfg(test)]
-use crate::test_clock::timeout;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use mojentic::llm::tools::{FunctionDescriptor, LlmTool, ToolDescriptor, ToolRunCtx};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tokio::time::Duration;
-#[cfg(not(test))]
-use tokio::time::timeout;
+use tokio::time::{Duration, timeout};
 
 pub(super) const PATCH_TIMEOUT_SECS: u64 = 300;
 

@@ -59,7 +59,7 @@ pub struct InitialContextCatalog {
 
 impl InitialContextCatalog {
     pub fn from_path(path: &Path) -> Result<Self> {
-        Self::read_from(crate::project_io::RunIo::current().files(), path)
+        Self::read_from(crate::project_io::RunIo::real().files(), path)
     }
 
     pub(crate) fn read_from(

@@ -316,7 +316,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sibling_line_range_calls_share_the_observed_coordinate_space() {
         let project = MemoryProject::new();
         let file = project.path().join("example.txt");
@@ -362,7 +362,7 @@ mod tests {
         assert_eq!(policy.total_write_operations, 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sibling_insert_and_replace_calls_share_the_observed_coordinate_space() {
         let project = MemoryProject::new();
         let file = project.path().join("example.txt");
@@ -406,7 +406,7 @@ mod tests {
         assert_eq!(scope.policy_snapshot().total_write_operations, 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sibling_unified_edits_share_the_observed_coordinate_space() {
         let project = MemoryProject::new();
         let file = project.path().join("example.txt");

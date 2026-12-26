@@ -147,6 +147,8 @@ pub(crate) struct ConversationRun {
     events: UnboundedSender<ConversationEvent>,
     pub(crate) omitted_exchanges: usize,
     requests: Mutex<RequestTracking>,
+    /// Removed from everything the view is told.
+    secrets: Vec<String>,
 }
 
 /// What the context panel needs to remember between requests in one exchange.
@@ -164,13 +166,12 @@ struct RequestTracking {
 
 /// Fingerprints of retained history, redacted as the trace recorder redacts
 /// the request it is later compared with.
-fn history_fingerprints(messages: &[LlmMessage]) -> HashSet<u64> {
-    let secrets = crate::recovery::credentials();
+fn history_fingerprints(messages: &[LlmMessage], secrets: &[String]) -> HashSet<u64> {
     messages
         .iter()
         .filter_map(|message| serde_json::to_value(message).ok())
         .map(|mut message| {
-            crate::recovery::redact_value(&mut message, &secrets);
+            crate::recovery::redact_value(&mut message, secrets);
             crate::context_snapshot::fingerprint(&message)
         })
         .collect()
@@ -285,8 +286,9 @@ impl ConversationRun {
             .filter(|m| m.role == MessageRole::User)
             .count()
             + 1;
+        let secrets = io.credentials();
         let requests = Mutex::new(RequestTracking {
-            previous: history_fingerprints(&state.messages),
+            previous: history_fingerprints(&state.messages, &secrets),
             ..RequestTracking::default()
         });
         Ok(Self {
@@ -296,6 +298,7 @@ impl ConversationRun {
             events,
             omitted_exchanges,
             requests,
+            secrets,
         })
     }
 
@@ -317,6 +320,7 @@ impl ConversationRun {
     /// the provider, or a fresh discovery, which is kept when it succeeds.
     async fn context_window(
         &self,
+        io: &RunIo,
         configured: crate::context_window::ContextWindow,
         provider: Provider,
         model: &str,
@@ -337,7 +341,9 @@ impl ConversationRun {
                 };
             }
         }
-        let window = configured.discover(provider, model).await;
+        let window = configured
+            .discover_in(io.models.as_ref(), provider, model)
+            .await;
         if window.source == WindowSource::Provider {
             self.state
                 .lock()
@@ -411,7 +417,7 @@ impl ConversationRun {
             .map(|(key, value)| (key.clone(), shorten_strings(value)))
             .collect::<serde_json::Map<_, _>>()
             .into();
-        crate::recovery::redact_value(&mut arguments, &crate::recovery::credentials());
+        crate::recovery::redact_value(&mut arguments, &self.secrets);
         self.emit(ConversationEvent::ToolStarted {
             call_id: call.id.clone().unwrap_or_default(),
             name: call.name.clone(),
@@ -428,7 +434,7 @@ impl ConversationRun {
         content: &str,
     ) {
         let mut preview = Value::String(content.chars().take(VIEW_PREVIEW_CHARS).collect());
-        crate::recovery::redact_value(&mut preview, &crate::recovery::credentials());
+        crate::recovery::redact_value(&mut preview, &self.secrets);
         self.emit(ConversationEvent::ToolFinished {
             call_id: call.id.clone().unwrap_or_default(),
             name: call.name.clone(),
@@ -631,12 +637,12 @@ fn trim_history(messages: &mut Vec<LlmMessage>, max_chars: usize) -> usize {
 }
 
 pub(crate) async fn run_worker(
+    io: RunIo,
     mut config: AgentRunConfig,
     prompt: String,
     path: PathBuf,
     config_path: Option<PathBuf>,
 ) -> Result<()> {
-    let io = RunIo::current();
     let _worker = crate::sessions::Lease::worker(io.files(), &path)?;
     let (events, mut receiver) = unbounded_channel();
     let conversation = Arc::new(ConversationRun::open(&io, &path, &config, prompt, events)?);
@@ -648,7 +654,7 @@ pub(crate) async fn run_worker(
     if let Some(configured) = config.context_window.take() {
         config.context_window = Some(
             conversation
-                .context_window(configured, config.provider, &config.model)
+                .context_window(&io, configured, config.provider, &config.model)
                 .await,
         );
     }
@@ -663,7 +669,7 @@ pub(crate) async fn run_worker(
         Ok::<_, anyhow::Error>(())
     });
     let result: Result<AgentRunSummary> =
-        crate::agent::run_agent_in_conversation(config, conversation.clone()).await;
+        crate::agent::run_agent_in(io.clone(), config, Some(conversation.clone())).await;
     let error = result
         .as_ref()
         .err()
@@ -817,6 +823,7 @@ mod tests {
             events,
             omitted_exchanges: 0,
             requests: Mutex::default(),
+            secrets: Vec::new(),
         }
     }
 
@@ -891,7 +898,7 @@ mod tests {
         let mut session = conversation(history.clone());
         session.events = events;
         session.requests = Mutex::new(RequestTracking {
-            previous: history_fingerprints(&history),
+            previous: history_fingerprints(&history, &[]),
             ..RequestTracking::default()
         });
         let mut messages =

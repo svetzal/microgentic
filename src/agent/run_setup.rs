@@ -76,9 +76,9 @@ pub(super) struct PreparedRun {
 }
 
 /// Where a run works: its project directory and the way to reach it.
-pub(super) struct Workplace {
-    pub(super) io: RunIo,
-    pub(super) tool_root: PathBuf,
+pub(crate) struct Workplace {
+    pub(crate) io: RunIo,
+    pub(crate) tool_root: PathBuf,
 }
 
 /// Set a run up to the point of its first turn. Returns it with the
@@ -126,7 +126,7 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
         agent.check_budget(accounting_window_tokens)?;
     }
     let trace = TraceRecorder::create_for_conversation(
-        io.files(),
+        &io,
         &input.trace_dir,
         conversation.clone(),
         conversational,
@@ -183,7 +183,7 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
     let acceptance = fail_run_on_error(
         &trace,
         "acceptance_ledger",
-        plan_acceptance(io.files(), &config, &input, gateway, &trace).await,
+        plan_acceptance(&io, &config, &input, gateway, &trace).await,
     )?;
 
     let scope = project_scope(&io, &input, &trace)?.with_cancellation(cancellation.clone());
@@ -597,7 +597,7 @@ async fn load_initial_context<G: LlmGateway + ?Sized>(
 
 /// Ask the advisor for the acceptance ledger, when the run keeps one.
 async fn plan_acceptance<G: LlmGateway + ?Sized>(
-    files: &dyn ProjectFiles,
+    io: &RunIo,
     config: &AgentRunConfig,
     input: &RunInput,
     gateway: &G,
@@ -608,7 +608,7 @@ async fn plan_acceptance<G: LlmGateway + ?Sized>(
     }
     let advisor_model = advisor_model(config);
     let plan_summary = plan_acceptance_in(
-        files,
+        io,
         gateway,
         advisor_model,
         &input.contract.guidance,
@@ -618,7 +618,7 @@ async fn plan_acceptance<G: LlmGateway + ?Sized>(
     )
     .await?;
     let interaction_summary = plan_interactions_in(
-        files,
+        io,
         gateway,
         advisor_model,
         &input.contract.guidance,

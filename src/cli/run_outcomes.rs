@@ -1,5 +1,5 @@
 //! CLI outcome coverage migrated from tests/run_outcomes.rs. All requests terminate
-//! at a task-scoped LlmGateway double; no sockets, servers, or Python harnesses.
+//! at an injected LlmGateway double; no sockets, servers, or Python harnesses.
 use super::test_support::*;
 use serde_json::{Value, json};
 

@@ -8,10 +8,13 @@
 //! Run policies that read the window (compaction, file observation budgets,
 //! stall projections, conversation trimming) also keep the configured value.
 use crate::agent::Provider;
+use crate::model_gateways::ModelGateways;
+use crate::project_io::RunIo;
 use mojentic::llm::gateway::ModelContextWindow;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// How long discovery may take before the run falls back.
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -98,29 +101,22 @@ impl ContextWindow {
     /// # }
     /// ```
     pub async fn discover(self, provider: Provider, model: &str) -> Self {
-        #[cfg(test)]
-        if let Ok(io) = crate::outcome_test_io::ACTIVE.try_with(std::sync::Arc::clone) {
-            use mojentic::llm::gateway::LlmGateway;
-            return crate::test_clock::ACTIVE
-                .scope(
-                    io.discovery_clock.clone(),
-                    self.discover_within(io.get_model_context_window(model), DISCOVERY_TIMEOUT),
-                )
-                .await;
-        }
-        #[cfg(all(
-            feature = "termination-test-provider",
-            microgentic_termination_test_build,
-            unix
-        ))]
-        if let Some(gateway) =
-            crate::tui_test_provider::gateway(tokio_util::sync::CancellationToken::new())
-        {
-            return self
-                .discover_within(gateway.get_model_context_window(model), DISCOVERY_TIMEOUT)
-                .await;
-        }
-        let lookup = async { provider.gateway()?.get_model_context_window(model).await };
+        self.discover_in(RunIo::real().models.as_ref(), provider, model)
+            .await
+    }
+
+    pub(crate) async fn discover_in(
+        self,
+        models: &dyn ModelGateways,
+        provider: Provider,
+        model: &str,
+    ) -> Self {
+        let lookup = async {
+            models
+                .direct(provider)?
+                .get_model_context_window(model)
+                .await
+        };
         self.discover_within(lookup, DISCOVERY_TIMEOUT).await
     }
 
@@ -169,12 +165,6 @@ impl ContextWindow {
 }
 
 async fn timed_lookup<F: Future>(limit: Duration, lookup: F) -> (Option<F::Output>, Duration) {
-    #[cfg(test)]
-    if let Ok(clock) = crate::test_clock::ACTIVE.try_with(std::sync::Arc::clone) {
-        let started = clock.now();
-        let answer = crate::test_clock::timeout(limit, lookup).await;
-        return (answer.ok(), clock.now() - started);
-    }
     let started = Instant::now();
     let answer = tokio::time::timeout(limit, lookup).await;
     (answer.ok(), started.elapsed())
@@ -195,8 +185,7 @@ fn accounted(window: ModelContextWindow) -> (usize, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::outcome_test_io::{ACTIVE, OutcomeIo};
-    use crate::project_io::memory::MemoryProject;
+    use crate::outcome_test_io::OutcomeIo;
     use mojentic::error::MojenticError;
     use std::num::NonZeroUsize;
     use std::sync::{Arc, Mutex};
@@ -214,14 +203,9 @@ mod tests {
     ) -> Arc<OutcomeIo> {
         let lookup = Mutex::new(Some(lookup));
         Arc::new(OutcomeIo {
-            run_io: MemoryProject::new().run_io(),
-            state: Default::default(),
-            tool_root: Default::default(),
             streams: Default::default(),
             calls: Default::default(),
             discoveries: Default::default(),
-            discovery_clock: Arc::default(),
-            stdin: None,
             metadata: Box::new(move || {
                 Box::pin(lookup.lock().unwrap().take().expect("one metadata lookup"))
             }),
@@ -234,38 +218,33 @@ mod tests {
         window: ContextWindow,
         answer: mojentic::Result<Option<ModelContextWindow>>,
     ) -> ContextWindow {
-        ACTIVE
-            .scope(
-                gateway(std::future::ready(answer)),
-                window.discover(Provider::Omlx, "m"),
-            )
-            .await
+        let models = gateway(std::future::ready(answer));
+        window.discover_in(&models, Provider::Omlx, "m").await
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_explicit_window_skips_lookup_and_timing() {
         let configured = ContextWindow::configured(Some(8_192), Some(262_144));
         let io = gateway(async { panic!("an explicit window must skip metadata lookup") });
-        let discovered = ACTIVE
-            .scope(io.clone(), configured.clone().discover(Provider::Omlx, "m"))
+        let started = Instant::now();
+        let discovered = configured
+            .clone()
+            .discover_in(&io, Provider::Omlx, "m")
             .await;
         assert_eq!(discovered, configured);
         assert!(io.metadata_models.lock().unwrap().is_empty());
-        assert!(io.discovery_clock.requested().is_empty());
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_provider_window_keeps_the_field_and_exact_elapsed_time() {
         let (respond, response) = tokio::sync::oneshot::channel();
         let io = gateway(async { Ok(Some(response.await.unwrap())) });
-        io.discovery_clock.advance(Duration::from_secs(8));
-        let discovery = ACTIVE.scope(
-            io.clone(),
-            ContextWindow::configured(None, Some(262_144)).discover(Provider::Omlx, "m"),
-        );
+        let discovery =
+            ContextWindow::configured(None, Some(262_144)).discover_in(&io, Provider::Omlx, "m");
         tokio::pin!(discovery);
         assert!(futures::poll!(&mut discovery).is_pending());
-        io.discovery_clock.advance(Duration::from_millis(37));
+        tokio::time::advance(Duration::from_millis(37)).await;
         respond.send(advertised(131_072, "max_model_len")).unwrap();
         let std::task::Poll::Ready(discovered) = futures::poll!(&mut discovery) else {
             panic!("discovery must finish when the provider responds");
@@ -282,7 +261,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn missing_or_failed_metadata_keeps_the_configured_window() {
         let table = discover(ContextWindow::configured(None, Some(262_144)), Ok(None)).await;
         assert_eq!(
@@ -316,7 +295,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_ollama_num_ctx_parameter_wins_because_the_model_runs_with_it() {
         let both = discover(
             ContextWindow::configured(None, None),
@@ -374,23 +353,21 @@ mod tests {
         assert_eq!(unknown.clone().within_num_ctx(32_768), unknown);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_silent_provider_times_out_and_falls_back() {
         let io = gateway(std::future::pending());
-        let discovery = ACTIVE.scope(
-            io.clone(),
-            ContextWindow::configured(None, Some(262_144)).discover(Provider::Omlx, "m"),
-        );
+        let discovery =
+            ContextWindow::configured(None, Some(262_144)).discover_in(&io, Provider::Omlx, "m");
         tokio::pin!(discovery);
 
         assert!(futures::poll!(&mut discovery).is_pending());
         assert_eq!(*io.metadata_models.lock().unwrap(), ["m"]);
-        io.discovery_clock.advance(Duration::from_millis(1_999));
+        tokio::time::advance(Duration::from_millis(1_999)).await;
         assert!(
             futures::poll!(&mut discovery).is_pending(),
             "discovery must stay pending one millisecond before the deadline"
         );
-        io.discovery_clock.advance(Duration::from_millis(1));
+        tokio::time::advance(Duration::from_millis(1)).await;
         let std::task::Poll::Ready(window) = futures::poll!(&mut discovery) else {
             panic!("discovery must finish at the deadline");
         };

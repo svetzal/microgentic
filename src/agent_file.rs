@@ -87,7 +87,7 @@ pub fn search_dirs(config_dir: Option<&Path>, home: Option<&Path>) -> Vec<PathBu
 /// name is an error naming every directory searched and the agents found
 /// there.
 pub fn resolve(value: &str, cwd: &Path, search: &[PathBuf]) -> Result<PathBuf> {
-    resolve_in(RunIo::current().files(), value, cwd, search)
+    resolve_in(RunIo::real().files(), value, cwd, search)
 }
 
 pub(crate) fn resolve_in(
@@ -146,7 +146,7 @@ fn available_names(files: &dyn ProjectFiles, dir: &Path) -> Vec<String> {
 
 /// Read and parse an agent file.
 pub fn load(path: &Path) -> Result<AgentFile> {
-    load_in(RunIo::current().files(), path)
+    load_in(RunIo::real().files(), path)
 }
 
 pub(crate) fn load_in(files: &dyn ProjectFiles, path: &Path) -> Result<AgentFile> {

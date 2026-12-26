@@ -1,6 +1,6 @@
 //! User-facing defaults only; run policy remains in the existing runtime.
 use crate::agent::Provider;
-use crate::project_io::{ProjectFiles, RunIo};
+use crate::project_io::RunIo;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -83,25 +83,29 @@ pub fn valid_model_id(model: &str) -> bool {
 }
 
 pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
+    config_path_in(&RunIo::real(), explicit)
+}
+
+pub(crate) fn config_path_in(io: &RunIo, explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
-    let base = match std::env::var_os("XDG_CONFIG_HOME") {
+    let base = match (io.variable)("XDG_CONFIG_HOME") {
         Some(base) if !base.is_empty() => PathBuf::from(base),
-        _ => PathBuf::from(
-            std::env::var_os("HOME").context("HOME is unavailable; use --config PATH")?,
-        )
-        .join(".config"),
+        _ => {
+            PathBuf::from((io.variable)("HOME").context("HOME is unavailable; use --config PATH")?)
+                .join(".config")
+        }
     };
     Ok(base.join("microgentic/config.json"))
 }
 
 pub fn load(path: &Path) -> Result<Option<Preferences>> {
-    load_in(RunIo::current().files(), path)
+    load_in(&RunIo::real(), path)
 }
 
-fn load_in(files: &dyn ProjectFiles, path: &Path) -> Result<Option<Preferences>> {
-    let text = match files.read_to_string(path) {
+pub(crate) fn load_in(io: &RunIo, path: &Path) -> Result<Option<Preferences>> {
+    let text = match io.files().read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
@@ -124,10 +128,11 @@ fn parse(path: &Path, text: &str) -> Result<Preferences> {
 }
 
 pub fn save(path: &Path, preferences: &Preferences) -> Result<()> {
-    save_in(RunIo::current().files(), path, preferences)
+    save_in(&RunIo::real(), path, preferences)
 }
 
-fn save_in(files: &dyn ProjectFiles, path: &Path, preferences: &Preferences) -> Result<()> {
+pub(crate) fn save_in(io: &RunIo, path: &Path, preferences: &Preferences) -> Result<()> {
+    let files = io.files();
     let text = serialize(preferences)?;
     let parent = path
         .parent()
@@ -146,16 +151,16 @@ fn serialize(preferences: &Preferences) -> Result<String> {
 }
 
 pub fn state_root() -> Result<PathBuf> {
-    #[cfg(test)]
-    if let Ok(root) = crate::outcome_test_io::ACTIVE.try_with(|io| io.state.clone()) {
-        return Ok(root);
-    }
-    let base = match std::env::var_os("XDG_STATE_HOME") {
+    state_root_in(&RunIo::real())
+}
+
+pub(crate) fn state_root_in(io: &RunIo) -> Result<PathBuf> {
+    let base = match (io.variable)("XDG_STATE_HOME") {
         Some(base) if !base.is_empty() => PathBuf::from(base),
-        _ => PathBuf::from(
-            std::env::var_os("HOME").context("HOME is unavailable; set XDG_STATE_HOME")?,
-        )
-        .join(".local/state"),
+        _ => {
+            PathBuf::from((io.variable)("HOME").context("HOME is unavailable; set XDG_STATE_HOME")?)
+                .join(".local/state")
+        }
     };
     Ok(base.join("microgentic/runs"))
 }
@@ -168,20 +173,21 @@ mod tests {
     #[test]
     fn save_is_reusable_and_model_default_effort_stays_unset() {
         let files = MemoryProject::new();
+        let io = files.run_io();
         let path = files.path().join("config.json");
-        assert!(load_in(&files, &path).unwrap().is_none());
-        save_in(&files, &path, &Preferences::default()).unwrap();
-        let mut prefs = load_in(&files, &path).unwrap().unwrap();
+        assert!(load_in(&io, &path).unwrap().is_none());
+        save_in(&io, &path, &Preferences::default()).unwrap();
+        let mut prefs = load_in(&io, &path).unwrap().unwrap();
         assert!(prefs.reasoning_effort.is_none());
         prefs.provider = Provider::Ollama;
         prefs.model = "my-model".into();
         prefs.reasoning_effort = Some("low".into());
-        save_in(&files, &path, &prefs).unwrap();
-        assert_eq!(load_in(&files, &path).unwrap().unwrap().model, "my-model");
+        save_in(&io, &path, &prefs).unwrap();
+        assert_eq!(load_in(&io, &path).unwrap().unwrap().model, "my-model");
         prefs.reasoning_effort = Some("unsupported".into());
-        assert!(save_in(&files, &path, &prefs).is_err());
+        assert!(save_in(&io, &path, &prefs).is_err());
         assert_eq!(
-            load_in(&files, &path)
+            load_in(&io, &path)
                 .unwrap()
                 .unwrap()
                 .reasoning_effort
@@ -193,43 +199,35 @@ mod tests {
     #[test]
     fn model_interaction_limit_round_trips_and_rejects_zero() {
         let files = MemoryProject::new();
+        let io = files.run_io();
         let path = files.path().join("config.json");
-        save_in(&files, &path, &Preferences::default()).unwrap();
+        save_in(&io, &path, &Preferences::default()).unwrap();
         let text = files.read_to_string(&path).unwrap();
         assert!(!text.contains("max_model_interactions"), "{text}");
         assert_eq!(
-            load_in(&files, &path)
-                .unwrap()
-                .unwrap()
-                .max_model_interactions,
+            load_in(&io, &path).unwrap().unwrap().max_model_interactions,
             None
         );
         let prefs = Preferences {
             max_model_interactions: Some(140),
             ..Default::default()
         };
-        save_in(&files, &path, &prefs).unwrap();
+        save_in(&io, &path, &prefs).unwrap();
         assert_eq!(
-            load_in(&files, &path)
-                .unwrap()
-                .unwrap()
-                .max_model_interactions,
+            load_in(&io, &path).unwrap().unwrap().max_model_interactions,
             Some(140)
         );
         let zero = Preferences {
             max_model_interactions: Some(0),
             ..Default::default()
         };
-        let error = save_in(&files, &path, &zero).unwrap_err().to_string();
+        let error = save_in(&io, &path, &zero).unwrap_err().to_string();
         assert!(
             error.contains("max_model_interactions must be greater than zero"),
             "{error}"
         );
         assert_eq!(
-            load_in(&files, &path)
-                .unwrap()
-                .unwrap()
-                .max_model_interactions,
+            load_in(&io, &path).unwrap().unwrap().max_model_interactions,
             Some(140)
         );
     }

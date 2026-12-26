@@ -12,19 +12,7 @@ use mojentic::llm::gateway::{CompletionConfig, ResponseFormat};
 use mojentic::llm::models::LlmMessage;
 use serde::Serialize;
 use serde_json::{Value, json};
-
-#[cfg(not(test))]
-fn advisory_now() -> std::time::Instant {
-    std::time::Instant::now()
-}
-
-#[cfg(test)]
-fn advisory_now() -> std::time::Duration {
-    // Tests that do not advance advisory time use a fixed starting point.
-    crate::test_clock::ACTIVE
-        .try_with(|clock| clock.now())
-        .unwrap_or_default()
-}
+use tokio::time::Instant;
 
 pub const SEMANTIC_ADVISORY_SCHEMA_VERSION: &str = "semantic_advisory.v1";
 
@@ -179,7 +167,7 @@ pub async fn request_semantic_advisory<G: LlmGateway + ?Sized>(
         }),
     )?;
 
-    let started = advisory_now();
+    let started = Instant::now();
     // Advisory requests always carried Mojentic 2.1's default Ollama context
     // size; keep sending it so provider requests stay identical.
     let completion_config = CompletionConfig {
@@ -230,7 +218,7 @@ pub async fn request_semantic_advisory<G: LlmGateway + ?Sized>(
             .await
             .map_err(anyhow::Error::from)
     };
-    let duration_ms = (advisory_now() - started).as_millis();
+    let duration_ms = started.elapsed().as_millis();
 
     match result {
         Ok(raw_proposal) => {
@@ -277,29 +265,24 @@ pub async fn request_semantic_advisory<G: LlmGateway + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_clock::{ACTIVE, Clock};
     use async_trait::async_trait;
     use mojentic::MojenticError;
     use mojentic::llm::gateway::StreamChunk;
     use mojentic::llm::models::LlmGatewayResponse;
     use mojentic::llm::tools::LlmTool;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     struct ProposalGateway {
         result: std::result::Result<Value, &'static str>,
-        clock: Arc<Clock>,
         complete_json_calls: Mutex<usize>,
         requests: Mutex<Vec<Value>>,
     }
 
     impl ProposalGateway {
         fn new(result: std::result::Result<Value, &'static str>) -> Self {
-            let clock = Arc::new(Clock::default());
-            clock.advance(Duration::from_secs(2));
             Self {
                 result,
-                clock,
                 complete_json_calls: Mutex::new(0),
                 requests: Mutex::new(Vec::new()),
             }
@@ -328,7 +311,7 @@ mod tests {
             assert_eq!(config.max_tool_iterations, 0);
             *self.complete_json_calls.lock().unwrap() += 1;
             self.requests.lock().unwrap().push(json!({"model": model, "messages": messages, "schema": schema, "completion": format!("{config:?}")}));
-            self.clock.advance(Duration::from_millis(37));
+            tokio::time::advance(Duration::from_millis(37)).await;
             self.result
                 .clone()
                 .map_err(|error| MojenticError::IoError(std::io::Error::other(error)))
@@ -363,7 +346,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn structured_advisory_preserves_complete_request_and_response() {
         let gateway = ProposalGateway::new(Ok(json!({"accepted": true})));
         let trace = TraceRecorder::in_memory();
@@ -383,7 +366,7 @@ mod tests {
             },
             &trace,
         );
-        let response = ACTIVE.scope(gateway.clock.clone(), request).await.unwrap();
+        let response = request.await.unwrap();
         assert_eq!(response.raw_proposal, json!({"accepted":true}));
         assert_eq!(response.duration_ms, 37);
         assert_eq!(
@@ -409,7 +392,7 @@ mod tests {
             .unwrap_or_else(|| panic!("missing trace event {kind}"))
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn advisory_failure_records_elapsed_time() {
         let trace = TraceRecorder::in_memory();
         let gateway = ProposalGateway::new(Err("scripted provider failure"));
@@ -428,10 +411,7 @@ mod tests {
             },
             &trace,
         );
-        let error = ACTIVE
-            .scope(gateway.clock.clone(), request)
-            .await
-            .unwrap_err();
+        let error = request.await.unwrap_err();
         assert!(error.to_string().contains("scripted provider failure"));
         let event = advisory_event(&trace, "semantic_advisory.failed");
         let payload = &event["payload"];
@@ -439,7 +419,7 @@ mod tests {
         assert_eq!(payload["error"], error.to_string());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn advisory_is_structured_isolated_and_traceable() {
         let trace = TraceRecorder::in_memory();
         let gateway = ProposalGateway::new(Ok(json!({"classification": "relevant"})));
@@ -459,7 +439,7 @@ mod tests {
             },
             &trace,
         );
-        let response = ACTIVE.scope(gateway.clock.clone(), request).await.unwrap();
+        let response = request.await.unwrap();
 
         assert_eq!(response.raw_proposal["classification"], "relevant");
         assert_eq!(*gateway.complete_json_calls.lock().unwrap(), 1);
@@ -469,7 +449,7 @@ mod tests {
         assert!(events.contains("\"tools_available\":false"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn advisory_rejects_oversized_input_before_calling_provider() {
         let trace = TraceRecorder::in_memory();
         let gateway = ProposalGateway::new(Ok(json!({"classification": "relevant"})));

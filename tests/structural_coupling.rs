@@ -296,6 +296,55 @@ fn resolved_run_orchestration_never_reselects_a_default_or_coding_profile() {
     }
 }
 
+/// Modules that take their effects as parameters.
+const INJECTED_SOURCES: &[(&str, &str)] = sources![
+    "src/acceptance_interactions.rs",
+    "src/acceptance_plan.rs",
+    "src/cli.rs",
+    "src/cli/inspection_commands.rs",
+    "src/cli/planning_commands.rs",
+    "src/cli/run_commands.rs",
+    "src/cli/session_commands.rs",
+    "src/context_window.rs",
+    "src/conversation.rs",
+    "src/model_gateways.rs",
+    "src/openai_compatible.rs",
+    "src/preferences.rs",
+    "src/project_io.rs",
+    "src/recovery.rs",
+    "src/retry.rs",
+    "src/semantic_advisory.rs",
+    "src/sessions.rs",
+    "src/signals.rs",
+    "src/trace.rs",
+    "src/tui/history.rs",
+    "src/tui/mod.rs",
+    "src/tui/session.rs",
+];
+
+#[test]
+fn effects_are_parameters_and_never_looked_up_or_swapped_under_test() {
+    let forbidden = ["task_local!", ".try_with(", "cfg(not(test))"];
+    let mut failures = Vec::new();
+    for (path, source) in INJECTED_SOURCES
+        .iter()
+        .chain(AGENT_SOURCES)
+        .chain(TOOLS_SOURCES)
+    {
+        let production = strip_test_modules(source);
+        for token in forbidden {
+            if production.contains(token) {
+                failures.push(format!("{path}: {token}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "tests must run the shipped code; pass the effect in through `RunIo`:\n{}",
+        failures.join("\n")
+    );
+}
+
 /// The files behind `source`'s own `mod name;` lines, for a parent module at
 /// `src/<parent>.rs`.
 fn child_module_paths(parent: &str, source: &str) -> Vec<String> {

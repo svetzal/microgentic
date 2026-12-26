@@ -77,7 +77,8 @@ cargo test --all-features --test microgentic_cli -- --ignored
 ```
 
 The Unix descendant-timeout checks use a real shell, FIFO readiness, and process
-groups with the private manual test clock. Run both ignored paths on demand:
+groups, with Tokio's clock paused and advanced by the test. Run both ignored
+paths on demand:
 
 ```sh
 cargo test --locked --all-features --lib tools::tests::descendant_timeout:: -- --ignored

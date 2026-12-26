@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 /// Open a new conversation.
 pub(super) async fn converse(
+    io: &RunIo,
     config: Option<PathBuf>,
     agent: Option<String>,
     overrides: Overrides,
@@ -19,15 +20,16 @@ pub(super) async fn converse(
     // bad name or file is reported on an ordinary terminal.
     let agent = agent
         .as_deref()
-        .map(|value| load_agent(value, config.as_deref()))
+        .map(|value| load_agent(io, value, config.as_deref()))
         .transpose()?;
     if !terminal {
         bail!("interactive mode needs a terminal; try: echo 'Hello!' | microgentic run");
     }
-    crate::tui::run(config, agent, overrides).await
+    crate::tui::run(io.clone(), config, agent, overrides).await
 }
 
 pub(super) async fn session(
+    io: &RunIo,
     command: SessionCommand,
     config: Option<PathBuf>,
     terminal: bool,
@@ -35,7 +37,7 @@ pub(super) async fn session(
     stderr: &mut (dyn Write + Send),
 ) -> Result<()> {
     match command {
-        SessionCommand::List { all, json } => list(all, json, stdout, stderr),
+        SessionCommand::List { all, json } => list(io, all, json, stdout, stderr),
         SessionCommand::Resume {
             id,
             agent,
@@ -51,22 +53,22 @@ pub(super) async fn session(
                 max_tokens,
                 max_model_interactions,
             };
-            crate::tui::resume(config, &id, agent, overrides).await
+            crate::tui::resume(io.clone(), config, &id, agent, overrides).await
         }
     }
 }
 
 fn list(
+    io: &RunIo,
     all: bool,
     json: bool,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let io = RunIo::current();
     let project = io.files().canonicalize(&(io.working_dir)()?)?;
     let (sessions, warnings) = crate::sessions::list(
-        io.files(),
-        &crate::preferences::state_root()?,
+        io,
+        &crate::preferences::state_root_in(io)?,
         (!all).then_some(project.as_path()),
     )?;
     for warning in warnings {

@@ -5,7 +5,7 @@
 //! linkage, and structure. Results remain measurement only.
 
 use crate::acceptance_plan::{AcceptancePlan, DEFAULT_MAX_PLAN_ATTEMPTS, evaluate_plan};
-use crate::project_io::{ProjectFiles, RunIo};
+use crate::project_io::RunIo;
 use crate::semantic_advisory::{
     SemanticAdvisoryKind, SemanticAdvisoryRequest, request_semantic_advisory,
 };
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use tokio::time::Instant;
 
 pub const ACCEPTANCE_INTERACTIONS_SCHEMA_VERSION: &str = "acceptance_interactions.v1";
 pub const DEFAULT_MAX_INTERACTION_SCENARIOS: usize = 12;
@@ -185,7 +185,7 @@ pub async fn plan_acceptance_interactions_with_gateway<G: LlmGateway + ?Sized>(
     max_output_tokens: usize,
 ) -> Result<AcceptanceInteractionPlanningSummary> {
     plan_interactions_in(
-        RunIo::current().files(),
+        &RunIo::real(),
         gateway,
         model,
         guidance,
@@ -197,10 +197,10 @@ pub async fn plan_acceptance_interactions_with_gateway<G: LlmGateway + ?Sized>(
     .await
 }
 
-/// Plan with the trace written through `files`.
+/// Plan with the trace written through `io`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn plan_interactions_in<G: LlmGateway + ?Sized>(
-    files: &dyn ProjectFiles,
+    io: &RunIo,
     gateway: &G,
     model: &str,
     guidance: &str,
@@ -217,7 +217,7 @@ pub(crate) async fn plan_interactions_in<G: LlmGateway + ?Sized>(
         );
     }
 
-    let trace = TraceRecorder::create_in(files, trace_dir)?;
+    let trace = TraceRecorder::create_in(io, trace_dir)?;
     let transaction_started = Instant::now();
     let mut messages = interaction_messages(guidance, plan, max_scenarios)?;
     let mut last_error = "no interaction-planning attempt completed".to_string();
@@ -331,7 +331,7 @@ pub async fn author_interaction_evidence_with_gateway<G: LlmGateway + ?Sized>(
     max_output_tokens: usize,
 ) -> Result<AcceptanceInteractionEvidenceSummary> {
     author_evidence_in(
-        RunIo::current().files(),
+        &RunIo::real(),
         gateway,
         model,
         guidance,
@@ -343,10 +343,10 @@ pub async fn author_interaction_evidence_with_gateway<G: LlmGateway + ?Sized>(
     .await
 }
 
-/// Author evidence with the trace written through `files`.
+/// Author evidence with the trace written through `io`.
 #[allow(clippy::too_many_arguments)]
-async fn author_evidence_in<G: LlmGateway + ?Sized>(
-    files: &dyn ProjectFiles,
+pub(crate) async fn author_evidence_in<G: LlmGateway + ?Sized>(
+    io: &RunIo,
     gateway: &G,
     model: &str,
     guidance: &str,
@@ -356,7 +356,7 @@ async fn author_evidence_in<G: LlmGateway + ?Sized>(
     max_output_tokens: usize,
 ) -> Result<AcceptanceInteractionEvidenceSummary> {
     validate_candidate(guidance, plan, candidate)?;
-    let trace = TraceRecorder::create_in(files, trace_dir)?;
+    let trace = TraceRecorder::create_in(io, trace_dir)?;
     let transaction_started = Instant::now();
     let mut messages = evidence_messages(guidance, plan, candidate)?;
     let mut last_error = "no evidence-authoring attempt completed".to_string();
@@ -958,6 +958,7 @@ mod tests {
     use mojentic::llm::tools::LlmTool;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     fn plan() -> AcceptancePlan {
         AcceptancePlan {
@@ -1031,6 +1032,7 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .expect("scripted interaction proposal");
+            tokio::time::advance(Duration::from_millis(37)).await;
             Ok(LlmGatewayResponse {
                 evidence: Default::default(),
                 content: Some(serde_json::to_string(&proposal).unwrap()),
@@ -1098,7 +1100,7 @@ mod tests {
         )));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn interaction_planning_repairs_shape_and_remains_measurement_only() {
         let project = MemoryProject::new();
         let gateway = ProposalGateway {
@@ -1112,7 +1114,7 @@ mod tests {
         };
 
         let summary = plan_interactions_in(
-            &project,
+            &project.run_io(),
             &gateway,
             "small-model",
             "Limit active work. Cleanup interrupted work.",
@@ -1133,6 +1135,47 @@ mod tests {
         assert!(events.contains("\"thinking_chars\":21"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn both_summaries_report_the_time_their_model_calls_took() {
+        let project = MemoryProject::new();
+        let gateway = ProposalGateway {
+            proposals: Mutex::new(
+                vec![
+                    serde_json::to_value(accepted_interactions()).unwrap(),
+                    serde_json::to_value(accepted_evidence()).unwrap(),
+                ]
+                .into(),
+            ),
+        };
+        let guidance = "Limit active work. Cleanup interrupted work.";
+        let interactions = plan_interactions_in(
+            &project.run_io(),
+            &gateway,
+            "small-model",
+            guidance,
+            &plan(),
+            project.path(),
+            4,
+            64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(interactions.duration_ms, 37);
+        let evidence = author_evidence_in(
+            &project.run_io(),
+            &gateway,
+            "small-model",
+            guidance,
+            &plan(),
+            &candidate(),
+            project.path(),
+            64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(evidence.duration_ms, 37);
+    }
+
     #[test]
     fn supplied_evidence_requires_the_exact_candidate_identity() {
         let mut evidence = accepted_evidence();
@@ -1147,7 +1190,7 @@ mod tests {
         )));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn supplied_evidence_repairs_shape_and_remains_measurement_only() {
         let project = MemoryProject::new();
         let gateway = ProposalGateway {
@@ -1161,7 +1204,7 @@ mod tests {
         };
 
         let summary = author_evidence_in(
-            &project,
+            &project.run_io(),
             &gateway,
             "small-model",
             "Limit active work. Cleanup interrupted work.",

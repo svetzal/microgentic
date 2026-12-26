@@ -1,7 +1,9 @@
 //! The command line's own decisions, in process: argument grammar, help,
 //! intake validation, process status and setup's settings. Nothing here opens
 //! a file, reads the environment, starts a process or needs a terminal.
-use super::test_support::{ScriptedGateway, Wire, Workspace, execute_input_result, microgentic};
+use super::test_support::{
+    Output, ScriptedGateway, Wire, Workspace, content, execute_input_result, microgentic,
+};
 use super::*;
 
 fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -25,12 +27,16 @@ fn dispatch_without_terminal(args: &[&str]) -> (anyhow::Error, Vec<u8>) {
     let cli = parse(args).expect("the arguments parse");
     let mut stdout = Vec::new();
     let error = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
         .build()
         .unwrap()
         .block_on(dispatch_cli(
+            &crate::project_io::memory::MemoryProject::new().run_io(),
             cli,
             false,
             false,
+            None,
             &mut stdout,
             &mut Vec::new(),
         ))
@@ -109,6 +115,70 @@ fn mismatched_contract_prompt_is_rejected_before_creating_the_trace_directory() 
     );
     assert!(gateway.requests().is_empty());
     assert!(gateway.metadata_models().is_empty());
+}
+
+/// Run an everyday `run` with `args` on `stdin`, with one scripted reply.
+fn everyday_run(args: &[&str], stdin: &[u8]) -> (Result<Output>, ScriptedGateway, Workspace) {
+    let workspace = Workspace::new();
+    let gateway = ScriptedGateway::replying(Wire::Omlx, vec![content("Hello.")]);
+    let mut argv = vec!["run"];
+    argv.extend_from_slice(args);
+    let result = execute_input_result(microgentic(), &argv, &gateway, &workspace, stdin);
+    (result, gateway, workspace)
+}
+
+/// The message a run that sent no request and left no trace stopped with.
+fn refusal((result, gateway, workspace): (Result<Output>, ScriptedGateway, Workspace)) -> String {
+    let error = result.err().expect("the run is refused");
+    assert!(gateway.requests().is_empty());
+    assert!(workspace.traces().is_empty());
+    format!("{error:#}")
+}
+
+#[test]
+fn a_successful_everyday_run_leaves_a_trace_where_state_is_kept() {
+    let (result, gateway, workspace) = everyday_run(&[], b"Hello!");
+    assert!(result.unwrap().status.success());
+    assert_eq!(gateway.request_count(), 1);
+    assert_eq!(workspace.traces().len(), 1);
+}
+
+#[test]
+fn stdin_may_hold_one_mebibyte_and_no_more() {
+    let limit = usize::try_from(MAX_STDIN_BYTES).unwrap();
+    let (result, _, _) = everyday_run(&[], &vec![b'x'; limit]);
+    assert!(result.unwrap().status.success());
+    assert_eq!(
+        refusal(everyday_run(&[], &vec![b'x'; limit + 1])),
+        "stdin exceeds the 1 MiB input limit; supply a smaller prompt or reference"
+    );
+}
+
+#[test]
+fn stdin_that_is_not_utf8_is_refused() {
+    let message = refusal(everyday_run(&[], b"caf\xe9"));
+    assert!(message.starts_with("stdin must be UTF-8 text"), "{message}");
+}
+
+#[test]
+fn a_terminal_on_stdin_is_not_a_prompt_and_not_reference_material() {
+    let message = refusal(everyday_run(&[], b""));
+    assert!(message.contains("run requires a prompt"), "{message}");
+    let (result, gateway, _) = everyday_run(&["--prompt", "Hello!"], b"");
+    assert!(result.unwrap().status.success());
+    assert!(
+        !gateway.requests()[0]
+            .to_string()
+            .contains("Reference material")
+    );
+}
+
+#[test]
+fn an_invalid_recovery_setting_is_refused_before_any_request_or_trace() {
+    assert_eq!(
+        refusal(everyday_run(&["--recovery-max-attempts", "2"], b"Hello!")),
+        "recovery tuning requires --recover-requests; one-attempt capture is allowed independently"
+    );
 }
 
 #[test]

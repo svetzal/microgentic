@@ -3,16 +3,12 @@
 use super::workspace_view::changed_shell_mutation_paths;
 use super::{ToolScope, required_str, to_mojentic_error};
 use crate::project_io::{CommandFailure, CommandRequest, PIPEFAIL_PREAMBLE};
-#[cfg(test)]
-use crate::test_clock::timeout;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use mojentic::llm::tools::{FunctionDescriptor, LlmTool, ToolDescriptor, ToolRunCtx};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use tokio::time::Duration;
-#[cfg(not(test))]
-use tokio::time::timeout;
+use tokio::time::{Duration, timeout};
 
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 20_000;
 const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 300;

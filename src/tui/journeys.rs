@@ -17,6 +17,7 @@ const COLOUR: Palette = Palette { colour: true };
 
 fn session(root: &str, model: &str) -> Session {
     Session::new(
+        crate::project_io::memory::MemoryProject::new().run_io(),
         PathBuf::from(root),
         Preferences {
             model: model.into(),

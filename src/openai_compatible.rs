@@ -267,11 +267,15 @@ impl OpenAiCompatibleGateway {
     }
 
     /// A gateway configured from the dialect's host and key variables.
-    pub(crate) fn from_env(dialect: Dialect) -> Self {
+    pub(crate) fn from_variables(
+        dialect: Dialect,
+        variable: fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Self {
+        let text = |name| variable(name)?.into_string().ok();
         let (host, api_key) = endpoint(
             dialect,
-            std::env::var(dialect.host_variable()).ok(),
-            std::env::var(dialect.key_variable()).ok(),
+            text(dialect.host_variable()),
+            text(dialect.key_variable()),
         );
         Self::new(dialect, host, api_key)
     }

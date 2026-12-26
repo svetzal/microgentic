@@ -1,4 +1,4 @@
-use crate::project_io::{AppendFile, ProjectFiles, RunIo};
+use crate::project_io::{AppendFile, Clock, ProjectFiles, RunIo};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -7,29 +7,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
-#[cfg(test)]
-tokio::task_local! {
-    static TRACE_TIMES: std::cell::RefCell<std::vec::IntoIter<DateTime<Utc>>>;
-}
-
-#[cfg(not(test))]
-fn trace_now() -> DateTime<Utc> {
-    Utc::now()
-}
-
-#[cfg(test)]
-fn trace_now() -> DateTime<Utc> {
-    // Tests without a time script still have a fixed clock.
-    TRACE_TIMES
-        .try_with(|times| {
-            times
-                .borrow_mut()
-                .next()
-                .expect("trace time script exhausted")
-        })
-        .unwrap_or(DateTime::UNIX_EPOCH)
-}
 
 /// Where trace lines go: the run's file, or memory for tests that do no I/O.
 #[derive(Debug)]
@@ -61,6 +38,9 @@ impl Write for Sink {
 pub struct TraceRecorder {
     path: PathBuf,
     sink: Mutex<Sink>,
+    clock: Arc<dyn Clock>,
+    /// Removed from every payload before it is written.
+    secrets: Vec<String>,
     conversation: Option<Arc<crate::conversation::ConversationRun>>,
     /// Ask for natural replies instead of DONE/FAIL tokens. True for the TUI
     /// conversation and everyday `run`.
@@ -71,26 +51,29 @@ pub struct TraceRecorder {
 
 impl TraceRecorder {
     pub fn create(dir: &Path) -> Result<Self> {
-        Self::create_in(RunIo::current().files(), dir)
+        Self::create_in(&RunIo::real(), dir)
     }
 
-    pub(crate) fn create_in(files: &dyn ProjectFiles, dir: &Path) -> Result<Self> {
-        Self::create_for_conversation(files, dir, None, false)
+    pub(crate) fn create_in(io: &RunIo, dir: &Path) -> Result<Self> {
+        Self::create_for_conversation(io, dir, None, false)
     }
 
     pub(crate) fn create_for_conversation(
-        files: &dyn ProjectFiles,
+        io: &RunIo,
         dir: &Path,
         conversation: Option<Arc<crate::conversation::ConversationRun>>,
         natural_replies: bool,
     ) -> Result<Self> {
+        let files = io.files();
         files
             .create_dir_all(dir)
             .with_context(|| format!("creating trace directory {}", dir.display()))?;
-        let (path, file) = create_unique_trace(files, dir, trace_now())?;
+        let (path, file) = create_unique_trace(files, dir, io.clock.utc_now())?;
         Ok(Self {
             path,
             sink: Mutex::new(Sink::File(file)),
+            clock: Arc::clone(&io.clock),
+            secrets: io.credentials(),
             conversation,
             natural_replies,
             residency: None,
@@ -103,6 +86,10 @@ impl TraceRecorder {
         Self {
             path: PathBuf::from("in-memory-trace.jsonl"),
             sink: Mutex::new(Sink::Memory(Vec::new())),
+            clock: Arc::new(crate::project_io::memory::SteppingClock::fixed(
+                DateTime::UNIX_EPOCH,
+            )),
+            secrets: Vec::new(),
             conversation: None,
             natural_replies: false,
             residency: None,
@@ -136,10 +123,9 @@ impl TraceRecorder {
         {
             conversation.label_ledger(&mut payload);
         }
-        let credential_redacted =
-            crate::recovery::redact_value(&mut payload, &crate::recovery::credentials());
+        let credential_redacted = crate::recovery::redact_value(&mut payload, &self.secrets);
         let record = TraceEvent {
-            timestamp: trace_now(),
+            timestamp: self.clock.utc_now(),
             kind,
             payload,
             credential_redacted: credential_redacted.then_some(true),
@@ -303,12 +289,8 @@ pub fn error_payload(error: &anyhow::Error) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_io::{
-        DiskFiles,
-        memory::{MemoryProject, RUN_IO},
-    };
+    use crate::project_io::memory::{MemoryProject, SteppingClock};
     use chrono::TimeZone;
-    use std::cell::RefCell;
     use std::collections::BTreeSet;
 
     fn instant() -> DateTime<Utc> {
@@ -316,36 +298,28 @@ mod tests {
             + chrono::Duration::nanoseconds(123_456_789)
     }
 
-    fn with_trace_times<T>(
-        project: &MemoryProject,
-        times: Vec<DateTime<Utc>>,
-        run: impl FnOnce() -> T,
-    ) -> T {
-        RUN_IO.sync_scope(project.run_io(), || {
-            TRACE_TIMES.sync_scope(RefCell::new(times.into_iter()), run)
-        })
+    /// The project's `RunIo` at `instant()`, moving on by `step` per reading.
+    fn io_from_instant(project: &MemoryProject, step: chrono::Duration) -> RunIo {
+        RunIo {
+            clock: Arc::new(SteppingClock::new(instant(), step)),
+            ..project.run_io()
+        }
     }
 
     #[test]
     fn public_recorder_writes_scripted_timestamps_and_events_in_order() {
         let project = MemoryProject::new();
         let dir = project.path().join("traces");
-        let times = vec![
-            instant(),
-            instant() + chrono::Duration::nanoseconds(1),
-            instant() + chrono::Duration::nanoseconds(2),
-        ];
-        let path = with_trace_times(&project, times, || {
-            let recorder = TraceRecorder::create(&dir).unwrap();
-            recorder.event("run.started", json!({"turn": 1})).unwrap();
-            recorder
-                .value_event("run.finished", json!({"turn": 2}))
-                .unwrap();
-            recorder.path().to_path_buf()
-        });
+        let io = io_from_instant(&project, chrono::Duration::nanoseconds(1));
+        let recorder = TraceRecorder::create_in(&io, &dir).unwrap();
+        recorder.event("run.started", json!({"turn": 1})).unwrap();
+        recorder
+            .value_event("run.finished", json!({"turn": 2}))
+            .unwrap();
+        let path = recorder.path();
         assert_eq!(path, dir.join("run-20261017T093005.123456789Z.jsonl"));
         let events: Vec<Value> = project
-            .read_to_string(&path)
+            .read_to_string(path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -387,13 +361,13 @@ mod tests {
         let prior = b"{\"prior\":true}\r\n";
         project.write(&taken, prior).unwrap();
 
-        let created: Vec<PathBuf> = with_trace_times(&project, vec![instant(); 12], || {
-            let first = TraceRecorder::create(dir).unwrap();
-            first.event("run.started", json!({})).unwrap();
-            std::iter::once(first.path().to_path_buf())
-                .chain((0..10).map(|_| TraceRecorder::create(dir).unwrap().path().to_path_buf()))
-                .collect()
-        });
+        let io = io_from_instant(&project, chrono::Duration::zero());
+        let create = || TraceRecorder::create_in(&io, dir).unwrap();
+        let first = create();
+        first.event("run.started", json!({})).unwrap();
+        let created: Vec<PathBuf> = std::iter::once(first.path().to_path_buf())
+            .chain((0..10).map(|_| create().path().to_path_buf()))
+            .collect();
 
         assert_eq!(
             created[0],
@@ -419,9 +393,14 @@ mod tests {
     #[ignore = "integration: exclusive file creation"]
     fn rapid_and_concurrent_recorders_share_a_directory() {
         let dir = tempfile::tempdir().unwrap();
+        // One fixed instant for every recorder, so each name is contested.
+        let io = RunIo {
+            clock: Arc::new(SteppingClock::fixed(instant())),
+            ..RunIo::real()
+        };
         let sequential: Vec<PathBuf> = (0..20)
             .map(|_| {
-                TraceRecorder::create_in(&DiskFiles, dir.path())
+                TraceRecorder::create_in(&io, dir.path())
                     .unwrap()
                     .path()
                     .to_path_buf()
@@ -431,7 +410,7 @@ mod tests {
             let handles: Vec<_> = (0..16)
                 .map(|_| {
                     scope.spawn(|| {
-                        let recorder = TraceRecorder::create_in(&DiskFiles, dir.path()).unwrap();
+                        let recorder = TraceRecorder::create_in(&io, dir.path()).unwrap();
                         recorder.event("run.started", json!({})).unwrap();
                         recorder.path().to_path_buf()
                     })

@@ -1,39 +1,57 @@
-//! Task-scoped gateway and intake doubles for CLI outcome tests. Never compiled into binaries.
+//! The scripted model gateway for CLI outcome tests. Never compiled into binaries.
+use crate::agent::Provider;
+use crate::model_gateways::ModelGateways;
+use crate::recovery::{Evidence, RecoverySettings};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::{StreamExt, stream};
 use mojentic::llm::gateway::{ModelContextWindow, StreamChunk};
 use mojentic::llm::models::LlmGatewayResponse;
+use mojentic::llm::recovery::RecoveryCall;
 use mojentic::llm::{CompletionConfig, LlmGateway, LlmMessage, LlmTool};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
-tokio::task_local! {
-    pub(crate) static ACTIVE: Arc<OutcomeIo>;
-}
-
 type MetadataLookup =
     dyn Fn() -> BoxFuture<'static, mojentic::Result<Option<ModelContextWindow>>> + Send + Sync;
 
 pub(crate) struct OutcomeIo {
-    pub(crate) run_io: crate::project_io::RunIo,
-    pub(crate) state: PathBuf,
-    pub(crate) tool_root: PathBuf,
     pub(crate) streams: Mutex<VecDeque<Vec<StreamChunk>>>,
     pub(crate) calls: AtomicUsize,
     pub(crate) discoveries: AtomicUsize,
-    pub(crate) discovery_clock: Arc<crate::test_clock::Clock>,
-    pub(crate) stdin: Option<String>,
     pub(crate) metadata: Box<MetadataLookup>,
     pub(crate) requests: Mutex<Vec<Value>>,
     pub(crate) metadata_models: Mutex<Vec<String>>,
+}
+
+impl std::fmt::Debug for OutcomeIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OutcomeIo")
+    }
+}
+
+/// One script answers discovery and every worker, whatever the provider.
+#[async_trait]
+impl ModelGateways for Arc<OutcomeIo> {
+    fn direct(&self, _: Provider) -> mojentic::Result<Arc<dyn LlmGateway>> {
+        Ok(self.clone())
+    }
+
+    async fn worker(
+        &self,
+        _: Provider,
+        _: &RecoverySettings,
+        _: RecoveryCall,
+        _: Arc<Evidence>,
+    ) -> anyhow::Result<Arc<dyn LlmGateway>> {
+        Ok(self.clone())
+    }
 }
 
 #[async_trait]

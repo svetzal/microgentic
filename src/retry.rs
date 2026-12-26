@@ -6,14 +6,13 @@
 //! between completed attempts, whether another run may use the retained
 //! artifact.
 
-use crate::agent::{AgentRunConfig, run_agent};
+use crate::agent::{AgentRunConfig, run_agent_in};
 use crate::outcome::RunOutcome;
 use crate::project_io::{ProjectFiles, RunIo};
 use crate::runtime_events;
 use crate::sha256::sha256_hex;
 use crate::trace_analysis::analyze_trace_text;
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -104,19 +103,20 @@ struct RetryLimits {
 }
 
 pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRunSummary> {
+    run_sequential_in(&RunIo::real(), config).await
+}
+
+/// Run the attempts in the working directory of `io`.
+pub(crate) async fn run_sequential_in(
+    io: &RunIo,
+    config: SequentialRunConfig,
+) -> Result<SequentialRunSummary> {
     validate_limits(&config)?;
-    let io = RunIo::current();
     let files = io.files();
     let tool_root = (io.working_dir)().context("reading harness cwd")?;
     let tool_root = files
         .canonicalize(&tool_root)
         .context("canonicalizing harness cwd")?;
-    // The CLI test driver supplies the same worker root to retry and run_agent,
-    // without changing the process-wide working directory.
-    #[cfg(test)]
-    let tool_root = crate::outcome_test_io::ACTIVE
-        .try_with(|io| io.tool_root.clone())
-        .unwrap_or(tool_root);
     let artifact = scoped_worker_path(files, &tool_root, &config.artifact)?;
     let experiment_dir = files
         .canonicalize(&config.agent.experiment_dir)
@@ -153,7 +153,7 @@ pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRun
         let pre_artifact = snapshot(read_artifact(files, &artifact)?.as_deref());
         let trace_dir = experiment_dir.join("traces");
         let traces_before = trace_paths(files, &trace_dir)?;
-        let run_result = run_agent(config.agent.clone()).await;
+        let run_result = run_agent_in(io.clone(), config.agent.clone(), None).await;
         let (trace_file, final_summary, outcome, terminal_error) = match run_result {
             Ok(summary) => (
                 summary.trace_file,
@@ -226,7 +226,7 @@ pub async fn run_sequential(config: SequentialRunConfig) -> Result<SequentialRun
     }
 
     let confirmed_exact_success = stop_reason == SequentialStopReason::ConfirmedExactSuccess;
-    let summary_file = next_summary_path(files, &experiment_dir.join("retry"))?;
+    let summary_file = next_summary_path(io, &experiment_dir.join("retry"))?;
     let summary = SequentialRunSummary {
         schema_version: "sequential_retry.v2".to_string(),
         artifact: config.artifact,
@@ -477,11 +477,11 @@ fn validate_relative_path(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn next_summary_path(files: &dyn ProjectFiles, dir: &Path) -> Result<PathBuf> {
-    files
+fn next_summary_path(io: &RunIo, dir: &Path) -> Result<PathBuf> {
+    io.files()
         .create_dir_all(dir)
         .with_context(|| format!("creating retry summary directory {}", dir.display()))?;
-    let timestamp = Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+    let timestamp = io.clock.utc_now().format("%Y%m%dT%H%M%S%.9fZ");
     Ok(dir.join(format!("sequence-{timestamp}.json")))
 }
 
@@ -504,6 +504,23 @@ mod tests {
     use super::*;
     use crate::project_io::memory::MemoryProject;
     use serde_json::json;
+
+    #[test]
+    fn a_summary_is_named_for_the_time_on_the_given_clock() {
+        use crate::project_io::memory::SteppingClock;
+        let project = MemoryProject::new();
+        let at = "2026-10-17T09:30:05.123456789Z".parse().unwrap();
+        let io = RunIo {
+            clock: std::sync::Arc::new(SteppingClock::fixed(at)),
+            ..project.run_io()
+        };
+        let dir = project.path().join("retry");
+        assert_eq!(
+            next_summary_path(&io, &dir).unwrap(),
+            dir.join("sequence-20261017T093005.123456789Z.json")
+        );
+        assert!(project.is_dir(&dir));
+    }
 
     fn record(
         attempt: usize,

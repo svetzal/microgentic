@@ -15,9 +15,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::unix::pipe::Receiver as FifoReceiver;
 
 pub(crate) fn gateway(
+    variable: fn(&str) -> Option<std::ffi::OsString>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Option<Box<dyn LlmGateway>> {
-    let variable = crate::project_io::RunIo::current().variable;
     variable("MICROGENTIC_TUI_SCRIPT")
         .map(|root| Box::new(Gateway(PathBuf::from(root), cancellation)) as Box<dyn LlmGateway>)
 }

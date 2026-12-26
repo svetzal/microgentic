@@ -1,9 +1,10 @@
 //! Caller recovery tests. The double supplies Mojentic lifecycle-bearing gateway
 //! output; these tests do not verify Mojentic's HTTP, retry or decoder behavior.
-use crate::agent::{AgentRunConfig, run_agent};
+use crate::agent::{AgentRunConfig, AgentRunSummary, Workplace, run_agent_at, run_agent_in};
+use crate::model_gateways::ModelGateways;
 use crate::project_io::memory::{MemoryProject, Reply};
 use crate::project_io::{DiskFiles, ProjectFiles, RunIo};
-use crate::recovery::{Evidence, RecoveryCompletion};
+use crate::recovery::{Evidence, RecoveryCompletion, RecoverySettings, WorkerGateway};
 use async_trait::async_trait;
 use futures::Stream;
 use mojentic::error::MojenticError;
@@ -13,36 +14,48 @@ use mojentic::llm::{CompletionConfig, LlmGateway, LlmMessage, LlmTool};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
+    ffi::OsString,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
 };
 
-tokio::task_local! { pub(crate) static ACTIVE: Arc<RecoveryIo>; }
-pub(crate) struct RecoveryIo {
-    pub(crate) run_io: crate::project_io::RunIo,
-    pub(crate) tool_root: PathBuf,
+struct RecoveryIo {
+    tool_root: PathBuf,
     turns: Mutex<VecDeque<Script>>,
     requests: Mutex<Vec<Value>>,
 }
-pub(crate) struct Gateway {
+struct Gateway {
     io: Arc<RecoveryIo>,
     evidence: Arc<Evidence>,
     policy: RecoveryPolicy,
 }
-impl RecoveryIo {
-    pub(crate) fn gateway(
-        self: &Arc<Self>,
+impl std::fmt::Debug for RecoveryIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecoveryIo")
+    }
+}
+#[async_trait]
+impl ModelGateways for Arc<RecoveryIo> {
+    fn direct(&self, _: crate::agent::Provider) -> mojentic::Result<Arc<dyn LlmGateway>> {
+        panic!("unexpected call outside the worker")
+    }
+
+    async fn worker(
+        &self,
+        _: crate::agent::Provider,
+        settings: &RecoverySettings,
+        call: RecoveryCall,
         evidence: Arc<Evidence>,
-        settings: &crate::recovery::RecoverySettings,
-    ) -> anyhow::Result<Gateway> {
+    ) -> anyhow::Result<Arc<dyn LlmGateway>> {
         let policy = crate::recovery::worker_policy(settings, evidence.clone())?;
         policy.validate()?;
-        Ok(Gateway {
+        let gateway = Gateway {
             io: self.clone(),
-            evidence,
+            evidence: evidence.clone(),
             policy,
-        })
+        };
+        Ok(Arc::new(WorkerGateway::new(gateway, evidence, call)))
     }
 }
 #[async_trait]
@@ -245,6 +258,7 @@ impl RecoveryCompletion for Gateway {
                         Step::CaptureUnavailable(project, path) => {
                             project.fail_writes(&path);
                         }
+                        Step::AwaitCancellation => call.cancellation.cancelled().await,
                         Step::Cancel => call.cancellation.cancel(),
                         Step::Pending => futures::future::pending().await,
                     }
@@ -264,6 +278,8 @@ enum Step {
     },
     Output(RecoveryStreamEvent),
     Pending,
+    /// Wait, as a provider does, for the run to cancel its request.
+    AwaitCancellation,
     Cancel,
     CaptureUnavailable(MemoryProject, PathBuf),
     Admission {
@@ -400,12 +416,44 @@ fn workspace() -> (MemoryProject, Arc<RecoveryIo>) {
         Reply::exit(0)
     });
     let io = Arc::new(RecoveryIo {
-        run_io: dir.run_io(),
         tool_root: root,
         turns: Mutex::new(VecDeque::new()),
         requests: Mutex::new(vec![]),
     });
     (dir, io)
+}
+/// The run's surroundings: `dir`, working in its `workspace`, with `io` as
+/// the only model.
+fn run_io(dir: &MemoryProject, io: &Arc<RecoveryIo>) -> RunIo {
+    RunIo {
+        working_dir: || Ok(PathBuf::from("/memory/project/workspace")),
+        models: Arc::new(io.clone()),
+        ..dir.run_io()
+    }
+}
+async fn run(
+    dir: &MemoryProject,
+    io: &Arc<RecoveryIo>,
+    config: AgentRunConfig,
+) -> anyhow::Result<AgentRunSummary> {
+    run_agent_in(run_io(dir, io), config, None).await
+}
+/// Run with `variable` as the environment, for tests that need a credential.
+async fn run_with_environment(
+    dir: &MemoryProject,
+    io: &Arc<RecoveryIo>,
+    config: AgentRunConfig,
+    variable: fn(&str) -> Option<OsString>,
+) -> anyhow::Result<AgentRunSummary> {
+    let run_io = RunIo {
+        variable,
+        ..run_io(dir, io)
+    };
+    run_agent_in(run_io, config, None).await
+}
+/// An environment whose oMLX key is `abcdef`.
+fn abcdef_key(name: &str) -> Option<OsString> {
+    (name == "OMLX_API_KEY").then(|| "abcdef".into())
 }
 #[cfg(all(
     feature = "termination-test-provider",
@@ -414,9 +462,8 @@ fn workspace() -> (MemoryProject, Arc<RecoveryIo>) {
 ))]
 #[tokio::test(start_paused = true)]
 async fn public_run_uses_injected_gateway_without_consulting_executable_overrides() {
-    let (_dir, io) = workspace();
-    let mut run_io = io.run_io.clone();
-    run_io.variable = |name| match name {
+    let (dir, io) = workspace();
+    let variable = |name: &str| match name {
         "MICROGENTIC_TERMINATION_SCRIPT" | "MICROGENTIC_TUI_SCRIPT" => {
             panic!("in-process recovery run consulted executable override {name}")
         }
@@ -426,11 +473,7 @@ async fn public_run_uses_injected_gateway_without_consulting_executable_override
         RecoveryStreamEvent::Content("DONE".into()),
         completed(vec![]),
     ]));
-    let result = crate::project_io::memory::RUN_IO
-        .scope(
-            run_io,
-            ACTIVE.scope(io.clone(), run_agent(config(&io.tool_root))),
-        )
+    let result = run_with_environment(&dir, &io, config(&io.tool_root), variable)
         .await
         .unwrap();
 
@@ -447,14 +490,14 @@ async fn public_run_uses_injected_gateway_without_consulting_executable_override
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_rejects_fragmented_credentials_before_tool_execution() {
     let (dir, io) = workspace();
-    let secret = "credential-private-123456789";
+    const SECRET: &str = "credential-private-123456789";
     io.turns.lock().unwrap().push_back(Script::turn(vec![
-        RecoveryStreamEvent::Content(secret[..12].into()),
+        RecoveryStreamEvent::Content(SECRET[..12].into()),
         RecoveryStreamEvent::Reasoning("unrelated".into()),
-        RecoveryStreamEvent::Content(secret[12..].into()),
+        RecoveryStreamEvent::Content(SECRET[12..].into()),
         completed(vec![tool()]),
     ]));
     io.turns.lock().unwrap().push_back(
@@ -464,12 +507,10 @@ async fn public_run_rejects_fragmented_credentials_before_tool_execution() {
         ])
         .retag(second_identity()),
     );
-    let result = crate::recovery::TEST_CREDENTIALS
-        .scope(
-            vec![secret.into()],
-            ACTIVE.scope(io.clone(), run_agent(config(&io.tool_root))),
-        )
-        .await;
+    let result = run_with_environment(&dir, &io, config(&io.tool_root), |name| {
+        (name == "OMLX_API_KEY").then(|| SECRET.into())
+    })
+    .await;
     assert!(
         !dir.exists(io.tool_root.join("marker.txt")),
         "contaminated stream executed a tool"
@@ -540,7 +581,7 @@ fn wire() -> Step {
         request_id: None,
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_retains_complete_lifecycle_identity_and_exact_capture_without_optional_metrics()
 {
     let (dir, io) = workspace();
@@ -554,7 +595,7 @@ async fn public_run_retains_complete_lifecycle_identity_and_exact_capture_withou
     let mut config = config(&io.tool_root);
     let capture = dir.path().join("capture");
     config.recovery.recovery_capture_dir = Some(capture.clone());
-    let result = ACTIVE.scope(io.clone(), run_agent(config)).await.unwrap();
+    let result = run(&dir, &io, config).await.unwrap();
     assert_eq!(result.final_summary, "DONE");
     let trace = events(&dir);
     assert_eq!(
@@ -595,7 +636,7 @@ async fn public_run_retains_complete_lifecycle_identity_and_exact_capture_withou
     );
     assert!(!dir.exists(capture.join(format!("{key}.pending.json"))));
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_capture_failure_rejects_completed_tools() {
     let (dir, io) = workspace();
     let capture = dir.path().join("capture");
@@ -607,10 +648,7 @@ async fn public_run_capture_failure_rejects_completed_tools() {
     io.turns.lock().unwrap().push_back(script);
     let mut config = config(&io.tool_root);
     config.recovery.recovery_capture_dir = Some(capture);
-    let error = ACTIVE
-        .scope(io.clone(), run_agent(config))
-        .await
-        .unwrap_err();
+    let error = run(&dir, &io, config).await.unwrap_err();
     assert!(format!("{error:#}").contains("safe worker completion rejected"));
     assert!(!dir.exists(io.tool_root.join("marker.txt")));
     let trace = events(&dir);
@@ -623,7 +661,7 @@ async fn public_run_capture_failure_rejects_completed_tools() {
         "observer_failed"
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_settlement_uses_exactly_five_seconds_of_injected_time() {
     let (dir, io) = workspace();
     io.turns.lock().unwrap().push_back(Script {
@@ -633,38 +671,19 @@ async fn public_run_settlement_uses_exactly_five_seconds_of_injected_time() {
         ]),
         on_drop: vec![],
     });
-    let clock = Arc::new(crate::test_clock::Clock::default());
-    let finished = std::sync::atomic::AtomicBool::new(false);
-    crate::test_clock::ACTIVE
-        .scope(clock.clone(), async {
-            let run = async {
-                let result = ACTIVE
-                    .scope(io.clone(), run_agent(config(&io.tool_root)))
-                    .await;
-                finished.store(true, std::sync::atomic::Ordering::SeqCst);
-                result
-            };
-            let time = async {
-                clock.wait_for(std::time::Duration::from_secs(5)).await;
-                assert_eq!(clock.requested(), [std::time::Duration::from_secs(5)]);
-                clock.advance(std::time::Duration::from_millis(4999));
-                tokio::task::yield_now().await;
-                assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
-                clock.advance(std::time::Duration::from_millis(1));
-            };
-            let (result, ()) = tokio::join!(run, time);
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "request cancellation did not retain terminal lifecycle evidence"
-            );
-        })
-        .await;
+    let started = tokio::time::Instant::now();
+    let error = run(&dir, &io, config(&io.tool_root)).await.unwrap_err();
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(5));
+    assert_eq!(
+        error.to_string(),
+        "request cancellation did not retain terminal lifecycle evidence"
+    );
     assert_eq!(
         payloads(&events(&dir), "llm.recovery.final_failure"),
         [&json!({"outcome":"terminal_evidence_drain_failed"})]
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_dropped_reasoning_stream_retains_ordered_cancellation_and_capture() {
     let (dir, io) = workspace();
     let mut script = Script::turn(vec![RecoveryStreamEvent::Reasoning(
@@ -689,7 +708,7 @@ async fn public_run_dropped_reasoning_stream_retains_ordered_cancellation_and_ca
     let mut config = config(&io.tool_root);
     config.max_thinking_only_tokens = 1;
     config.recovery.recovery_capture_dir = Some(dir.path().join("capture"));
-    let result = ACTIVE.scope(io.clone(), run_agent(config)).await.unwrap();
+    let result = run(&dir, &io, config).await.unwrap();
     assert_eq!(result.final_summary, "DONE");
     let trace = events(&dir);
     assert_eq!(
@@ -777,7 +796,7 @@ fn failure_fixture(
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_output_limit_explains_reasoning_and_partial_output_without_replay() {
     for (native, provider) in [
         (crate::agent::Provider::Ollama, Provider::Ollama),
@@ -822,10 +841,7 @@ async fn public_run_output_limit_explains_reasoning_and_partial_output_without_r
             config.provider = native;
             config.max_thinking_only_tokens = 0;
             config.max_tokens = Some(16_384);
-            let error = ACTIVE
-                .scope(io.clone(), run_agent(config))
-                .await
-                .unwrap_err();
+            let error = run(&dir, &io, config).await.unwrap_err();
             let limit = error
                 .downcast_ref::<crate::completion_failure::OutputLimit>()
                 .expect("lost output limit diagnosis");
@@ -900,7 +916,7 @@ fn expected_failure(provider: &str, status: Option<u16>) -> Value {
         "delivered":{"reasoning_bytes":0,"content_bytes":0,"tool_fragments":0,"completed_tool_calls":0}},
         "classification":{"eligible":true,"reason":"transient"},"identity":identity(),"remote_termination_confirmed":false})
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_propagates_all_terminal_outcomes_with_full_failure_payloads_both_providers() {
     for (provider, native) in [
         (Provider::Omlx, crate::agent::Provider::Omlx),
@@ -934,10 +950,7 @@ async fn public_run_propagates_all_terminal_outcomes_with_full_failure_payloads_
             });
             let mut config = config(&io.tool_root);
             config.provider = native;
-            let error = ACTIVE
-                .scope(io.clone(), run_agent(config))
-                .await
-                .unwrap_err();
+            let error = run(&dir, &io, config).await.unwrap_err();
             let typed = error
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<mojentic::error::MojenticError>())
@@ -966,7 +979,7 @@ async fn public_run_propagates_all_terminal_outcomes_with_full_failure_payloads_
         }
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_tool_fragments_are_not_executed_and_completed_tool_executes_once() {
     let (dir, io) = workspace();
     let raw = json!({"index":0,"id":"call_exact_recovery_tool_1","function":{"name":"shell_command","arguments":"{\"command\":\"printf executed >> marker.txt\"}"}});
@@ -982,10 +995,7 @@ async fn public_run_tool_fragments_are_not_executed_and_completed_tool_executes_
         ])
         .retag(second_identity()),
     ]);
-    let result = ACTIVE
-        .scope(io.clone(), run_agent(config(&io.tool_root)))
-        .await
-        .unwrap();
+    let result = run(&dir, &io, config(&io.tool_root)).await.unwrap();
     assert_eq!(result.final_summary, "DONE");
     assert_eq!(
         dir.read(io.tool_root.join("marker.txt")).unwrap(),
@@ -1004,7 +1014,7 @@ async fn public_run_tool_fragments_are_not_executed_and_completed_tool_executes_
         [&json!({"wire_attempts":2})]
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_filters_credentials_in_every_semantic_and_tool_fragment_channel() {
     let secret = "abcdef";
     for variant in [
@@ -1076,11 +1086,7 @@ async fn public_run_filters_credentials_in_every_semantic_and_tool_fragment_chan
         }
         fragments.push(completed(vec![call]));
         io.turns.lock().unwrap().push_back(Script::turn(fragments));
-        let error = crate::recovery::TEST_CREDENTIALS
-            .scope(
-                vec![secret.into()],
-                ACTIVE.scope(io.clone(), run_agent(config(&io.tool_root))),
-            )
+        let error = run_with_environment(&dir, &io, config(&io.tool_root), abcdef_key)
             .await
             .unwrap_err();
         assert!(
@@ -1127,7 +1133,7 @@ async fn public_run_filters_credentials_in_every_semantic_and_tool_fragment_chan
         );
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_admission_binds_full_failure_digest_and_attempt_identity() {
     for variant in [
         "bound_allow",
@@ -1199,12 +1205,10 @@ async fn public_run_admission_binds_full_failure_digest_and_attempt_identity() {
         config.recovery.recover_requests = true;
         config.recovery.recovery_max_attempts = 2;
         config.recovery.recovery_admission_command = Some(command);
-        let result = crate::recovery::TEST_CREDENTIALS
-            .scope(
-                vec!["private-header-token".into()],
-                ACTIVE.scope(io.clone(), run_agent(config)),
-            )
-            .await;
+        let result = run_with_environment(&dir, &io, config, |name| {
+            (name == "OMLX_API_KEY").then(|| "private-header-token".into())
+        })
+        .await;
         assert_eq!(result.is_ok(), allowed, "{variant}: {result:?}");
         if variant == "credential_header" {
             assert!(
@@ -1230,7 +1234,7 @@ async fn public_run_admission_binds_full_failure_digest_and_attempt_identity() {
         );
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_validates_every_recovery_setting_before_dispatch_or_trace_creation() {
     for scenario in [
         "disabled_tuning",
@@ -1281,10 +1285,7 @@ async fn public_run_validates_every_recovery_setting_before_dispatch_or_trace_cr
                 "capture directory must be outside the model tool root"
             }
         };
-        let error = ACTIVE
-            .scope(io.clone(), run_agent(config))
-            .await
-            .unwrap_err();
+        let error = run(&dir, &io, config).await.unwrap_err();
         assert_eq!(error.to_string(), expected, "{scenario}");
         assert!(io.requests.lock().unwrap().is_empty(), "{scenario}");
         assert!(!dir.exists(dir.path().join("traces")), "{scenario}");
@@ -1298,7 +1299,7 @@ fn second_identity() -> Identity {
         wire_attempt: 1,
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_wire_credentials_are_redacted_in_exactly_identified_captures() {
     for escaped in [false, true] {
         let (dir, io) = workspace();
@@ -1325,11 +1326,7 @@ async fn public_run_wire_credentials_are_redacted_in_exactly_identified_captures
         io.turns.lock().unwrap().push_back(script);
         let mut config = config(&io.tool_root);
         config.recovery.recovery_capture_dir = Some(capture.clone());
-        let error = crate::recovery::TEST_CREDENTIALS
-            .scope(
-                vec!["abcdef".into()],
-                ACTIVE.scope(io.clone(), run_agent(config)),
-            )
+        let error = run_with_environment(&dir, &io, config, abcdef_key)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("Interrupted"));
@@ -1355,9 +1352,9 @@ async fn public_run_wire_credentials_are_redacted_in_exactly_identified_captures
         assert_eq!(io.requests.lock().unwrap().len(), 1);
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_safe_prefix_mismatch_and_empty_fragments_preserve_visible_bytes() {
-    let (_dir, io) = workspace();
+    let (dir, io) = workspace();
     let text = "abc mismatch defDONE";
     io.turns.lock().unwrap().push_back(Script::turn(vec![
         RecoveryStreamEvent::Content("abc".into()),
@@ -1368,16 +1365,12 @@ async fn public_run_safe_prefix_mismatch_and_empty_fragments_preserve_visible_by
     ]));
     let mut config = config(&io.tool_root);
     config.conversational = true;
-    let result = crate::recovery::TEST_CREDENTIALS
-        .scope(
-            vec!["abcdef".into()],
-            ACTIVE.scope(io.clone(), run_agent(config)),
-        )
+    let result = run_with_environment(&dir, &io, config, abcdef_key)
         .await
         .unwrap();
     assert_eq!(result.final_summary, text);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_retains_retry_identities_ordered_lifecycle_metrics_and_both_capture_bodies() {
     use mojentic::llm::gateway::StreamMetrics;
     let (dir, io) = workspace();
@@ -1452,7 +1445,7 @@ async fn public_run_retains_retry_identities_ordered_lifecycle_metrics_and_both_
     config.recovery.recover_requests = true;
     config.recovery.recovery_max_attempts = 2;
     config.recovery.recovery_capture_dir = Some(dir.path().join("capture"));
-    let result = ACTIVE.scope(io.clone(), run_agent(config)).await.unwrap();
+    let result = run(&dir, &io, config).await.unwrap();
     assert_eq!(result.final_summary, "DONE");
     let trace = events(&dir);
     let expected: Vec<Value> = expected
@@ -1487,7 +1480,7 @@ async fn public_run_retains_retry_identities_ordered_lifecycle_metrics_and_both_
         );
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_failure_without_identity_uses_history_for_settlement_and_retains_absent_evidence()
  {
     let (dir, io) = workspace();
@@ -1503,10 +1496,7 @@ async fn public_run_failure_without_identity_uses_history_for_settlement_and_ret
         ]),
         on_drop: vec![],
     });
-    let error = ACTIVE
-        .scope(io.clone(), run_agent(config(&io.tool_root)))
-        .await
-        .unwrap_err();
+    let error = run(&dir, &io, config(&io.tool_root)).await.unwrap_err();
     assert!(format!("{error:#}").contains("Interrupted"));
     let trace = events(&dir);
     assert_eq!(
@@ -1519,7 +1509,7 @@ async fn public_run_failure_without_identity_uses_history_for_settlement_and_ret
     );
     assert!(payloads(&trace, "llm.stream.metrics").is_empty());
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_preserves_permanent_status_and_partial_output_failure_evidence() {
     for status in [400, 401, 403] {
         let (dir, io) = workspace();
@@ -1558,10 +1548,7 @@ async fn public_run_preserves_permanent_status_and_partial_output_failure_eviden
             ]),
             on_drop: vec![],
         });
-        let error = ACTIVE
-            .scope(io.clone(), run_agent(config(&io.tool_root)))
-            .await
-            .unwrap_err();
+        let error = run(&dir, &io, config(&io.tool_root)).await.unwrap_err();
         assert!(format!("{error:#}").contains(&format!("HTTP Some({status})")));
         let trace = events(&dir);
         assert_eq!(
@@ -1588,7 +1575,7 @@ async fn public_run_preserves_permanent_status_and_partial_output_failure_eviden
         );
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_safe_tool_key_boundaries_keep_truncated_fragments_inert() {
     for complete in [false, true] {
         let (dir, io) = workspace();
@@ -1618,11 +1605,7 @@ async fn public_run_safe_tool_key_boundaries_keep_truncated_fragments_inert() {
                 .retag(second_identity()),
             );
         }
-        let result = crate::recovery::TEST_CREDENTIALS
-            .scope(
-                vec!["abcdef".into()],
-                ACTIVE.scope(io.clone(), run_agent(config(&io.tool_root))),
-            )
+        let result = run_with_environment(&dir, &io, config(&io.tool_root), abcdef_key)
             .await
             .unwrap();
         assert_eq!(result.final_summary, "DONE");
@@ -1654,7 +1637,7 @@ fn reject_pending_admission(io: &RecoveryIo) -> Value {
     });
     expected
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_rejects_an_admission_command_that_never_answers() {
     let (dir, io) = workspace();
     let command = dir.path().join("admit");
@@ -1666,17 +1649,10 @@ async fn public_run_rejects_an_admission_command_that_never_answers() {
     config.recovery.recover_requests = true;
     config.recovery.recovery_max_attempts = 2;
     config.recovery.recovery_admission_command = Some(command);
-    let clock = Arc::new(crate::test_clock::Clock::default());
-    crate::test_clock::ACTIVE
-        .scope(clock.clone(), async {
-            let time = async {
-                clock.wait_for(std::time::Duration::from_secs(5)).await;
-                clock.advance(std::time::Duration::from_secs(5));
-            };
-            let (result, ()) = tokio::join!(ACTIVE.scope(io.clone(), run_agent(config)), time);
-            assert!(format!("{:#}", result.unwrap_err()).contains("AdmissionRejected"));
-        })
-        .await;
+    let started = tokio::time::Instant::now();
+    let error = run(&dir, &io, config).await.unwrap_err();
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(5));
+    assert!(format!("{error:#}").contains("AdmissionRejected"));
     assert_eq!(io.requests.lock().unwrap().len(), 1);
     assert_eq!(
         payloads(&events(&dir), "llm.recovery.final_failure"),
@@ -1684,7 +1660,7 @@ async fn public_run_rejects_an_admission_command_that_never_answers() {
     );
 }
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[ignore = "integration: a real admission process, mkfifo"]
 async fn public_run_pending_admission_expires_on_injected_time_without_replaying() {
     use std::io::BufRead;
@@ -1694,7 +1670,6 @@ async fn public_run_pending_admission_expires_on_injected_time_without_replaying
     std::fs::create_dir(&root).unwrap();
     std::fs::write(dir.path().join("task.md"), "Finish with DONE.\n").unwrap();
     let io = Arc::new(RecoveryIo {
-        run_io: RunIo::real(),
         tool_root: root,
         turns: Mutex::new(VecDeque::new()),
         requests: Mutex::new(vec![]),
@@ -1715,12 +1690,16 @@ async fn public_run_pending_admission_expires_on_injected_time_without_replaying
         .unwrap();
     let ready_path = dir.path().join("admission-ready");
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let reader = std::thread::spawn(move || {
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    // Paused time moves by itself only while no blocking task runs, so this
+    // one lasts until the run is over: real processes take no virtual time.
+    let reader = tokio::task::spawn_blocking(move || {
         let mut line = String::new();
         std::io::BufReader::new(std::fs::File::open(ready_path).unwrap())
             .read_line(&mut line)
             .unwrap();
         ready_tx.send(line).unwrap();
+        let _ = finished.recv();
     });
     let command = dir.path().join("admit");
     std::fs::write(
@@ -1739,19 +1718,26 @@ async fn public_run_pending_admission_expires_on_injected_time_without_replaying
     config.recovery.recover_requests = true;
     config.recovery.recovery_max_attempts = 2;
     config.recovery.recovery_admission_command = Some(command);
-    let clock = Arc::new(crate::test_clock::Clock::default());
-    crate::test_clock::ACTIVE
-        .scope(clock.clone(), async {
-            let time = async {
-                assert_eq!(ready_rx.await.unwrap(), "admission-ready\n");
-                clock.wait_for(std::time::Duration::from_secs(5)).await;
-                clock.advance(std::time::Duration::from_secs(5));
-            };
-            let (result, ()) = tokio::join!(ACTIVE.scope(io.clone(), run_agent(config)), time);
-            assert!(format!("{:#}", result.unwrap_err()).contains("AdmissionRejected"));
-        })
-        .await;
-    reader.join().unwrap();
+    let place = Workplace {
+        io: RunIo {
+            models: Arc::new(io.clone()),
+            ..RunIo::real()
+        },
+        tool_root: io.tool_root.clone(),
+    };
+    let run = run_agent_at(place, config, None);
+    tokio::pin!(run);
+    tokio::select! {
+        biased;
+        _ = &mut run => panic!("finished without time passing"),
+        ready = ready_rx => assert_eq!(ready.unwrap(), "admission-ready\n"),
+    }
+    tokio::time::advance(std::time::Duration::from_millis(4999)).await;
+    assert!(futures::poll!(&mut run).is_pending());
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    assert!(format!("{:#}", run.await.unwrap_err()).contains("AdmissionRejected"));
+    drop(finish);
+    reader.await.unwrap();
     assert_eq!(io.requests.lock().unwrap().len(), 1);
     assert_eq!(
         payloads(
@@ -1761,16 +1747,13 @@ async fn public_run_pending_admission_expires_on_injected_time_without_replaying
         [&json!({"error":expected,"credential_redacted":false})]
     );
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_run_cancellation_before_terminal_delivery_prevents_completed_tool_execution() {
     let (dir, io) = workspace();
     let mut script = Script::turn(vec![completed(vec![tool()])]);
     script.steps.insert(2, Step::Cancel);
     io.turns.lock().unwrap().push_back(script);
-    let error = ACTIVE
-        .scope(io.clone(), run_agent(config(&io.tool_root)))
-        .await
-        .unwrap_err();
+    let error = run(&dir, &io, config(&io.tool_root)).await.unwrap_err();
     assert!(format!("{error:#}").contains("safe worker completion rejected"));
     assert!(!dir.exists(io.tool_root.join("marker.txt")));
     let trace = events(&dir);
@@ -1791,4 +1774,38 @@ async fn public_run_cancellation_before_terminal_delivery_prevents_completed_too
         payloads(&trace, "llm.recovery.accounting"),
         [&json!({"wire_attempts":1})]
     );
+}
+#[tokio::test(start_paused = true)]
+async fn a_termination_signal_cancels_the_request_and_names_itself_in_the_outcome() {
+    let (dir, io) = workspace();
+    io.turns.lock().unwrap().push_back(Script {
+        steps: VecDeque::from([
+            Step::Lifecycle(lifecycle(Transition::AttemptStarted)),
+            Step::AwaitCancellation,
+            Step::Lifecycle(lifecycle(Transition::Cancelled)),
+            Step::Output(RecoveryStreamEvent::Failed(failure(
+                Outcome::Cancelled,
+                None,
+                Provider::Omlx,
+            ))),
+        ]),
+        on_drop: vec![],
+    });
+    let run_io = RunIo {
+        watch_termination: |request| {
+            Ok(tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                request(15);
+            }))
+        },
+        ..run_io(&dir, &io)
+    };
+    let error = run_agent_in(run_io, config(&io.tool_root), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<crate::outcome::RunOutcome>(),
+        Some(&crate::outcome::RunOutcome::Cancelled { signal: 15 })
+    );
+    assert_eq!(io.requests.lock().unwrap().len(), 1);
 }

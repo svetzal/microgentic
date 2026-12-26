@@ -5,7 +5,7 @@
 //! verbatim provenance. The resulting plan is measurement only: it has no
 //! authority to mutate runtime state or accept worker completion.
 
-use crate::project_io::{ProjectFiles, RunIo};
+use crate::project_io::RunIo;
 use crate::semantic_advisory::{
     SemanticAdvisoryKind, SemanticAdvisoryRequest, request_semantic_advisory,
 };
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use tokio::time::Instant;
 
 pub const ACCEPTANCE_PLAN_SCHEMA_VERSION: &str = "acceptance_plan.v1";
 pub const DEFAULT_MAX_PLAN_ITEMS: usize = 16;
@@ -110,7 +110,7 @@ pub async fn plan_acceptance_with_gateway<G: LlmGateway + ?Sized>(
     max_output_tokens: usize,
 ) -> Result<AcceptancePlanningSummary> {
     plan_acceptance_in(
-        RunIo::current().files(),
+        &RunIo::real(),
         gateway,
         model,
         guidance,
@@ -121,9 +121,9 @@ pub async fn plan_acceptance_with_gateway<G: LlmGateway + ?Sized>(
     .await
 }
 
-/// Plan with the trace written through `files`.
+/// Plan with the trace written through `io`.
 pub(crate) async fn plan_acceptance_in<G: LlmGateway + ?Sized>(
-    files: &dyn ProjectFiles,
+    io: &RunIo,
     gateway: &G,
     model: &str,
     guidance: &str,
@@ -131,7 +131,7 @@ pub(crate) async fn plan_acceptance_in<G: LlmGateway + ?Sized>(
     max_items: usize,
     max_output_tokens: usize,
 ) -> Result<AcceptancePlanningSummary> {
-    let trace = TraceRecorder::create_in(files, trace_dir)?;
+    let trace = TraceRecorder::create_in(io, trace_dir)?;
     let transaction_started = Instant::now();
     let mut messages = planning_messages(guidance, max_items);
     let mut last_error = "no planning attempt completed".to_string();
@@ -463,6 +463,7 @@ mod tests {
     use mojentic::llm::tools::LlmTool;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     struct ProposalGateway {
         proposals: Mutex<VecDeque<Value>>,
@@ -498,6 +499,7 @@ mod tests {
                     .contains("Task guidance:")
             );
             *self.calls.lock().unwrap() += 1;
+            tokio::time::advance(Duration::from_millis(37)).await;
             let proposal = self
                 .proposals
                 .lock()
@@ -653,13 +655,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn planning_is_measurement_only_and_traceable() {
         let project = MemoryProject::new();
         let plan = accepted_plan();
         let gateway = ProposalGateway::new(vec![serde_json::to_value(&plan).unwrap()]);
         let summary = plan_acceptance_in(
-            &project,
+            &project.run_io(),
             &gateway,
             "small-model",
             "Preserve the requested output.",
@@ -672,6 +674,7 @@ mod tests {
 
         assert!(summary.policy.accepted);
         assert_eq!(summary.attempts, 1);
+        assert_eq!(summary.duration_ms, 37);
         assert_eq!(*gateway.calls.lock().unwrap(), 1);
         let events = project.read_to_string(summary.trace_file).unwrap();
         assert!(events.contains("\"advisory_kind\":\"acceptance_planning\""));
@@ -681,7 +684,7 @@ mod tests {
         assert!(events.contains("\"thinking_chars\":15"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn planning_repairs_a_decodable_wrong_shape() {
         let project = MemoryProject::new();
         let gateway = ProposalGateway::new(vec![
@@ -689,7 +692,7 @@ mod tests {
             serde_json::to_value(accepted_plan()).unwrap(),
         ]);
         let summary = plan_acceptance_in(
-            &project,
+            &project.run_io(),
             &gateway,
             "small-model",
             "Preserve the requested output.",

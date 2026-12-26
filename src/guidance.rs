@@ -123,7 +123,7 @@ pub fn budget_for(window_tokens: Option<usize>, fraction: f64) -> usize {
 
 /// Find and read guidance. Unreadable files are excluded, never fatal.
 pub fn discover(sources: &Sources) -> Discovery {
-    discover_in(RunIo::current().files(), sources)
+    discover_in(RunIo::real().files(), sources)
 }
 
 pub(crate) fn discover_in(files: &dyn ProjectFiles, sources: &Sources) -> Discovery {

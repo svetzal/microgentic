@@ -40,9 +40,8 @@ use self::prompts::{
     successful_validation_reply_prompt, validation_repair_action_only_prompt,
     validation_repair_no_action_prompt, validation_repair_prompt_for_profile,
 };
-use self::run_setup::{
-    PreparedRun, Workplace, finish_run, is_action_only_tool, is_repair_tool, prepare_run,
-};
+pub(crate) use self::run_setup::Workplace;
+use self::run_setup::{PreparedRun, finish_run, is_action_only_tool, is_repair_tool, prepare_run};
 use self::stream_policy::{StreamLimits, ToolResultFacts, ToolRoundState, TurnTotals};
 use self::tool_calls::{
     InspectionLoopTracker, is_meaningful_source_edit, run_response_atomic_line_mutation_batches,
@@ -59,7 +58,6 @@ use self::turn_policy::{
     needs_stash_check, plan_turn, repair_no_action,
 };
 use self::validation_ledger::{RequestedValidationLedger, RequestedValidationStatus};
-use crate::openai_compatible::{Dialect, OpenAiCompatibleGateway};
 use crate::outcome::{HardStopCause, RunOutcome, WithheldGate};
 use crate::project_io::{ProjectFiles, RunIo};
 use crate::tools::{
@@ -69,13 +67,11 @@ use crate::tools::{
 use crate::trace::TraceRecorder;
 use anyhow::{Context, Result};
 use mojentic::llm::gateway::ReasoningEffort;
-use mojentic::llm::gateways::{OllamaGateway, OmlxGateway};
 use mojentic::llm::models::{LlmMessage, MessageRole};
 use mojentic::llm::tools::LlmTool;
 use mojentic::llm::{CompletionConfig, LlmGateway};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -120,21 +116,6 @@ impl Provider {
             Self::Vllm => "Qwen/Qwen3.8-27B",
             Self::Lmstudio => "qwen/qwen3.8-27b",
         }
-    }
-
-    /// The provider's gateway for calls outside the worker's recovery path:
-    /// model listing, context-window discovery and session intent summaries.
-    /// It reads the same host and key environment variables as the gateway
-    /// the worker uses.
-    pub(crate) fn gateway(self) -> mojentic::error::Result<Box<dyn LlmGateway>> {
-        Ok(match self {
-            Self::Omlx => Box::new(OmlxGateway::new()),
-            Self::Ollama => Box::new(OllamaGateway::new()),
-            Self::Vllm => Box::new(OpenAiCompatibleGateway::from_env(Dialect::Vllm).direct()?),
-            Self::Lmstudio => {
-                Box::new(OpenAiCompatibleGateway::from_env(Dialect::Lmstudio).direct()?)
-            }
-        })
     }
 }
 
@@ -376,144 +357,50 @@ pub fn default_repair_exit_thinking_tokens() -> usize {
 }
 
 pub async fn run_agent(config: AgentRunConfig) -> Result<AgentRunSummary> {
-    run_agent_entry(config, None).await
+    run_agent_in(RunIo::real(), config, None).await
 }
 
-pub(crate) async fn run_agent_in_conversation(
-    config: AgentRunConfig,
-    conversation: Arc<crate::conversation::ConversationRun>,
-) -> Result<AgentRunSummary> {
-    run_agent_entry(config, Some(conversation)).await
-}
-
-async fn run_agent_entry(
+/// Run an agent in the working directory of `io`.
+pub(crate) async fn run_agent_in(
+    io: RunIo,
     config: AgentRunConfig,
     conversation: Option<Arc<crate::conversation::ConversationRun>>,
 ) -> Result<AgentRunSummary> {
-    let run_io = RunIo::current();
-    #[cfg(test)]
-    if let Ok(io) = crate::outcome_test_io::ACTIVE.try_with(Arc::clone) {
-        let shared: Arc<dyn LlmGateway> = io.clone();
-        return run_agent_with_gateway_inner(
-            Workplace {
-                io: run_io,
-                tool_root: io.tool_root.clone(),
-            },
-            config,
-            io.as_ref(),
-            None,
-            conversation,
-            CancellationToken::new(),
-            Some(shared),
-        )
-        .await;
-    }
-    let tool_root = run_io
-        .files()
-        .canonicalize(Path::new("."))
+    let tool_root = (io.working_dir)()
+        .and_then(|cwd| io.files().canonicalize(&cwd))
         .context("canonicalizing harness cwd")?;
-    #[cfg(test)]
-    let tool_root = crate::recovery_test_io::ACTIVE
-        .try_with(|io| io.tool_root.clone())
-        .unwrap_or(tool_root);
-    config.recovery.validate_in(&run_io, &tool_root)?;
-    let evidence = crate::recovery::evidence(&run_io.project, &config.recovery);
+    run_agent_at(Workplace { io, tool_root }, config, conversation).await
+}
+
+pub(crate) async fn run_agent_at(
+    place: Workplace,
+    config: AgentRunConfig,
+    conversation: Option<Arc<crate::conversation::ConversationRun>>,
+) -> Result<AgentRunSummary> {
+    let io = &place.io;
+    config.recovery.validate_in(io, &place.tool_root)?;
+    let evidence = crate::recovery::evidence(io, &config.recovery);
     let call = mojentic::llm::recovery::RecoveryCall::default();
     let cancellation = call.cancellation.clone();
-    #[cfg(test)]
-    let gateway: Option<Box<dyn LlmGateway>> =
-        match crate::recovery_test_io::ACTIVE.try_with(Arc::clone) {
-            Ok(io) => Some(Box::new(crate::recovery::WorkerGateway::scripted(
-                io.gateway(evidence.clone(), &config.recovery)?,
-                evidence.clone(),
-                call.clone(),
-            ))),
-            Err(_) => None,
-        };
-    #[cfg(not(test))]
-    let gateway: Option<Box<dyn LlmGateway>> = None;
     // A termination signal cancels the model request and any project command
-    // through this one token. Work that does not notice within the grace
-    // period is ended anyway, with the signal's conventional status.
+    // through this one token.
     let requested = cancellation.clone();
     // The signal that asked the run to stop, so its error can say so; 0 when
     // none has.
     let termination = Arc::new(AtomicI32::new(0));
     let recorded = termination.clone();
-    let signal = if gateway.is_some() {
-        None
-    } else {
-        Some(crate::signals::on_termination(
-            crate::signals::GRACE,
-            move |signal| {
-                recorded.store(signal, Ordering::SeqCst);
-                requested.cancel();
-            },
-            |signal| {
-                // Standard error may be gone with the parent, so a failed write
-                // must not panic this task before the exit below.
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "microgentic: {} ended the run before its work could stop",
-                    crate::signals::name(signal)
-                );
-                std::process::exit(crate::signals::exit_status(signal));
-            },
-        )?)
-    };
-    let gateway: Box<dyn LlmGateway> = match gateway {
-        Some(gateway) => gateway,
-        None => {
-            let gateway: Box<dyn LlmGateway> = match config.provider {
-                Provider::Omlx => Box::new(crate::recovery::WorkerGateway::new(
-                    OmlxGateway::new(),
-                    &config.recovery,
-                    call,
-                    evidence.clone(),
-                )?),
-                Provider::Ollama => Box::new(crate::recovery::WorkerGateway::new(
-                    OllamaGateway::new(),
-                    &config.recovery,
-                    call,
-                    evidence.clone(),
-                )?),
-                Provider::Vllm => Box::new(crate::recovery::WorkerGateway::new(
-                    OpenAiCompatibleGateway::from_env(Dialect::Vllm),
-                    &config.recovery,
-                    call,
-                    evidence.clone(),
-                )?),
-                Provider::Lmstudio => Box::new(crate::recovery::WorkerGateway::new(
-                    OpenAiCompatibleGateway::from_env(Dialect::Lmstudio),
-                    &config.recovery,
-                    call,
-                    evidence.clone(),
-                )?),
-            };
-            #[cfg(all(
-                feature = "termination-test-provider",
-                microgentic_termination_test_build,
-                unix
-            ))]
-            let gateway = {
-                let gateway = crate::termination_test_provider::override_gateway(
-                    gateway,
-                    cancellation.clone(),
-                )
-                .await?;
-                crate::tui_test_provider::gateway(cancellation.clone()).unwrap_or(gateway)
-            };
-            gateway
-        }
-    };
+    let signal = (io.watch_termination)(Box::new(move |signal| {
+        recorded.store(signal, Ordering::SeqCst);
+        requested.cancel();
+    }))?;
     // Shared with any subagent this run starts, so it reaches the same
     // provider through the same recovery and cancellation.
-    let gateway: Arc<dyn LlmGateway> = Arc::from(gateway);
+    let gateway = io
+        .models
+        .worker(config.provider, &config.recovery, call, evidence.clone())
+        .await?;
     let result = run_agent_with_gateway_inner(
-        Workplace {
-            io: run_io,
-            tool_root,
-        },
+        place,
         config,
         gateway.as_ref(),
         Some(evidence.clone()),
@@ -523,9 +410,7 @@ async fn run_agent_entry(
     )
     .await;
     let settled = evidence.settle().await;
-    if let Some(signal) = signal {
-        signal.abort();
-    }
+    signal.abort();
     match result {
         Err(error) => match termination.load(Ordering::SeqCst) {
             0 => Err(error),
@@ -2569,7 +2454,7 @@ mod tests {
     async fn stalled_stream_interrupts_after_confirmed_stalled() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
-        let error = stream_in_memory(StreamResponseRequest {
+        let error = stream_response(StreamResponseRequest {
             model: "fake-stalled-model",
             context_window_tokens: Some(1_000),
             packet_type: "diagnosis-only",
@@ -2599,7 +2484,7 @@ mod tests {
         assert_eq!(interrupt["stalled_candidate_checks"], json!(1));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_hard_stops_repeated_pre_validation_reads() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -2616,7 +2501,7 @@ mod tests {
             vec![tool_call_chunk("read_file", read_args)],
         ]);
 
-        let error = stream_in_memory(StreamResponseRequest {
+        let error = stream_response(StreamResponseRequest {
             tools: &tools,
             transcript_policy: TranscriptPolicy::SummarizedTranscript,
             completion_config: stream_config(10),
@@ -2635,7 +2520,7 @@ mod tests {
         assert!(content.contains("read_file:src/lib.rs:1-20"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_hard_stops_no_content_stream_runaway() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -2643,7 +2528,7 @@ mod tests {
             (NO_ASSISTANT_CONTENT_OUTPUT_MULTIPLIER + 1) as u64,
         ))]]);
 
-        let error = stream_in_memory(StreamResponseRequest {
+        let error = stream_response(StreamResponseRequest {
             limits: StreamLimits {
                 expected_output_tokens: 1,
                 ..STREAM_LIMITS
@@ -2658,7 +2543,7 @@ mod tests {
         assert!(content.contains("\"kind\":\"llm.no_content_stream.hard_failed\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_transitions_thinking_only_stream_to_action_turn() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -2666,7 +2551,7 @@ mod tests {
             "I am planning concrete edits but not emitting a tool call.".to_string(),
         )]]);
 
-        let result = stream_in_memory(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             limits: StreamLimits {
                 max_thinking_only_tokens: 1,
                 ..STREAM_LIMITS
@@ -2696,7 +2581,7 @@ mod tests {
         assert!(content.contains("\"tool_call_count\":0"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_interrupts_pre_validation_action_boundary() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -2706,7 +2591,7 @@ mod tests {
             StreamChunk::Thinking("I will use write_file for src/lib.rs. ".to_string()),
         ]]);
 
-        let result = stream_in_memory(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             limits: StreamLimits {
                 action_boundary_interrupt_tokens: 1,
                 ..STREAM_LIMITS
@@ -2735,7 +2620,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_detects_action_boundary_across_split_thinking_chunks() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -2750,7 +2635,7 @@ mod tests {
             StreamChunk::Thinking(" before calling write_file.".to_string()),
         ]]);
 
-        let result = stream_in_memory(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             limits: StreamLimits {
                 action_boundary_interrupt_tokens: 1,
                 ..STREAM_LIMITS
@@ -2767,7 +2652,7 @@ mod tests {
         assert!(content.contains("\"action_intent_hits\":2"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_interrupts_validation_repair_thinking_exit() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -2775,7 +2660,7 @@ mod tests {
             "I am still considering the same repair without choosing a patch or probe.".to_string(),
         )]]);
 
-        let result = stream_in_memory(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             validation_repair_active: true,
             turn: 5,
             limits: StreamLimits {
@@ -2811,7 +2696,7 @@ mod tests {
         assert!(!content.contains("\"kind\":\"llm.thinking_only_stream.hard_failed\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_interrupts_validation_repair_no_content_progress() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -2820,7 +2705,7 @@ mod tests {
             .collect::<Vec<_>>();
         let gateway = ScriptedGateway::new(vec![progress_frames]);
 
-        let result = stream_in_memory(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             validation_repair_active: true,
             turn: 5,
             ..stream_request(&gateway, &trace, &progress)
@@ -2837,7 +2722,7 @@ mod tests {
         assert!(!content.contains("\"kind\":\"llm.no_content_stream.hard_failed\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_hard_stops_validation_repair_at_depth_limit() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -2853,7 +2738,7 @@ mod tests {
                 .collect(),
         );
 
-        let result = stream_in_memory(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             tools: &tools,
             context_window_tokens: Some(131_072),
             validation_repair_active: true,
@@ -2879,7 +2764,7 @@ mod tests {
         assert!(content.contains("\"reason\":\"max_llm_call_depth\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_hard_stops_validation_repair_red_context_after_action() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -2889,7 +2774,7 @@ mod tests {
             HashMap::from([("value".to_string(), json!("large enough"))]),
         )]]);
 
-        let result = stream_in_memory(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             tools: &tools,
             context_window_tokens: Some(1),
             validation_repair_active: true,
@@ -2912,7 +2797,7 @@ mod tests {
         assert!(content.contains("\"reason\":\"red_context_after_repair_action\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_hard_stops_later_no_content_segment_after_tool_work() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -2927,7 +2812,7 @@ mod tests {
             ))],
         ]);
 
-        let error = stream_in_memory(StreamResponseRequest {
+        let error = stream_response(StreamResponseRequest {
             tools: &tools,
             completion_config: stream_config(5),
             limits: StreamLimits {
@@ -3068,7 +2953,7 @@ mod tests {
         };
         let gateway = ScriptedGateway::new(vec![vec![]]);
 
-        stream_in_memory(stream_request(&gateway, &trace, &progress))
+        stream_response(stream_request(&gateway, &trace, &progress))
             .await
             .unwrap();
 
@@ -3148,7 +3033,7 @@ mod tests {
             StreamChunk::Metrics(metrics),
         ]]);
 
-        let result = stream_in_memory(stream_request(&gateway, &trace, &progress))
+        let result = stream_response(stream_request(&gateway, &trace, &progress))
             .await
             .unwrap();
 
@@ -3283,7 +3168,7 @@ mod tests {
             vec![],
         ]);
 
-        stream_in_memory(StreamResponseRequest {
+        stream_response(StreamResponseRequest {
             tools: &tools,
             completion_config: stream_config(2),
             ..stream_request(&gateway, &trace, &progress)
@@ -3340,7 +3225,7 @@ mod tests {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
 
-        let error = stream_in_memory(StreamResponseRequest {
+        let error = stream_response(StreamResponseRequest {
             limits: StreamLimits {
                 expected_output_tokens: 1,
                 ..STREAM_LIMITS
@@ -3423,7 +3308,7 @@ mod tests {
             StreamChunk::Thinking(filler.clone()),
         ]]);
 
-        stream_in_memory(StreamResponseRequest {
+        stream_response(StreamResponseRequest {
             limits: StreamLimits {
                 action_boundary_interrupt_tokens: 1,
                 ..STREAM_LIMITS
@@ -3509,7 +3394,7 @@ mod tests {
             let gateway =
                 ScriptedGateway::new(vec![vec![StreamChunk::Thinking(thinking.to_string())]]);
 
-            let result = stream_in_memory(StreamResponseRequest {
+            let result = stream_response(StreamResponseRequest {
                 validation_repair_active,
                 limits,
                 ..stream_request(&gateway, &trace, &progress)
@@ -3567,7 +3452,7 @@ mod tests {
             .collect::<Vec<_>>();
         let gateway = ScriptedGateway::new(vec![frames]);
 
-        stream_in_memory(StreamResponseRequest {
+        stream_response(StreamResponseRequest {
             validation_repair_active: true,
             ..stream_request(&gateway, &trace, &progress)
         })
@@ -3620,7 +3505,7 @@ mod tests {
         let progress = FakeProgress::default();
         let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Metrics(stream_metrics(21))]]);
 
-        let error = stream_in_memory(StreamResponseRequest {
+        let error = stream_response(StreamResponseRequest {
             limits: StreamLimits {
                 expected_output_tokens: 1,
                 ..STREAM_LIMITS
@@ -3671,7 +3556,7 @@ mod tests {
                 "connection reset".to_string(),
             ));
 
-        let error = stream_in_memory(stream_request(&gateway, &trace, &progress))
+        let error = stream_response(stream_request(&gateway, &trace, &progress))
             .await
             .unwrap_err();
 
@@ -3714,7 +3599,7 @@ mod tests {
         assert_eq!(config.reasoning_effort, Some(ReasoningEffort::Low));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_traces_exact_provider_request_beside_context_ledger() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -3722,7 +3607,7 @@ mod tests {
         let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("echo"))];
         let messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
 
-        let result = stream_in_memory(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             messages: &messages,
             tools: &tools,
             context_window_tokens: Some(1_000),
@@ -3788,7 +3673,7 @@ mod tests {
         assert!(content.contains("\"assembly_policy\":\"append_summarized_tool_transcript\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_returns_tool_transcript_for_tool_only_turn() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -3796,7 +3681,7 @@ mod tests {
         let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("echo"))];
         let messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
 
-        let result = stream_in_memory(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             messages: &messages,
             tools: &tools,
             context_window_tokens: Some(1_000),
@@ -3825,7 +3710,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stream_response_preserves_call_boundary_before_final_status() {
         let trace = TraceRecorder::in_memory();
         let progress = FakeProgress::default();
@@ -3833,7 +3718,7 @@ mod tests {
         let tools: Vec<Box<dyn LlmTool>> = vec![Box::new(EchoTool::named("echo"))];
         let messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
 
-        let result = stream_in_memory(StreamResponseRequest {
+        let result = stream_response(StreamResponseRequest {
             messages: &messages,
             tools: &tools,
             context_window_tokens: Some(1_000),
@@ -4018,7 +3903,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_retains_tool_only_turn_context_across_outer_turns() {
         let fixture = AgentFixture::new("Map the workspace and finish.");
         fixture
@@ -4045,7 +3930,7 @@ mod tests {
         assert_eq!(turn_two_ledgers[0]["role_counts"]["tool"], 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_writes_traces_outside_the_tool_visible_root_when_configured() {
         let fixture = AgentFixture::new("Stop explicitly.");
         let external_traces = fixture.project.path().join("external-traces");
@@ -4062,7 +3947,7 @@ mod tests {
         assert!(fixture.project.is_file(&summary.trace_file));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_known_window_feeds_accounting_but_never_num_ctx() {
         use crate::context_window::{ContextWindow, WindowSource};
         let provider_window = ContextWindow {
@@ -4123,7 +4008,7 @@ mod tests {
         assert_ne!(requests[1].1, 262_144);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn each_response_records_the_timing_mojentic_measured() {
         for (first, kind) in [
             (StreamChunk::Content("DONE".to_string()), "content"),
@@ -4154,7 +4039,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stream_without_terminal_metrics_has_no_timing() {
         let fixture = AgentFixture::new("Finish.");
         let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Content("DONE".to_string())]]);
@@ -4166,7 +4051,7 @@ mod tests {
         assert!(response["request_duration_ms"].is_null(), "{response}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_escalates_repeated_true_empty_responses() {
         let fixture = AgentFixture::new("Finish without tools.");
         let gateway = ScriptedGateway::new(vec![
@@ -4198,7 +4083,7 @@ mod tests {
         assert!(!trace.contains("\"final_summary\":\"DONE\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_traces_thinking_only_response_separately_from_empty_stream() {
         let fixture = AgentFixture::new("Finish after thinking.");
         let gateway = ScriptedGateway::new(vec![
@@ -4218,7 +4103,7 @@ mod tests {
         assert!(trace.contains("Considering whether to edit files or answer DONE."));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_escalates_repeated_hidden_only_no_action_turns() {
         let fixture = AgentFixture::new("Inspect, then implement.");
         let gateway = ScriptedGateway::new(vec![
@@ -4256,7 +4141,7 @@ mod tests {
         assert!(!trace.contains("pub fn answer"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_delivers_bounded_reasoning_checkpoint_without_narrowing_next_turn() {
         let fixture = AgentFixture::new("Inspect, then implement.");
         let reasoning = format!(
@@ -4298,7 +4183,7 @@ mod tests {
         assert!(captured[0].get("retained_tail").is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn constrained_action_only_does_not_force_a_pre_source_handoff() {
         let fixture = AgentFixture::new("Inspect, then implement.");
         let gateway = ScriptedGateway::new(vec![
@@ -4330,7 +4215,7 @@ mod tests {
         assert!(!trace.contains("agent.pre_source_action_only"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn progress_frame_counts_do_not_inflate_final_tool_call_batch() {
         let fixture = AgentFixture::new("Inspect one file, then finish.");
         fixture
@@ -4365,7 +4250,7 @@ mod tests {
         assert_eq!(trace_payloads(&trace, "tool.read_file").len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn normalized_response_trace_preserves_each_batched_call_identity() {
         let fixture = AgentFixture::new("Inspect the scoped files, then finish.");
         for name in ["one.txt", "two.txt", "three.txt"] {
@@ -4416,7 +4301,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn normalized_response_trace_bounds_large_arguments_with_full_hash() {
         let fixture = AgentFixture::new("Write the requested artifact, then finish.");
         let gateway = ScriptedGateway::new(vec![
@@ -4459,7 +4344,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_hard_stops_repeated_action_boundary_no_action() {
         let fixture = AgentFixture::new("Inspect, then implement.");
         let boundary_thinking = vec![
@@ -4486,7 +4371,7 @@ mod tests {
         assert!(!trace.contains("pub fn answer"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_accepts_done_after_docs_only_write_following_validation() {
         let fixture = AgentFixture::new(
             "Validate, write a README, and finish.\n\n```sh\n./cargo test\n```\n",
@@ -4519,7 +4404,7 @@ mod tests {
         assert!(!trace.contains("\"turn\":2,\"max_iterations\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_records_edit_file_as_source_mutation() {
         let fixture = AgentFixture::new(
             "Edit existing source, validate, and finish.\n\n```sh\n./cargo test\n```\n",
@@ -4576,7 +4461,7 @@ mod tests {
         assert!(trace.contains("\"action\":\"write_intent\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_terminalizes_after_successful_post_write_validation() {
         let fixture = AgentFixture::new(
             "Edit existing source, validate, and finish.\n\n```sh\n./cargo test\n```\n",
@@ -4633,7 +4518,7 @@ mod tests {
         assert!(trace.contains("\"scope\":\"in_turn\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_waits_for_requested_validation_before_terminalizing() {
         let fixture = AgentFixture::new(
             "Edit existing source.\n\nRun:\n\n```sh\n./cargo test focused_summary\n```\n",
@@ -4702,7 +4587,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_rejects_done_until_all_requested_validation_passes() {
         let fixture = AgentFixture::new(
             "Edit existing source.\n\nRun:\n\n```sh\n./cargo build\n./cargo test\n```\n",
@@ -4767,7 +4652,7 @@ mod tests {
         assert_eq!(tool_counts[4], 0, "{tool_counts:?}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_hard_stops_repeated_validation_repair_no_action() {
         let fixture =
             AgentFixture::new("Run validation and repair failures.\n\n```sh\n./cargo test\n```\n");
@@ -4798,7 +4683,7 @@ mod tests {
         assert!(!trace.contains("\"turn\":4,\"max_iterations\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_hard_stops_repeated_validation_repair_no_content_interrupts() {
         let fixture = AgentFixture::new(
             "Run validation and repair no-content failures.\n\n```sh\n./cargo test\n```\n",
@@ -4836,7 +4721,7 @@ mod tests {
         assert!(!trace.contains("\"turn\":4,\"max_iterations\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_traces_stage_milestones() {
         let fixture = AgentFixture::new(
             "Run validation, repair source, and probe again.\n\n```sh\n./cargo test\n```\n",
@@ -4872,7 +4757,7 @@ mod tests {
         assert!(trace.contains("\"action\":\"write_intent\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_records_pending_validation_when_max_iterations_exhausted() {
         let fixture = AgentFixture::new("Edit source once and stop.\n\n```sh\n./cargo test\n```\n");
         fixture
@@ -4904,7 +4789,7 @@ mod tests {
         assert!(trace.contains("\"kind\":\"run.finished\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn empty_probe_contract_does_not_invent_validation_authority() {
         let fixture = AgentFixture::new("unused legacy task");
         fixture
@@ -4941,7 +4826,7 @@ mod tests {
         assert!(!trace.contains("\"kind\":\"agent.validation_probe.observed\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_runs_explicit_file_assertion_without_a_shell_probe() {
         let expected = "# Project Aurora\n\n- Owner: Mia Chen\n- Status: Blocked\n- Blocker: Vendor API credentials\n- Next step: Contact vendor by Friday\n";
         let fixture = AgentFixture::new("unused legacy task");
@@ -5010,7 +4895,7 @@ mod tests {
         assert!(analysis.validation_probe_passed.is_some());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_keeps_registered_command_probe_bytes_out_of_provider_requests() {
         let fixture = AgentFixture::new("unused legacy task");
         let private_command = "test -f output.txt # PRIVATE_REGISTERED_COMMAND_BYTES";
@@ -5077,7 +4962,7 @@ mod tests {
         assert!(trace.contains("\"success\":true"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_keeps_failed_command_probe_bytes_out_of_repair_escalation() {
         let fixture = AgentFixture::new("unused legacy task");
         let private_command = "test -f never-created.txt # PRIVATE_REPAIR_COMMAND_BYTES";
@@ -5136,7 +5021,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn constrained_handoff_owns_the_first_request_after_failed_declared_probe() {
         let fixture = AgentFixture::new("unused legacy task");
         fixture.file_check("test -f never-created.txt", "never-created.txt");
@@ -5231,7 +5116,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn constrained_action_only_disables_reasoning_after_bounded_repair_no_action() {
         let fixture = AgentFixture::new("unused legacy task");
         fixture.file_check("test -f never-created.txt", "never-created.txt");
@@ -5305,7 +5190,7 @@ mod tests {
         assert!(trace.contains("\"kind\":\"agent.validation.repair_action_only_started\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_assembles_required_selected_and_excluded_initial_context() {
         let fixture = AgentFixture::new("Create a release note with the required format.");
         fixture
@@ -5400,7 +5285,7 @@ mod tests {
         assert!(trace.contains("\"inclusion_reason\":\"authoritative_initial_context_packet\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_task_only_initial_context_makes_no_advisory_call() {
         let fixture = AgentFixture::new("Produce the requested outcome.");
         let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Content(
@@ -5428,7 +5313,7 @@ mod tests {
         assert!(!trace.contains("\"kind\":\"semantic_advisory.requested\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_rejects_done_until_current_acceptance_coverage_is_submitted() {
         let task = "Create artifact.txt and validate its exact output.";
         let fixture = AgentFixture::new(task);
@@ -5505,7 +5390,7 @@ mod tests {
         assert!(trace.contains("\"coverage_complete\":true"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fixture_required_only_catalog_skips_advisory_and_excludes_content() {
         let fixture = AgentFixture::new("Produce the requested outcome.");
         fixture
@@ -5561,7 +5446,7 @@ mod tests {
         assert!(trace.contains("\"kind\":\"initial_context.advisory.skipped\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stash_entry_existing_stash_is_delivered_and_does_not_reject_done() {
         let fixture = AgentFixture::new("Finish without changing existing stashes.");
         fixture.git_repository();
@@ -5586,7 +5471,7 @@ mod tests {
         assert!(trace.contains("agent.git_stash.exit"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stash_created_by_agent_tool_rejects_done_and_survives_fail() {
         let fixture = AgentFixture::new("Exercise a stash without discarding it.");
         fixture.git_repository();
@@ -5624,7 +5509,7 @@ mod tests {
         }));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stash_rejection_at_last_turn_never_reports_done() {
         let fixture = AgentFixture::new("Exercise completion at the budget boundary.");
         fixture.git_repository();
@@ -5656,7 +5541,7 @@ mod tests {
         assert!(!trace.contains("\"final_summary\":\"DONE\""));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn removing_an_entry_stash_rejects_done_without_restoring_it() {
         let fixture = AgentFixture::new("Detect removal of work that predates entry.");
         fixture.git_repository();
@@ -6271,16 +6156,6 @@ mod tests {
         }
     }
 
-    /// Stream with no credentials to redact, so the trace never reads the
-    /// environment for them.
-    async fn stream_in_memory<G: LlmGateway + ?Sized>(
-        request: StreamResponseRequest<'_, G>,
-    ) -> Result<StreamResponseResult> {
-        crate::recovery::TEST_CREDENTIALS
-            .scope(Vec::new(), stream_response(request))
-            .await
-    }
-
     /// The events every stream records before its first chunk.
     const CALL_OPENING: [&str; 5] = [
         "agent.stream.started",
@@ -6826,7 +6701,7 @@ mod tests {
         crate::contract::resolve_contract(source, budgets)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn invalid_explicit_contract_errors_before_any_gateway_effect() {
         let invalid_json =
             include_str!("../fixtures/contracts/invalid/duplicate_probe_id.json").to_owned();
