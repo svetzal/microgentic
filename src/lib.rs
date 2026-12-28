@@ -47,6 +47,7 @@ mod outcome_test_io;
     microgentic_termination_test_build,
     unix
 ))]
+#[path = "../tests/support/termination_test_provider.rs"]
 mod termination_test_provider;
 
 #[cfg(all(
@@ -54,6 +55,7 @@ mod termination_test_provider;
     microgentic_termination_test_build,
     unix
 ))]
+#[path = "../tests/support/tui_test_provider.rs"]
 mod tui_test_provider;
 
 #[cfg(test)]

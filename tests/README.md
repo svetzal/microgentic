@@ -278,11 +278,12 @@ retains the same checks. No new dependency or Tokio feature is needed.
 
 ### I/O checker findings and reachability
 
-The Guidelines `use-purpose-specific-test-layers.py` check at
-`265cd013f3bded977157ee91e532711f1d42f152` reported 18 calls before the timeout
-helper move and 14 afterward. The table records all 18 expressions. The
-timeout rows give their former locations and their locations in the ignored
-helper.
+The Guidelines `use-purpose-specific-test-layers` check reports no outside call
+in the tests under `src`. The helpers that only the ignored suites run are in
+`tests/support/`. The library compiles the two scripted gateways from there, so
+that the spawned executable can use them. The regular build runs only their
+in-memory tests. The table lists each outside call in these helpers, and the one
+request value that the recovery tests build and never send.
 
 The executable overrides require Unix, `termination-test-provider` and the
 `microgentic_termination_test_build` cfg. `build.rs` emits that cfg only when
@@ -315,32 +316,26 @@ workers. The environment keys select prepared fixture directories.
   in-memory project. The URL is fixture data. This path creates no client,
   opens no connection and sends no request.
 
-| Location | Reported source expression and effect |
+| Location | Source expression and effect |
 | --- | --- |
-| `src/termination_test_provider.rs:24` | `std::fs::read_to_string(root.join("command"))` reads the ignored termination fixture's command. |
-| `src/termination_test_provider.rs:25` | `OpenOptions::new().read(true).write(true).open(root.join("control"))` opens the termination control FIFO. |
-| `src/termination_test_provider.rs:29` | `OpenOptions::new().write(true).open(root.join("events"))` opens the termination event FIFO. |
-| `src/termination_test_provider.rs:37` | `FifoReceiver::from_owned_fd(control.into())` wraps the already-open termination control FIFO. |
-| `src/termination_test_provider.rs:38` | `FifoSender::from_owned_fd(events.into())` wraps the already-open termination event FIFO. |
-| `src/tui_test_provider.rs:31` | `std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("metadata.jsonl"))` opens the context lookup log. |
-| `src/tui_test_provider.rs:37` | `std::fs::read(self.0.join("metadata.json"))` reads the context lookup reply. |
-| `src/tui_test_provider.rs:57` | `std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("summary_requests.jsonl"))` opens the intent summary request log. |
-| `src/tui_test_provider.rs:64` | `std::fs::read(self.0.join("metadata.json"))` reads the scripted intent summary. |
-| `src/tui_test_provider.rs:123` | `std::process::Command::new("mkfifo").arg(&reply).status()` creates the stream reply FIFO. |
-| `src/tui_test_provider.rs:130` | `std::fs::OpenOptions::new().read(true).write(true).open(&reply)` opens the stream reply FIFO. |
-| `src/tui_test_provider.rs:136` | `std::fs::OpenOptions::new().write(true).open(root.join("requests"))` opens the stream request FIFO. |
-| `src/tui_test_provider.rs:146` | `FifoReceiver::from_owned_fd(reader.into())` wraps the already-open stream reply FIFO. |
-| `src/tools.rs:3643` → `tests/support/descendant_timeout.rs:14` | `tempfile::tempdir()` creates the workspace for each opt-in timeout path. |
-| `src/tools.rs:3646` → `tests/support/descendant_timeout.rs:17` | `std::process::Command::new("mkfifo").arg(temp.path().join(name)).status()` creates its two FIFOs. |
-| `src/tools.rs:3653` → `tests/support/descendant_timeout.rs:24` | `std::fs::OpenOptions::new().read(true).write(true).open(temp.path().join("control"))` opens the timeout control FIFO. |
-| `src/tools.rs:3662` → `tests/support/descendant_timeout.rs:33` | `std::fs::File::open(events)` opens the FIFO that reports descendant readiness and EOF. |
-| `src/recovery_test_io.rs:161` | `reqwest::Request::new(reqwest::Method::POST, "http://unused.invalid/completion".parse().unwrap())` creates the value for the in-memory wire observer. |
-
-The remaining 14 findings call for a bounded Guidelines check amendment.
-Recognize the two executable adapters' feature, debug-profile and ignored-suite
-reachability, classify their FIFO descriptors as local pipes, and distinguish
-the request value constructor from HTTP dispatch. Keep checking actual effects
-reachable from build tests.
+| `tests/support/termination_test_provider.rs:24` | `std::fs::read_to_string(root.join("command"))` reads the ignored termination fixture's command. |
+| `tests/support/termination_test_provider.rs:25` | `OpenOptions::new().read(true).write(true).open(root.join("control"))` opens the termination control FIFO. |
+| `tests/support/termination_test_provider.rs:29` | `OpenOptions::new().write(true).open(root.join("events"))` opens the termination event FIFO. |
+| `tests/support/termination_test_provider.rs:37` | `FifoReceiver::from_owned_fd(control.into())` wraps the already-open termination control FIFO. |
+| `tests/support/termination_test_provider.rs:38` | `FifoSender::from_owned_fd(events.into())` wraps the already-open termination event FIFO. |
+| `tests/support/tui_test_provider.rs:31` | `std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("metadata.jsonl"))` opens the context lookup log. |
+| `tests/support/tui_test_provider.rs:37` | `std::fs::read(self.0.join("metadata.json"))` reads the context lookup reply. |
+| `tests/support/tui_test_provider.rs:57` | `std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("summary_requests.jsonl"))` opens the intent summary request log. |
+| `tests/support/tui_test_provider.rs:64` | `std::fs::read(self.0.join("metadata.json"))` reads the scripted intent summary. |
+| `tests/support/tui_test_provider.rs:123` | `std::process::Command::new("mkfifo").arg(&reply).status()` creates the stream reply FIFO. |
+| `tests/support/tui_test_provider.rs:130` | `std::fs::OpenOptions::new().read(true).write(true).open(&reply)` opens the stream reply FIFO. |
+| `tests/support/tui_test_provider.rs:136` | `std::fs::OpenOptions::new().write(true).open(root.join("requests"))` opens the stream request FIFO. |
+| `tests/support/tui_test_provider.rs:146` | `FifoReceiver::from_owned_fd(reader.into())` wraps the already-open stream reply FIFO. |
+| `tests/support/descendant_timeout.rs:14` | `tempfile::tempdir()` creates the workspace for each opt-in timeout path. |
+| `tests/support/descendant_timeout.rs:17` | `std::process::Command::new("mkfifo").arg(temp.path().join(name)).status()` creates its two FIFOs. |
+| `tests/support/descendant_timeout.rs:24` | `std::fs::OpenOptions::new().read(true).write(true).open(temp.path().join("control"))` opens the timeout control FIFO. |
+| `tests/support/descendant_timeout.rs:33` | `std::fs::File::open(events)` opens the FIFO that reports descendant readiness and EOF. |
+| `src/recovery_test_io.rs:174` | `reqwest::Request::new(reqwest::Method::POST, "http://unused.invalid/completion".parse().unwrap())` creates the value for the in-memory wire observer. |
 
 ## Recovery prerequisite characterization
 
@@ -748,7 +743,7 @@ so these tests need no simulated time. The CI job timeout remains the outer
 watchdog for a broken handshake; the tests themselves have no elapsed-time
 success or failure criterion.
 
-`src/termination_test_provider.rs` supplies a cancellation-aware `LlmGateway`
+`tests/support/termination_test_provider.rs` supplies a cancellation-aware `LlmGateway`
 inside the spawned process. It reads a command script and uses named pipes for
 coordination. It substitutes the model boundary after signal registration;
 the existing `cfg(test)` dispatcher driver would bypass that registration.
@@ -811,7 +806,7 @@ cargo test --locked --all-features --test tui tui_ends_when_its_terminal_hangs_u
 ```
 
 `tests/tui.rs` keeps the journeys that need the real terminal or a real
-worker process, as integration tests. It still uses `src/tui_test_provider.rs`
+worker process, as integration tests. It still uses `tests/support/tui_test_provider.rs`
 inside the worker process (activated by `MICROGENTIC_TUI_SCRIPT`), for streams,
 context-window lookups and session summaries. The TUI's model listing no
 longer consults it: in-process tests give the session a finished listing.
