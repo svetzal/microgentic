@@ -36,8 +36,12 @@ The wall clock is the `Clock` trait. `memory::SteppingClock` gives a fixed time,
 or a new time at each reading where one workspace needs different file names.
 Durations and timeouts use Tokio's clock, which tests pause and advance.
 
-The recovery caller tests still construct a `reqwest` client, which loads the
-system's CA certificates. They send no request.
+The recovery caller tests exercise the `agent::run_agent` path through an
+injected worker gateway. The gateway scripts failures built in memory with
+Mojentic's `Failure::new` and `Failure::with_cause`. For wire events,
+`reqwest::Request::new` creates a request value whose body the in-memory wire
+observer consumes. This path performs no client construction, certificate
+loading or network I/O.
 
 ## Trace recording
 
@@ -145,8 +149,12 @@ At the public `run_agent` boundary, changing the inner
 fail at `lost output limit diagnosis` (exit 101). Restoring the typed cause
 passed (exit 0). The two providers, two stream shapes, no-retry assertion and
 unfinished-tool marker checks use the injected gateway and memory project.
-The consumer revision and gate results are in [the gate record](../.hone-gates.json),
-alongside the earlier verification for `9863f0a`.
+The landed consumer commit is `06097bf81aaec11b2c257a98e16dbd4cf1d74dba`.
+Its binary source diff against `c68af41ba3f04cf286fbce28b0bd5902cf746e7c`,
+excluding `.hone-gates.json`, matches the recorded SHA-256
+`89bbe55dc13e60a6b95dd43f87753e00b7c76ce2824fc10b7549015308a491fc`.
+[The gate record](../.hone-gates.json) retains the consumer results and the
+earlier verification for `9863f0a`.
 
 The following inventory characterizes every `CASES` entry, including expansion
 of `CREDENTIAL_REGRESSIONS`, `BOUNDARY_CREDENTIALS` and `BOUNDARY_CONTROLS`.
