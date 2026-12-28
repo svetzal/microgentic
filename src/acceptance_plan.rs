@@ -5,12 +5,12 @@
 //! verbatim provenance. The resulting plan is measurement only: it has no
 //! authority to mutate runtime state or accept worker completion.
 
-use crate::project_io::RunIo;
-use crate::semantic_advisory::{
-    SemanticAdvisoryKind, SemanticAdvisoryRequest, request_semantic_advisory,
+use crate::acceptance_proposal::{
+    MAX_PROPOSAL_ATTEMPTS, ProposalStage, run_proposal_stage, valid_id,
 };
-use crate::trace::TraceRecorder;
-use anyhow::{Result, anyhow, bail};
+use crate::project_io::RunIo;
+use crate::semantic_advisory::SemanticAdvisoryKind;
+use anyhow::{Result, anyhow};
 use mojentic::llm::LlmGateway;
 use mojentic::llm::gateways::OmlxGateway;
 use mojentic::llm::models::LlmMessage;
@@ -18,13 +18,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use tokio::time::Instant;
 
 pub const ACCEPTANCE_PLAN_SCHEMA_VERSION: &str = "acceptance_plan.v1";
 pub const DEFAULT_MAX_PLAN_ITEMS: usize = 16;
 pub const DEFAULT_MAX_PLAN_INPUT_CHARS: usize = 16_000;
 pub const DEFAULT_MAX_PLAN_OUTPUT_TOKENS: usize = 2_048;
-pub const DEFAULT_MAX_PLAN_ATTEMPTS: usize = 3;
+pub const DEFAULT_MAX_PLAN_ATTEMPTS: usize = MAX_PROPOSAL_ATTEMPTS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,85 +130,73 @@ pub(crate) async fn plan_acceptance_in<G: LlmGateway + ?Sized>(
     max_items: usize,
     max_output_tokens: usize,
 ) -> Result<AcceptancePlanningSummary> {
-    let trace = TraceRecorder::create_in(io, trace_dir)?;
-    let transaction_started = Instant::now();
-    let mut messages = planning_messages(guidance, max_items);
-    let mut last_error = "no planning attempt completed".to_string();
+    let stage = PlanStage {
+        guidance,
+        max_items,
+    };
+    let accepted =
+        run_proposal_stage(io, gateway, &stage, model, trace_dir, max_output_tokens).await?;
+    Ok(AcceptancePlanningSummary {
+        model: model.to_string(),
+        trace_file: accepted.trace_file,
+        duration_ms: accepted.duration_ms,
+        max_output_tokens,
+        attempts: accepted.attempts,
+        plan: accepted.proposal,
+        policy: accepted.policy,
+    })
+}
 
-    for attempt in 1..=DEFAULT_MAX_PLAN_ATTEMPTS {
-        let response = request_semantic_advisory(
-            gateway,
-            SemanticAdvisoryRequest {
-                advisory_kind: SemanticAdvisoryKind::AcceptancePlanning,
-                model,
-                messages: &messages,
-                response_schema: planning_schema(max_items),
-                max_input_chars: DEFAULT_MAX_PLAN_INPUT_CHARS,
-                max_output_tokens,
-                temperature: 0.2,
-                capture_reasoning: true,
-            },
-            &trace,
-        )
-        .await;
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                last_error = error.to_string();
-                trace_plan_attempt(&trace, attempt, "advisory_failed", Some(&last_error))?;
-                continue;
-            }
-        };
-        let raw_proposal = response.raw_proposal;
-        let shape_violations = proposal_shape_violations(&raw_proposal, max_items);
-        if !shape_violations.is_empty() {
-            last_error = serde_json::to_string(&shape_violations)?;
-            trace_plan_attempt(&trace, attempt, "decode_failed", Some(&last_error))?;
-            messages = repair_messages(guidance, max_items, &raw_proposal, &last_error)?;
-            continue;
-        }
-        let plan = match serde_json::from_value::<AcceptancePlan>(raw_proposal.clone()) {
-            Ok(plan) => plan,
-            Err(error) => {
-                last_error = format!("decoding acceptance planning proposal: {error}");
-                trace_plan_attempt(&trace, attempt, "decode_failed", Some(&last_error))?;
-                messages = repair_messages(guidance, max_items, &raw_proposal, &last_error)?;
-                continue;
-            }
-        };
-        let policy = evaluate_plan(guidance, &plan, max_items);
-        trace.event(
-            crate::runtime_events::ACCEPTANCE_PLAN_POLICY_EVALUATED,
-            json!({
-                "schema_version": ACCEPTANCE_PLAN_SCHEMA_VERSION,
-                "attempt": attempt,
-                "plan": &plan,
-                "policy": &policy,
-                "authority": "measurement_only",
-            }),
-        )?;
-        if policy.accepted {
-            trace_plan_attempt(&trace, attempt, "accepted", None)?;
-            return Ok(AcceptancePlanningSummary {
-                model: model.to_string(),
-                trace_file: trace.path().to_path_buf(),
-                duration_ms: transaction_started.elapsed().as_millis(),
-                max_output_tokens,
-                attempts: attempt,
-                plan,
-                policy,
-            });
-        }
+/// Decomposes task guidance into at most `max_items` atomic requirements.
+struct PlanStage<'a> {
+    guidance: &'a str,
+    max_items: usize,
+}
 
-        last_error = serde_json::to_string(&policy.violations)?;
-        trace_plan_attempt(&trace, attempt, "policy_rejected", Some(&last_error))?;
-        messages = repair_messages(guidance, max_items, &raw_proposal, &last_error)?;
+impl ProposalStage for PlanStage<'_> {
+    type Proposal = AcceptancePlan;
+    type Policy = AcceptancePlanPolicyOutcome;
+
+    const ADVISORY_KIND: SemanticAdvisoryKind = SemanticAdvisoryKind::AcceptancePlanning;
+    const SCHEMA_VERSION: &'static str = ACCEPTANCE_PLAN_SCHEMA_VERSION;
+    const MAX_INPUT_CHARS: usize = DEFAULT_MAX_PLAN_INPUT_CHARS;
+    const ATTEMPT_FINISHED_EVENT: &'static str =
+        crate::runtime_events::ACCEPTANCE_PLAN_ATTEMPT_FINISHED;
+    const POLICY_EVALUATED_EVENT: &'static str =
+        crate::runtime_events::ACCEPTANCE_PLAN_POLICY_EVALUATED;
+    const STAGE_LABEL: &'static str = "acceptance planning";
+    const PROPOSAL_LABEL: &'static str = "acceptance planning proposal";
+
+    fn response_schema(&self) -> Value {
+        planning_schema(self.max_items)
     }
 
-    bail!(
-        "acceptance planning exhausted {} attempts: {last_error}",
-        DEFAULT_MAX_PLAN_ATTEMPTS
-    )
+    fn initial_messages(&self) -> Result<Vec<LlmMessage>> {
+        Ok(planning_messages(self.guidance, self.max_items))
+    }
+
+    fn repair_messages(&self, previous: &Value, feedback: &str) -> Result<Vec<LlmMessage>> {
+        repair_messages(self.guidance, self.max_items, previous, feedback)
+    }
+
+    fn shape_violations(&self, proposal: &Value) -> Vec<String> {
+        proposal_shape_violations(proposal, self.max_items)
+    }
+
+    fn evaluate(&self, proposal: &Self::Proposal) -> Self::Policy {
+        evaluate_plan(self.guidance, proposal, self.max_items)
+    }
+
+    fn rejection(policy: &Self::Policy) -> Result<Option<String>> {
+        if policy.accepted {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_string(&policy.violations)?))
+    }
+
+    fn policy_subject(&self, proposal: &Self::Proposal) -> Vec<(&'static str, Value)> {
+        vec![("plan", json!(proposal))]
+    }
 }
 
 fn proposal_shape_violations(proposal: &Value, max_items: usize) -> Vec<String> {
@@ -289,23 +276,6 @@ fn proposal_shape_violations(proposal: &Value, max_items: usize) -> Vec<String> 
         }
     }
     violations
-}
-
-fn trace_plan_attempt(
-    trace: &TraceRecorder,
-    attempt: usize,
-    outcome: &str,
-    error: Option<&str>,
-) -> Result<()> {
-    trace.event(
-        crate::runtime_events::ACCEPTANCE_PLAN_ATTEMPT_FINISHED,
-        json!({
-            "attempt": attempt,
-            "maximum_attempts": DEFAULT_MAX_PLAN_ATTEMPTS,
-            "outcome": outcome,
-            "error": error,
-        }),
-    )
 }
 
 fn repair_messages(
@@ -391,13 +361,6 @@ pub fn evaluate_plan(
         item_count: plan.items.len(),
         violations,
     }
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() <= 100
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 fn planning_messages(guidance: &str, max_items: usize) -> Vec<LlmMessage> {
@@ -569,6 +532,57 @@ mod tests {
         }
     }
 
+    /// The payloads of every `kind` event in the project's only trace file.
+    fn traced(project: &MemoryProject, kind: &str) -> Vec<Value> {
+        let files = project.read_dir(project.path()).unwrap();
+        assert_eq!(files.len(), 1, "one transaction writes one trace");
+        project
+            .read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["kind"] == kind)
+            .map(|event| event["payload"].clone())
+            .collect()
+    }
+
+    fn finished(attempt: usize, outcome: &str, error: Option<&str>) -> Value {
+        json!({
+            "attempt": attempt,
+            "maximum_attempts": 3,
+            "outcome": outcome,
+            "error": error,
+        })
+    }
+
+    const GUIDANCE: &str = "Preserve the requested output.";
+    const UNTRACEABLE: &str =
+        r#"[{"kind":"source_excerpt_not_in_guidance","id":"preserve_output"}]"#;
+
+    /// A well-shaped plan that policy rejects with [`UNTRACEABLE`].
+    fn untraceable_plan() -> AcceptancePlan {
+        let mut plan = accepted_plan();
+        plan.items[0].source_excerpt = "This text was not supplied".into();
+        plan
+    }
+
+    async fn plan_in(
+        project: &MemoryProject,
+        gateway: &ProposalGateway,
+        guidance: &str,
+    ) -> Result<AcceptancePlanningSummary> {
+        plan_acceptance_in(
+            &project.run_io(),
+            gateway,
+            "small-model",
+            guidance,
+            project.path(),
+            4,
+            64,
+        )
+        .await
+    }
+
     #[test]
     fn accepts_bounded_plan_with_verbatim_provenance() {
         let plan = accepted_plan();
@@ -708,5 +722,120 @@ mod tests {
         let events = project.read_to_string(summary.trace_file).unwrap();
         assert!(events.contains("\"outcome\":\"decode_failed\""));
         assert!(events.contains("\"outcome\":\"accepted\""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn planning_repairs_shape_then_policy_and_traces_each_attempt() {
+        let project = MemoryProject::new();
+        let gateway = ProposalGateway::new(vec![
+            json!([]),
+            json!(untraceable_plan()),
+            json!(accepted_plan()),
+        ]);
+
+        let summary = plan_in(&project, &gateway, GUIDANCE).await.unwrap();
+
+        assert_eq!(summary.attempts, 3);
+        assert_eq!(summary.duration_ms, 111);
+        assert_eq!(summary.plan, accepted_plan());
+        assert_eq!(
+            traced(&project, "acceptance_plan.attempt_finished"),
+            [
+                finished(
+                    1,
+                    "decode_failed",
+                    Some(r#"["root must be a JSON object"]"#)
+                ),
+                finished(2, "policy_rejected", Some(UNTRACEABLE)),
+                finished(3, "accepted", None),
+            ]
+        );
+        assert_eq!(
+            traced(&project, "acceptance_plan.policy_evaluated"),
+            [
+                json!({
+                    "schema_version": "acceptance_plan.v1",
+                    "attempt": 2,
+                    "plan": untraceable_plan(),
+                    "policy": {
+                        "accepted": false,
+                        "item_count": 1,
+                        "violations": [{
+                            "kind": "source_excerpt_not_in_guidance",
+                            "id": "preserve_output",
+                        }],
+                    },
+                    "authority": "measurement_only",
+                }),
+                json!({
+                    "schema_version": "acceptance_plan.v1",
+                    "attempt": 3,
+                    "plan": accepted_plan(),
+                    "policy": { "accepted": true, "item_count": 1, "violations": [] },
+                    "authority": "measurement_only",
+                }),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn planning_stops_after_three_policy_rejections() {
+        let project = MemoryProject::new();
+        let gateway = ProposalGateway::new(vec![json!(untraceable_plan()); 3]);
+
+        let error = plan_in(&project, &gateway, GUIDANCE).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("acceptance planning exhausted 3 attempts: {UNTRACEABLE}")
+        );
+        assert_eq!(*gateway.calls.lock().unwrap(), 3);
+        assert_eq!(
+            traced(&project, "acceptance_plan.attempt_finished"),
+            [1, 2, 3].map(|attempt| finished(attempt, "policy_rejected", Some(UNTRACEABLE)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_guidance_exhausts_planning_without_a_model_call() {
+        let project = MemoryProject::new();
+        let gateway = ProposalGateway::new(Vec::new());
+
+        let error = plan_in(&project, &gateway, &"x".repeat(16_001))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        let cause = error
+            .strip_prefix("acceptance planning exhausted 3 attempts: ")
+            .expect("the exhausted error names the stage and its limit");
+        assert!(cause.starts_with("semantic advisory request is "));
+        assert!(cause.ends_with(" chars, exceeding max_input_chars 16000"));
+        assert_eq!(*gateway.calls.lock().unwrap(), 0);
+        assert_eq!(
+            traced(&project, "acceptance_plan.attempt_finished"),
+            [1, 2, 3].map(|attempt| finished(attempt, "advisory_failed", Some(cause)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_null_proposal_cannot_be_repaired() {
+        let project = MemoryProject::new();
+        let gateway = ProposalGateway::new(vec![Value::Null]);
+
+        let error = plan_in(&project, &gateway, GUIDANCE).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "planning repair requires a previous proposal"
+        );
+        assert_eq!(
+            traced(&project, "acceptance_plan.attempt_finished"),
+            [finished(
+                1,
+                "decode_failed",
+                Some(r#"["root must be a JSON object"]"#)
+            )]
+        );
     }
 }

@@ -82,6 +82,7 @@ const EFFECT_FREE_SOURCES: &[(&str, &str)] = sources![
 /// [`TOOLS_SOURCES`].
 const CORE_SOURCES: &[(&str, &str)] = sources![
     "src/acceptance_plan.rs",
+    "src/acceptance_proposal.rs",
     "src/project_io.rs",
     "src/contract.rs",
     "src/cli.rs",
@@ -300,6 +301,7 @@ fn resolved_run_orchestration_never_reselects_a_default_or_coding_profile() {
 const INJECTED_SOURCES: &[(&str, &str)] = sources![
     "src/acceptance_interactions.rs",
     "src/acceptance_plan.rs",
+    "src/acceptance_proposal.rs",
     "src/cli.rs",
     "src/cli/inspection_commands.rs",
     "src/cli/planning_commands.rs",

@@ -4,12 +4,10 @@
 //! combined risk scenarios, and deterministic policy validates identity,
 //! linkage, and structure. Results remain measurement only.
 
-use crate::acceptance_plan::{AcceptancePlan, DEFAULT_MAX_PLAN_ATTEMPTS, evaluate_plan};
+use crate::acceptance_plan::{AcceptancePlan, evaluate_plan};
+use crate::acceptance_proposal::{ProposalStage, run_proposal_stage, valid_id};
 use crate::project_io::RunIo;
-use crate::semantic_advisory::{
-    SemanticAdvisoryKind, SemanticAdvisoryRequest, request_semantic_advisory,
-};
-use crate::trace::TraceRecorder;
+use crate::semantic_advisory::SemanticAdvisoryKind;
 use anyhow::{Result, anyhow, bail};
 use mojentic::llm::LlmGateway;
 use mojentic::llm::gateways::OmlxGateway;
@@ -18,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use tokio::time::Instant;
 
 pub const ACCEPTANCE_INTERACTIONS_SCHEMA_VERSION: &str = "acceptance_interactions.v1";
 pub const DEFAULT_MAX_INTERACTION_SCENARIOS: usize = 12;
@@ -217,87 +214,81 @@ pub(crate) async fn plan_interactions_in<G: LlmGateway + ?Sized>(
         );
     }
 
-    let trace = TraceRecorder::create_in(io, trace_dir)?;
-    let transaction_started = Instant::now();
-    let mut messages = interaction_messages(guidance, plan, max_scenarios)?;
-    let mut last_error = "no interaction-planning attempt completed".to_string();
+    let stage = InteractionStage {
+        guidance,
+        plan,
+        max_scenarios,
+    };
+    let accepted =
+        run_proposal_stage(io, gateway, &stage, model, trace_dir, max_output_tokens).await?;
+    Ok(AcceptanceInteractionPlanningSummary {
+        model: model.to_string(),
+        trace_file: accepted.trace_file,
+        duration_ms: accepted.duration_ms,
+        max_output_tokens,
+        attempts: accepted.attempts,
+        interactions: accepted.proposal,
+        policy: accepted.policy,
+    })
+}
 
-    for attempt in 1..=DEFAULT_MAX_PLAN_ATTEMPTS {
-        let response = request_semantic_advisory(
-            gateway,
-            SemanticAdvisoryRequest {
-                advisory_kind: SemanticAdvisoryKind::AcceptanceInteractionPlanning,
-                model,
-                messages: &messages,
-                response_schema: interaction_schema(max_scenarios, plan.items.len()),
-                max_input_chars: DEFAULT_MAX_INTERACTION_INPUT_CHARS,
-                max_output_tokens,
-                temperature: 0.2,
-                capture_reasoning: true,
-            },
-            &trace,
-        )
-        .await;
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                last_error = error.to_string();
-                trace_attempt(&trace, attempt, "advisory_failed", Some(&last_error))?;
-                continue;
-            }
-        };
-        let raw_proposal = response.raw_proposal;
-        let shape_violations = shape_violations(&raw_proposal, max_scenarios);
-        if !shape_violations.is_empty() {
-            last_error = serde_json::to_string(&shape_violations)?;
-            trace_attempt(&trace, attempt, "decode_failed", Some(&last_error))?;
-            messages = repair_messages(guidance, plan, max_scenarios, &raw_proposal, &last_error)?;
-            continue;
-        }
-        let interactions =
-            match serde_json::from_value::<AcceptanceInteractions>(raw_proposal.clone()) {
-                Ok(interactions) => interactions,
-                Err(error) => {
-                    last_error = format!("decoding interaction proposal: {error}");
-                    trace_attempt(&trace, attempt, "decode_failed", Some(&last_error))?;
-                    messages =
-                        repair_messages(guidance, plan, max_scenarios, &raw_proposal, &last_error)?;
-                    continue;
-                }
-            };
-        let policy = evaluate_interactions(plan, &interactions, max_scenarios);
-        trace.event(
-            crate::runtime_events::ACCEPTANCE_INTERACTIONS_POLICY_EVALUATED,
-            json!({
-                "schema_version": ACCEPTANCE_INTERACTIONS_SCHEMA_VERSION,
-                "attempt": attempt,
-                "interactions": &interactions,
-                "policy": &policy,
-                "authority": "measurement_only",
-            }),
-        )?;
-        if policy.accepted {
-            trace_attempt(&trace, attempt, "accepted", None)?;
-            return Ok(AcceptanceInteractionPlanningSummary {
-                model: model.to_string(),
-                trace_file: trace.path().to_path_buf(),
-                duration_ms: transaction_started.elapsed().as_millis(),
-                max_output_tokens,
-                attempts: attempt,
-                interactions,
-                policy,
-            });
-        }
+/// Proposes at most `max_scenarios` combined risks over a validated plan.
+struct InteractionStage<'a> {
+    guidance: &'a str,
+    plan: &'a AcceptancePlan,
+    max_scenarios: usize,
+}
 
-        last_error = serde_json::to_string(&policy.violations)?;
-        trace_attempt(&trace, attempt, "policy_rejected", Some(&last_error))?;
-        messages = repair_messages(guidance, plan, max_scenarios, &raw_proposal, &last_error)?;
+impl ProposalStage for InteractionStage<'_> {
+    type Proposal = AcceptanceInteractions;
+    type Policy = AcceptanceInteractionPolicyOutcome;
+
+    const ADVISORY_KIND: SemanticAdvisoryKind = SemanticAdvisoryKind::AcceptanceInteractionPlanning;
+    const SCHEMA_VERSION: &'static str = ACCEPTANCE_INTERACTIONS_SCHEMA_VERSION;
+    const MAX_INPUT_CHARS: usize = DEFAULT_MAX_INTERACTION_INPUT_CHARS;
+    const ATTEMPT_FINISHED_EVENT: &'static str =
+        crate::runtime_events::ACCEPTANCE_INTERACTIONS_ATTEMPT_FINISHED;
+    const POLICY_EVALUATED_EVENT: &'static str =
+        crate::runtime_events::ACCEPTANCE_INTERACTIONS_POLICY_EVALUATED;
+    const STAGE_LABEL: &'static str = "interaction planning";
+    const PROPOSAL_LABEL: &'static str = "interaction proposal";
+
+    fn response_schema(&self) -> Value {
+        interaction_schema(self.max_scenarios, self.plan.items.len())
     }
 
-    bail!(
-        "interaction planning exhausted {} attempts: {last_error}",
-        DEFAULT_MAX_PLAN_ATTEMPTS
-    )
+    fn initial_messages(&self) -> Result<Vec<LlmMessage>> {
+        interaction_messages(self.guidance, self.plan, self.max_scenarios)
+    }
+
+    fn repair_messages(&self, previous: &Value, feedback: &str) -> Result<Vec<LlmMessage>> {
+        repair_messages(
+            self.guidance,
+            self.plan,
+            self.max_scenarios,
+            previous,
+            feedback,
+        )
+    }
+
+    fn shape_violations(&self, proposal: &Value) -> Vec<String> {
+        shape_violations(proposal, self.max_scenarios)
+    }
+
+    fn evaluate(&self, proposal: &Self::Proposal) -> Self::Policy {
+        evaluate_interactions(self.plan, proposal, self.max_scenarios)
+    }
+
+    fn rejection(policy: &Self::Policy) -> Result<Option<String>> {
+        if policy.accepted {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_string(&policy.violations)?))
+    }
+
+    fn policy_subject(&self, proposal: &Self::Proposal) -> Vec<(&'static str, Value)> {
+        vec![("interactions", json!(proposal))]
+    }
 }
 
 pub async fn author_interaction_evidence(
@@ -356,94 +347,78 @@ pub(crate) async fn author_evidence_in<G: LlmGateway + ?Sized>(
     max_output_tokens: usize,
 ) -> Result<AcceptanceInteractionEvidenceSummary> {
     validate_candidate(guidance, plan, candidate)?;
-    let trace = TraceRecorder::create_in(io, trace_dir)?;
-    let transaction_started = Instant::now();
-    let mut messages = evidence_messages(guidance, plan, candidate)?;
-    let mut last_error = "no evidence-authoring attempt completed".to_string();
+    let stage = EvidenceStage {
+        guidance,
+        plan,
+        candidate,
+    };
+    let accepted =
+        run_proposal_stage(io, gateway, &stage, model, trace_dir, max_output_tokens).await?;
+    Ok(AcceptanceInteractionEvidenceSummary {
+        model: model.to_string(),
+        trace_file: accepted.trace_file,
+        duration_ms: accepted.duration_ms,
+        max_output_tokens,
+        attempts: accepted.attempts,
+        evidence: accepted.proposal,
+        policy: accepted.policy,
+    })
+}
 
-    for attempt in 1..=DEFAULT_MAX_PLAN_ATTEMPTS {
-        let response = request_semantic_advisory(
-            gateway,
-            SemanticAdvisoryRequest {
-                advisory_kind: SemanticAdvisoryKind::AcceptanceInteractionEvidence,
-                model,
-                messages: &messages,
-                response_schema: evidence_schema(plan.items.len()),
-                max_input_chars: DEFAULT_MAX_INTERACTION_INPUT_CHARS,
-                max_output_tokens,
-                temperature: 0.2,
-                capture_reasoning: true,
-            },
-            &trace,
-        )
-        .await;
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                last_error = error.to_string();
-                trace_evidence_attempt(&trace, attempt, "advisory_failed", Some(&last_error))?;
-                continue;
-            }
-        };
-        let raw_proposal = response.raw_proposal;
-        let shape_violations = evidence_shape_violations(&raw_proposal);
-        if !shape_violations.is_empty() {
-            last_error = serde_json::to_string(&shape_violations)?;
-            trace_evidence_attempt(&trace, attempt, "decode_failed", Some(&last_error))?;
-            messages =
-                evidence_repair_messages(guidance, plan, candidate, &raw_proposal, &last_error)?;
-            continue;
-        }
-        let evidence =
-            match serde_json::from_value::<AcceptanceInteractionEvidence>(raw_proposal.clone()) {
-                Ok(evidence) => evidence,
-                Err(error) => {
-                    last_error = format!("decoding supplied-interaction evidence: {error}");
-                    trace_evidence_attempt(&trace, attempt, "decode_failed", Some(&last_error))?;
-                    messages = evidence_repair_messages(
-                        guidance,
-                        plan,
-                        candidate,
-                        &raw_proposal,
-                        &last_error,
-                    )?;
-                    continue;
-                }
-            };
-        let policy = evaluate_evidence(candidate, &evidence);
-        trace.event(
-            crate::runtime_events::ACCEPTANCE_INTERACTION_EVIDENCE_POLICY_EVALUATED,
-            json!({
-                "schema_version": ACCEPTANCE_INTERACTION_EVIDENCE_SCHEMA_VERSION,
-                "attempt": attempt,
-                "candidate": candidate,
-                "evidence": &evidence,
-                "policy": &policy,
-                "authority": "measurement_only",
-            }),
-        )?;
-        if policy.accepted {
-            trace_evidence_attempt(&trace, attempt, "accepted", None)?;
-            return Ok(AcceptanceInteractionEvidenceSummary {
-                model: model.to_string(),
-                trace_file: trace.path().to_path_buf(),
-                duration_ms: transaction_started.elapsed().as_millis(),
-                max_output_tokens,
-                attempts: attempt,
-                evidence,
-                policy,
-            });
-        }
+/// Authors one combined risk and probe for a validated candidate.
+struct EvidenceStage<'a> {
+    guidance: &'a str,
+    plan: &'a AcceptancePlan,
+    candidate: &'a AcceptanceInteractionCandidate,
+}
 
-        last_error = serde_json::to_string(&policy.violations)?;
-        trace_evidence_attempt(&trace, attempt, "policy_rejected", Some(&last_error))?;
-        messages = evidence_repair_messages(guidance, plan, candidate, &raw_proposal, &last_error)?;
+impl ProposalStage for EvidenceStage<'_> {
+    type Proposal = AcceptanceInteractionEvidence;
+    type Policy = AcceptanceInteractionEvidencePolicyOutcome;
+
+    const ADVISORY_KIND: SemanticAdvisoryKind = SemanticAdvisoryKind::AcceptanceInteractionEvidence;
+    const SCHEMA_VERSION: &'static str = ACCEPTANCE_INTERACTION_EVIDENCE_SCHEMA_VERSION;
+    const MAX_INPUT_CHARS: usize = DEFAULT_MAX_INTERACTION_INPUT_CHARS;
+    const ATTEMPT_FINISHED_EVENT: &'static str =
+        crate::runtime_events::ACCEPTANCE_INTERACTION_EVIDENCE_ATTEMPT_FINISHED;
+    const POLICY_EVALUATED_EVENT: &'static str =
+        crate::runtime_events::ACCEPTANCE_INTERACTION_EVIDENCE_POLICY_EVALUATED;
+    const STAGE_LABEL: &'static str = "interaction evidence";
+    const PROPOSAL_LABEL: &'static str = "supplied-interaction evidence";
+
+    fn response_schema(&self) -> Value {
+        evidence_schema(self.plan.items.len())
     }
 
-    bail!(
-        "interaction evidence exhausted {} attempts: {last_error}",
-        DEFAULT_MAX_PLAN_ATTEMPTS
-    )
+    fn initial_messages(&self) -> Result<Vec<LlmMessage>> {
+        evidence_messages(self.guidance, self.plan, self.candidate)
+    }
+
+    fn repair_messages(&self, previous: &Value, feedback: &str) -> Result<Vec<LlmMessage>> {
+        evidence_repair_messages(self.guidance, self.plan, self.candidate, previous, feedback)
+    }
+
+    fn shape_violations(&self, proposal: &Value) -> Vec<String> {
+        evidence_shape_violations(proposal)
+    }
+
+    fn evaluate(&self, proposal: &Self::Proposal) -> Self::Policy {
+        evaluate_evidence(self.candidate, proposal)
+    }
+
+    fn rejection(policy: &Self::Policy) -> Result<Option<String>> {
+        if policy.accepted {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_string(&policy.violations)?))
+    }
+
+    fn policy_subject(&self, proposal: &Self::Proposal) -> Vec<(&'static str, Value)> {
+        vec![
+            ("candidate", json!(self.candidate)),
+            ("evidence", json!(proposal)),
+        ]
+    }
 }
 
 pub fn evaluate_evidence(
@@ -902,47 +877,6 @@ fn interaction_schema(max_scenarios: usize, max_item_ids: usize) -> Value {
     })
 }
 
-fn trace_attempt(
-    trace: &TraceRecorder,
-    attempt: usize,
-    outcome: &str,
-    error: Option<&str>,
-) -> Result<()> {
-    trace.event(
-        crate::runtime_events::ACCEPTANCE_INTERACTIONS_ATTEMPT_FINISHED,
-        json!({
-            "attempt": attempt,
-            "maximum_attempts": DEFAULT_MAX_PLAN_ATTEMPTS,
-            "outcome": outcome,
-            "error": error,
-        }),
-    )
-}
-
-fn trace_evidence_attempt(
-    trace: &TraceRecorder,
-    attempt: usize,
-    outcome: &str,
-    error: Option<&str>,
-) -> Result<()> {
-    trace.event(
-        crate::runtime_events::ACCEPTANCE_INTERACTION_EVIDENCE_ATTEMPT_FINISHED,
-        json!({
-            "attempt": attempt,
-            "maximum_attempts": DEFAULT_MAX_PLAN_ATTEMPTS,
-            "outcome": outcome,
-            "error": error,
-        }),
-    )
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() <= 100
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,6 +1014,88 @@ mod tests {
         > {
             Box::pin(futures::stream::empty())
         }
+    }
+
+    /// The payloads of every `kind` event in the project's only trace file.
+    fn traced(project: &MemoryProject, kind: &str) -> Vec<Value> {
+        let files = project.read_dir(project.path()).unwrap();
+        assert_eq!(files.len(), 1, "one transaction writes one trace");
+        project
+            .read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["kind"] == kind)
+            .map(|event| event["payload"].clone())
+            .collect()
+    }
+
+    fn finished(attempt: usize, outcome: &str, error: Option<&str>) -> Value {
+        json!({
+            "attempt": attempt,
+            "maximum_attempts": 3,
+            "outcome": outcome,
+            "error": error,
+        })
+    }
+
+    const GUIDANCE: &str = "Limit active work. Cleanup interrupted work.";
+    const RISKLESS_SCENARIO: &str = r#"[{"kind":"empty_risk","id":"limit_cleanup"}]"#;
+    const RISKLESS_EVIDENCE: &str = r#"[{"kind":"empty_risk"}]"#;
+
+    /// Well-shaped interactions that policy rejects with [`RISKLESS_SCENARIO`].
+    fn riskless_interactions() -> AcceptanceInteractions {
+        let mut interactions = accepted_interactions();
+        interactions.scenarios[0].risk.clear();
+        interactions
+    }
+
+    /// Well-shaped evidence that policy rejects with [`RISKLESS_EVIDENCE`].
+    fn riskless_evidence() -> AcceptanceInteractionEvidence {
+        AcceptanceInteractionEvidence {
+            risk: String::new(),
+            ..accepted_evidence()
+        }
+    }
+
+    fn scripted(proposals: Vec<Value>) -> ProposalGateway {
+        ProposalGateway {
+            proposals: Mutex::new(proposals.into()),
+        }
+    }
+
+    async fn interactions_in(
+        project: &MemoryProject,
+        gateway: &ProposalGateway,
+    ) -> Result<AcceptanceInteractionPlanningSummary> {
+        plan_interactions_in(
+            &project.run_io(),
+            gateway,
+            "small-model",
+            GUIDANCE,
+            &plan(),
+            project.path(),
+            4,
+            64,
+        )
+        .await
+    }
+
+    async fn evidence_in(
+        project: &MemoryProject,
+        gateway: &ProposalGateway,
+    ) -> Result<AcceptanceInteractionEvidenceSummary> {
+        author_evidence_in(
+            &project.run_io(),
+            gateway,
+            "small-model",
+            GUIDANCE,
+            &plan(),
+            &candidate(),
+            project.path(),
+            64,
+        )
+        .await
     }
 
     #[test]
@@ -1222,5 +1238,137 @@ mod tests {
         assert!(events.contains("acceptance_interaction_evidence.policy_evaluated"));
         assert!(events.contains("\"authority\":\"measurement_only\""));
         assert!(events.contains("\"outcome\":\"decode_failed\""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interaction_planning_repairs_shape_then_policy_and_traces_each_attempt() {
+        let project = MemoryProject::new();
+        let gateway = scripted(vec![
+            json!([]),
+            json!(riskless_interactions()),
+            json!(accepted_interactions()),
+        ]);
+
+        let summary = interactions_in(&project, &gateway).await.unwrap();
+
+        assert_eq!(summary.attempts, 3);
+        assert_eq!(summary.duration_ms, 111);
+        assert_eq!(summary.interactions, accepted_interactions());
+        assert_eq!(
+            traced(&project, "acceptance_interactions.attempt_finished"),
+            [
+                finished(
+                    1,
+                    "decode_failed",
+                    Some(r#"["root must be a JSON object"]"#)
+                ),
+                finished(2, "policy_rejected", Some(RISKLESS_SCENARIO)),
+                finished(3, "accepted", None),
+            ]
+        );
+        assert_eq!(
+            traced(&project, "acceptance_interactions.policy_evaluated"),
+            [
+                json!({
+                    "schema_version": "acceptance_interactions.v1",
+                    "attempt": 2,
+                    "interactions": riskless_interactions(),
+                    "policy": { "accepted": false, "scenario_count": 1, "violations": [{ "kind": "empty_risk", "id": "limit_cleanup" }] },
+                    "authority": "measurement_only",
+                }),
+                json!({
+                    "schema_version": "acceptance_interactions.v1",
+                    "attempt": 3,
+                    "interactions": accepted_interactions(),
+                    "policy": { "accepted": true, "scenario_count": 1, "violations": [] },
+                    "authority": "measurement_only",
+                }),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interaction_planning_stops_after_three_policy_rejections() {
+        let project = MemoryProject::new();
+        let gateway = scripted(vec![json!(riskless_interactions()); 3]);
+
+        let error = interactions_in(&project, &gateway).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("interaction planning exhausted 3 attempts: {RISKLESS_SCENARIO}")
+        );
+        assert!(gateway.proposals.lock().unwrap().is_empty());
+        assert_eq!(
+            traced(&project, "acceptance_interactions.attempt_finished"),
+            [1, 2, 3].map(|attempt| finished(attempt, "policy_rejected", Some(RISKLESS_SCENARIO)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evidence_authoring_repairs_shape_then_policy_and_traces_each_attempt() {
+        let project = MemoryProject::new();
+        let gateway = scripted(vec![
+            json!([]),
+            json!(riskless_evidence()),
+            json!(accepted_evidence()),
+        ]);
+
+        let summary = evidence_in(&project, &gateway).await.unwrap();
+
+        assert_eq!(summary.attempts, 3);
+        assert_eq!(summary.duration_ms, 111);
+        assert_eq!(summary.evidence, accepted_evidence());
+        assert_eq!(
+            traced(&project, "acceptance_interaction_evidence.attempt_finished"),
+            [
+                finished(
+                    1,
+                    "decode_failed",
+                    Some(r#"["root must be a JSON object"]"#)
+                ),
+                finished(2, "policy_rejected", Some(RISKLESS_EVIDENCE)),
+                finished(3, "accepted", None),
+            ]
+        );
+        assert_eq!(
+            traced(&project, "acceptance_interaction_evidence.policy_evaluated"),
+            [
+                json!({
+                    "schema_version": "acceptance_interaction_evidence.v1",
+                    "attempt": 2,
+                    "candidate": candidate(),
+                    "evidence": riskless_evidence(),
+                    "policy": { "accepted": false, "violations": [{ "kind": "empty_risk" }] },
+                    "authority": "measurement_only",
+                }),
+                json!({
+                    "schema_version": "acceptance_interaction_evidence.v1",
+                    "attempt": 3,
+                    "candidate": candidate(),
+                    "evidence": accepted_evidence(),
+                    "policy": { "accepted": true, "violations": [] },
+                    "authority": "measurement_only",
+                }),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evidence_authoring_stops_after_three_policy_rejections() {
+        let project = MemoryProject::new();
+        let gateway = scripted(vec![json!(riskless_evidence()); 3]);
+
+        let error = evidence_in(&project, &gateway).await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("interaction evidence exhausted 3 attempts: {RISKLESS_EVIDENCE}")
+        );
+        assert!(gateway.proposals.lock().unwrap().is_empty());
+        assert_eq!(
+            traced(&project, "acceptance_interaction_evidence.attempt_finished"),
+            [1, 2, 3].map(|attempt| finished(attempt, "policy_rejected", Some(RISKLESS_EVIDENCE)))
+        );
     }
 }
