@@ -53,8 +53,8 @@ Ctrl-C cancels it. Commands need to finish before you can send another message.
 If Microgentic is replying, Enter keeps the shell draft until the reply
 finishes.
 
-Commands use your `$SHELL` (or `/bin/sh`) as a non-login shell, with your current
-environment. Each command starts in the project directory; `cd` affects only that
+Commands use your `$SHELL` as a non-login shell, with your current environment.
+If `$SHELL` is unset or is not a file, they use `/bin/bash`, then `/bin/sh`. Each command starts in the project directory; `cd` affects only that
 command. Commands have no interactive stdin. They run as you and can change files.
 They are never sent to the model or added to its conversation context.
 

@@ -5,6 +5,8 @@
 //! the environment or touches a file.
 use super::*;
 use crate::preferences::Preferences;
+use crate::project_io::CommandSignal;
+use crate::project_io::memory::{EXECUTABLE, MemoryProject, Reply};
 use crossterm::event::{KeyEvent, KeyEventState};
 use serde_json::json;
 use session::tests::MemoryIo;
@@ -57,7 +59,7 @@ fn scripted_reply(
     events: UnboundedReceiver<ConversationEvent>,
 ) -> ActiveRun {
     ActiveRun {
-        pid: None,
+        control: crate::project_io::memory::no_command(),
         started: Duration::ZERO,
         cancelled: false,
         result,
@@ -110,10 +112,9 @@ impl Conversation {
         }
     }
 
-    /// Type a command and press Enter. Messages would start a worker, so
-    /// only commands go through here.
+    /// Type a slash command and press Enter.
     fn command(&mut self, text: &str) {
-        assert!(text.starts_with('/'), "only commands stay in process");
+        assert!(text.starts_with('/'), "messages start a worker");
         self.type_text(text);
         self.press(KeyCode::Enter);
     }
@@ -256,6 +257,32 @@ fn finished(id: &str, name: &str, ok: bool, preview: &str) -> ConversationEvent 
 
 fn done(summary: serde_json::Value) -> ConversationEvent {
     ConversationEvent::Finished { summary }
+}
+
+/// A conversation in `project`, whose state is kept beside it.
+fn conversation_in(project: &MemoryProject) -> Conversation {
+    let mut session = session("", "test-model");
+    session.root = project.path().to_owned();
+    session.io = RunIo {
+        variable: |name| (name == "HOME").then(|| "/memory/home".into()),
+        ..project.run_io()
+    };
+    Conversation::new(session)
+}
+
+/// Take turns until the started worker or shell command has settled, and
+/// return the last frame.
+async fn settle(conversation: &mut Conversation) -> Screen {
+    let mut redraw = Redraw::new(COLOUR);
+    let mut io = MemoryIo::default();
+    for _ in 0..100 {
+        exchange_frame(conversation, &mut redraw, &mut io).await;
+        if conversation.active.is_none() && conversation.shell.is_none() {
+            return conversation.screen(Duration::ZERO, WIDE);
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the command did not settle");
 }
 
 // ---------------------------------------------------------------- resting screen
@@ -938,6 +965,89 @@ async fn git_status_after_exchange_omits_the_segment_when_status_is_unavailable(
     .await;
 }
 
+// ---------------------------------------------------------------- worker
+
+#[tokio::test(start_paused = true)]
+async fn a_message_runs_the_worker_and_shows_the_events_it_prints() {
+    let project = MemoryProject::new();
+    let mut conversation = conversation_in(&project);
+    let (started, mut requests) = unbounded_channel();
+    project.commands.on(EXECUTABLE, move |call| {
+        started.send(call.request.clone()).unwrap();
+        let events = [
+            ConversationEvent::ReplyStarted,
+            content("Hello from the worker."),
+            done(json!({"final_summary": "Hello from the worker."})),
+        ];
+        Reply::exit(0).stdout(
+            events
+                .iter()
+                .map(|event| serde_json::to_string(event).unwrap() + "\n")
+                .collect::<String>(),
+        )
+    });
+    conversation.type_text("Hi");
+    conversation.press(KeyCode::Enter);
+    let screen = settle(&mut conversation).await;
+
+    assert!(
+        screen.contains("Microgentic: Hello from the worker."),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.contains("Ready for your next message."));
+    let request = requests.try_recv().unwrap();
+    let session = &conversation.session;
+    assert_eq!(
+        request.args,
+        worker_arguments(session, "Hi", session.state.as_deref().unwrap())
+    );
+    assert_eq!(request.cwd.as_deref(), Some(project.path()));
+    assert!(!request.process_group, "the worker cleans up after itself");
+    assert_eq!(project.commands.signals(), []);
+}
+
+#[tokio::test]
+async fn a_worker_that_cannot_start_is_reported() {
+    let project = MemoryProject::new();
+    let mut conversation = conversation_in(&project);
+    conversation.type_text("Hi");
+    conversation.press(KeyCode::Enter);
+    assert!(conversation.active.is_none());
+    let screen = conversation.screen(Duration::ZERO, WIDE);
+    assert!(
+        screen.contains("Could not start run: No such file or directory"),
+        "{}",
+        screen.text()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_malformed_worker_line_is_a_run_error() {
+    let project = MemoryProject::new();
+    project
+        .commands
+        .on(EXECUTABLE, |_| Reply::exit(0).stdout("not an event\n"));
+    let mut conversation = conversation_in(&project);
+    conversation.type_text("Hi");
+    conversation.press(KeyCode::Enter);
+    let screen = settle(&mut conversation).await;
+    assert!(screen.contains("Run error: expected"), "{}", screen.text());
+}
+
+#[tokio::test]
+async fn ctrl_c_interrupts_the_worker_and_never_kills_it() {
+    let project = MemoryProject::new();
+    project.commands.on(EXECUTABLE, |_| Reply::never());
+    let mut conversation = conversation_in(&project);
+    conversation.type_text("Hi");
+    conversation.press(KeyCode::Enter);
+    assert_eq!(conversation.ctrl('c'), Flow::Stay);
+    assert!(conversation.active.as_ref().unwrap().cancelled);
+    drop(conversation);
+    assert_eq!(project.commands.signals(), [CommandSignal::Interrupt]);
+}
+
 // ---------------------------------------------------------------- thinking
 
 #[tokio::test]
@@ -1192,6 +1302,67 @@ fn shell_mode_opens_from_a_key_or_a_paste_and_ctrl_c_returns_to_the_agent() {
     conversation.send(Event::Paste("!important".into()));
     assert!(!conversation.view.shell_mode);
     assert_eq!(conversation.view.input, "say !important");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shell_command_runs_as_typed_in_the_project_and_shows_how_it_ended() {
+    let project = MemoryProject::new();
+    let mut conversation = conversation_in(&project);
+    let root = project.path().to_owned();
+    project.commands.on(" printf hi | tee x", move |call| {
+        assert_eq!(call.request.args[0], "-c");
+        assert_eq!(call.request.args[1], " printf hi | tee x");
+        assert_eq!(call.request.cwd.as_deref(), Some(root.as_path()));
+        assert!(call.request.process_group);
+        Reply::exit(7)
+            .stdout("hello shell")
+            .stderr("failure detail")
+    });
+    conversation.type_text("! printf hi | tee x");
+    conversation.press(KeyCode::Enter);
+    let screen = settle(&mut conversation).await;
+    for line in [
+        "hello shell",
+        "failure detail",
+        "Shell command: exit status: 7",
+    ] {
+        assert!(screen.contains(line), "{line}:\n{}", screen.text());
+    }
+    assert!(conversation.session.state.is_none(), "no exchange started");
+    assert_eq!(project.commands.signals(), []);
+}
+
+#[tokio::test]
+async fn a_shell_command_in_a_missing_project_reports_that_it_did_not_start() {
+    let project = MemoryProject::new();
+    let mut conversation = conversation_in(&project);
+    conversation.session.root = project.path().join("missing");
+    conversation.type_text("!printf hi");
+    conversation.press(KeyCode::Enter);
+    assert!(conversation.shell.is_none());
+    let screen = conversation.screen(Duration::ZERO, WIDE);
+    assert!(
+        screen.contains("Could not start shell command: No such file or directory"),
+        "{}",
+        screen.text()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn ctrl_c_kills_a_shell_command_once_and_keeps_what_it_printed() {
+    let project = MemoryProject::new();
+    project
+        .commands
+        .on("serve", |_| Reply::never().stdout("partial output"));
+    let mut conversation = conversation_in(&project);
+    conversation.type_text("!serve");
+    conversation.press(KeyCode::Enter);
+    conversation.ctrl('c');
+    let screen = settle(&mut conversation).await;
+    assert!(screen.contains("partial output"), "{}", screen.text());
+    assert!(screen.contains("signal: 9"), "{}", screen.text());
+    assert_eq!(project.commands.signals(), [CommandSignal::Kill]);
 }
 
 #[test]

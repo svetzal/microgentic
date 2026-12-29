@@ -65,12 +65,26 @@ impl ModelGateways for NoModels {
 
 /// Where every memory project is.
 const ROOT: &str = "/memory/project";
+/// What a memory run starts as its own executable.
+pub(crate) const EXECUTABLE: &str = "/memory/bin/microgentic";
 
 #[derive(Debug, Clone)]
 enum Node {
     Directory,
     File { content: Vec<u8>, version: u64 },
 }
+
+/// Which entries a walk passes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    /// Hidden entries, and what `.gitignore` files name anywhere.
+    Visible,
+    /// Only what `.gitignore` files name inside a repository.
+    Unignored,
+}
+
+/// The `.gitignore` files that apply, outermost first. `None` where none can.
+type IgnoreRules = Option<Vec<ignore::gitignore::Gitignore>>;
 
 #[derive(Debug, Default)]
 struct State {
@@ -189,27 +203,40 @@ impl State {
             .collect()
     }
 
-    fn walk(
-        &self,
-        directory: &Path,
-        depth: usize,
-        rules: &[ignore::gitignore::Gitignore],
-        found: &mut Vec<(PathBuf, FileKind)>,
-    ) {
-        let mut rules = rules.to_vec();
-        if let Ok(content) = self.content(&directory.join(".gitignore")) {
+    /// The rules in force inside `directory`, given those around it.
+    fn rules_within(&self, directory: &Path, walk: Walk, mut rules: IgnoreRules) -> IgnoreRules {
+        if walk == Walk::Unignored && self.get(&directory.join(".git")).is_ok() {
+            rules = Some(Vec::new());
+        }
+        if let Some(rules) = &mut rules
+            && let Ok(content) = self.content(&directory.join(".gitignore"))
+        {
             let mut builder = ignore::gitignore::GitignoreBuilder::new(directory);
             for line in String::from_utf8_lossy(content).lines() {
                 builder.add_line(None, line).unwrap();
             }
             rules.push(builder.build().unwrap());
         }
+        rules
+    }
+
+    fn walk(
+        &self,
+        directory: &Path,
+        depth: usize,
+        walk: Walk,
+        rules: IgnoreRules,
+        found: &mut Vec<(PathBuf, FileKind)>,
+    ) {
+        let rules = self.rules_within(directory, walk, rules);
         for (path, info) in self.children(directory) {
-            let hidden = path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+            let hidden = walk == Walk::Visible
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'));
             let ignored = rules
                 .iter()
+                .flatten()
                 .rev()
                 .map(|rule| rule.matched(&path, info.is_dir()))
                 .find(|matched| !matched.is_none())
@@ -219,7 +246,7 @@ impl State {
             }
             found.push((path.clone(), info.kind));
             if info.is_dir() && depth > 1 {
-                self.walk(&path, depth - 1, &rules, found);
+                self.walk(&path, depth - 1, walk, rules.clone(), found);
             }
         }
     }
@@ -261,6 +288,7 @@ impl MemoryProject {
             harness_source_state: HarnessSourceState::default,
             variable: |_| None,
             working_dir: || Ok(PathBuf::from(ROOT)),
+            executable: || Ok(PathBuf::from(EXECUTABLE)),
             enter_dir: |path| {
                 if path == Path::new(ROOT) {
                     Ok(())
@@ -456,8 +484,24 @@ impl ProjectFiles for MemoryProject {
 
     fn walk_visible(&self, root: &Path, max_depth: usize) -> Vec<(PathBuf, FileKind)> {
         let mut found = Vec::new();
-        self.state().walk(root, max_depth, &[], &mut found);
+        self.state()
+            .walk(root, max_depth, Walk::Visible, Some(Vec::new()), &mut found);
         found
+    }
+
+    fn walk_unignored(&self, root: &Path) -> Vec<io::Result<(PathBuf, FileKind)>> {
+        let state = self.state();
+        let kind = match state.get(root) {
+            Ok(node) => State::info(node).kind,
+            Err(error) => return vec![Err(error)],
+        };
+        let mut found = vec![(root.to_owned(), kind)];
+        let around: Vec<_> = root.ancestors().skip(1).collect();
+        let rules = around.into_iter().rev().fold(None, |rules, directory| {
+            state.rules_within(directory, Walk::Unignored, rules)
+        });
+        state.walk(root, usize::MAX, Walk::Unignored, rules, &mut found);
+        found.into_iter().map(Ok).collect()
     }
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
@@ -498,7 +542,7 @@ pub(crate) struct Reply {
 }
 
 impl Reply {
-    /// A command that never finishes.
+    /// A command that never finishes, unless it was started and is killed.
     pub(crate) fn never() -> Self {
         Self {
             hangs: true,
@@ -540,6 +584,37 @@ fn exit_status(code: i32) -> std::process::ExitStatus {
 #[cfg(windows)]
 fn exit_status(code: i32) -> std::process::ExitStatus {
     std::os::windows::process::ExitStatusExt::from_raw(code as u32)
+}
+
+/// How a command ended by [`CommandControl::kill`] exits.
+fn killed_status() -> std::process::ExitStatus {
+    #[cfg(unix)]
+    return std::os::unix::process::ExitStatusExt::from_raw(libc::SIGKILL);
+    #[cfg(windows)]
+    return exit_status(1);
+}
+
+/// Records the signals a scripted command is sent.
+#[derive(Debug, Default)]
+struct ScriptedControl {
+    signals: Arc<Mutex<Vec<CommandSignal>>>,
+    killed: Arc<tokio::sync::Notify>,
+}
+
+impl CommandControl for ScriptedControl {
+    fn interrupt(&self) {
+        self.signals.lock().unwrap().push(CommandSignal::Interrupt);
+    }
+
+    fn kill(&self) {
+        self.signals.lock().unwrap().push(CommandSignal::Kill);
+        self.killed.notify_one();
+    }
+}
+
+/// For a test's stand-in run that no command is behind.
+pub(crate) fn no_command() -> Box<dyn CommandControl> {
+    Box::new(ScriptedControl::default())
 }
 
 /// One scripted command's view of the project it runs in.
@@ -604,12 +679,14 @@ struct Repository {
 
 /// Commands that answer from a script. Shell commands match on their exact
 /// text and other programs on their name; anything else is a program that is
-/// not installed. Git answers from a small model of one repository.
+/// not installed. Git answers from a small model of one repository, unless a
+/// script is given for it.
 #[derive(Clone)]
 pub(crate) struct ScriptedCommands {
     state: Arc<Mutex<State>>,
     scripts: Arc<Mutex<HashMap<String, Script>>>,
     repository: Arc<Mutex<Option<Repository>>>,
+    signals: Arc<Mutex<Vec<CommandSignal>>>,
 }
 
 impl Debug for ScriptedCommands {
@@ -624,7 +701,39 @@ impl ScriptedCommands {
             state,
             scripts: Arc::default(),
             repository: Arc::default(),
+            signals: Arc::default(),
         }
+    }
+
+    /// Every signal sent to a started command, oldest first.
+    pub(crate) fn signals(&self) -> Vec<CommandSignal> {
+        self.signals.lock().unwrap().clone()
+    }
+
+    /// The scripted answer to a request, or the error of a program that is
+    /// not installed.
+    fn reply(&self, request: &CommandRequest) -> io::Result<Reply> {
+        let program = request.program.to_string_lossy().into_owned();
+        let shell_text = (program == "/bin/sh").then(|| {
+            let text = request.args.last().unwrap().to_str().unwrap();
+            text.strip_prefix(PIPEFAIL_PREAMBLE)
+                .unwrap_or(text)
+                .to_owned()
+        });
+        let name = shell_text.as_ref().unwrap_or(&program);
+        let script = self.scripts.lock().unwrap().get(name).cloned();
+        let Some(script) = script else {
+            if program == "git" {
+                return Ok(self.git(request));
+            }
+            assert!(shell_text.is_none(), "unscripted shell command {name:?}");
+            return Err(missing());
+        };
+        Ok(script(&Invocation {
+            cwd: request.cwd.clone().unwrap_or_default(),
+            request,
+            commands: self,
+        }))
     }
 
     /// Answer a shell command, or a program run directly, with `script`.
@@ -760,34 +869,38 @@ fn tracked(state: &State, root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 #[async_trait]
 impl ProjectCommands for ScriptedCommands {
     async fn run(&self, request: CommandRequest) -> Result<Output, CommandFailure> {
-        let program = request.program.to_string_lossy().into_owned();
-        if program == "git" {
-            return Ok(self.git(&request).output());
-        }
-        let shell_text = (program == "/bin/sh").then(|| {
-            let text = request.args.last().unwrap().to_str().unwrap();
-            text.strip_prefix(PIPEFAIL_PREAMBLE)
-                .unwrap_or(text)
-                .to_owned()
-        });
-        let name = shell_text.as_ref().unwrap_or(&program);
-        let script = self.scripts.lock().unwrap().get(name).cloned();
-        let Some(script) = script else {
-            assert!(shell_text.is_none(), "unscripted shell command {name:?}");
-            return Err(CommandFailure::Spawn(io::Error::from_raw_os_error(
-                libc::ENOENT,
-            )));
-        };
-        let invocation = Invocation {
-            cwd: request.cwd.clone().unwrap_or_default(),
-            request: &request,
-            commands: self,
-        };
-        let reply = script(&invocation);
+        let reply = self.reply(&request).map_err(CommandFailure::Spawn)?;
         if reply.hangs {
             std::future::pending::<()>().await;
         }
         Ok(reply.output())
+    }
+
+    /// Fails as a system does when the working directory is missing.
+    fn start(&self, request: CommandRequest) -> io::Result<RunningCommand> {
+        if let Some(cwd) = &request.cwd {
+            self.state.lock().unwrap().get(cwd)?;
+        }
+        let reply = self.reply(&request)?;
+        let hangs = reply.hangs;
+        let mut output = reply.output();
+        let stdout = std::mem::take(&mut output.stdout);
+        let killed = Arc::new(tokio::sync::Notify::new());
+        let control = ScriptedControl {
+            signals: Arc::clone(&self.signals),
+            killed: Arc::clone(&killed),
+        };
+        Ok(RunningCommand {
+            stdout: Box::new(io::Cursor::new(stdout)),
+            finished: Box::pin(async move {
+                if hangs {
+                    killed.notified().await;
+                    output.status = killed_status();
+                }
+                Ok(output)
+            }),
+            control: Box::new(control),
+        })
     }
 
     fn shell(&self) -> PathBuf {

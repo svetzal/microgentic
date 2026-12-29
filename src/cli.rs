@@ -1198,18 +1198,21 @@ async fn dispatch_cli(
         Command::RunSequential(args) => {
             run_commands::run_sequential(io, args, config_path, legacy, stdin, stdout).await?;
         }
-        Command::AnalyzeTrace { traces } => inspection_commands::analyze_trace(&traces)?,
+        Command::AnalyzeTrace { traces } => inspection_commands::analyze_trace(io, &traces)?,
         Command::RenderTranscript {
             traces,
             output,
             title,
             evidence,
-        } => inspection_commands::render_transcript(RenderTranscriptConfig {
-            inputs: traces,
-            output,
-            title,
-            evidence_file: evidence,
-        })?,
+        } => inspection_commands::render_transcript(
+            io,
+            RenderTranscriptConfig {
+                inputs: traces,
+                output,
+                title,
+                evidence_file: evidence,
+            },
+        )?,
         Command::SummarizeMatrix => inspection_commands::matrix_summary()?,
         Command::ResolveContract { goal, contract } => {
             inspection_commands::resolved_contract(io, TaskFile { goal, contract })?;

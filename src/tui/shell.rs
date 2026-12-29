@@ -1,21 +1,17 @@
 //! User-entered shell commands, independent of the agent and its tools.
 use super::*;
-use std::path::Path;
+use tokio::io::AsyncReadExt;
 
 pub(super) struct ShellRun {
-    pid: Option<u32>,
+    control: Box<dyn CommandControl>,
     pub result: JoinHandle<std::io::Result<Output>>,
 }
 
 impl ShellRun {
+    /// End the shell and everything in its pipeline. What it printed so far
+    /// still arrives.
     pub fn cancel(&self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
-            // The shell owns a separate process group, including pipeline children.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
+        self.control.kill();
         #[cfg(not(unix))]
         self.result.abort();
     }
@@ -29,32 +25,34 @@ impl Drop for ShellRun {
     }
 }
 
-fn start(root: &Path, command: &str) -> std::io::Result<ShellRun> {
-    let shell = std::env::var_os("SHELL")
-        .filter(|path| Path::new(path).is_file())
-        .unwrap_or_else(|| "/bin/sh".into());
-    let mut process = tokio::process::Command::new(shell);
-    process
-        .arg("-c")
-        .arg(command)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    process.process_group(0);
-    let child = process.spawn()?;
+fn start(session: &Session, command: &str) -> std::io::Result<ShellRun> {
+    let commands = &session.io.project.commands;
+    let RunningCommand {
+        mut stdout,
+        finished,
+        control,
+    } = commands.start(CommandRequest {
+        process_group: true,
+        ..CommandRequest::new(commands.shell(), &["-c", command]).in_directory(&session.root)
+    })?;
     Ok(ShellRun {
-        pid: child.id(),
-        result: tokio::spawn(child.wait_with_output()),
+        control,
+        result: tokio::spawn(async move {
+            let mut printed = Vec::new();
+            let (read, output) = tokio::join!(stdout.read_to_end(&mut printed), finished);
+            read?;
+            Ok(Output {
+                stdout: printed,
+                ..output?
+            })
+        }),
     })
 }
 
 /// Shell mode owns Enter and Ctrl-C before ordinary conversation handling.
 pub(super) fn key(
     view: &mut View,
-    root: &Path,
+    session: &Session,
     run: &mut Option<ShellRun>,
     key: event::KeyEvent,
     agent_busy: bool,
@@ -101,7 +99,7 @@ pub(super) fn key(
     view.history
         .push(Role::UserLabel, &format!("! {}\n", command.trim()));
     view.scroll = 0;
-    show_start(view, run, start(root, &command));
+    show_start(view, run, start(session, &command));
     true
 }
 

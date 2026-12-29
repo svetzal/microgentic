@@ -1,6 +1,6 @@
+use crate::project_io::{FileKind, ProjectFiles, RunIo};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -121,27 +121,50 @@ struct TraceRecord {
     payload: Value,
 }
 
+/// Render trace files, and those found below directories, as one HTML page.
+///
+/// ```no_run
+/// use adaptive_agent_harness::transcript::{RenderTranscriptConfig, render_transcript};
+///
+/// let summary = render_transcript(RenderTranscriptConfig {
+///     inputs: vec!["traces".into()],
+///     output: "transcript.html".into(),
+///     title: "Runs".into(),
+///     evidence_file: None,
+/// })?;
+/// println!("{} sessions", summary.session_count);
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn render_transcript(config: RenderTranscriptConfig) -> Result<RenderTranscriptSummary> {
+    render_transcript_in(RunIo::real().files(), config)
+}
+
+pub(crate) fn render_transcript_in(
+    files: &dyn ProjectFiles,
+    config: RenderTranscriptConfig,
+) -> Result<RenderTranscriptSummary> {
     if config.inputs.is_empty() {
         bail!("at least one trace file or directory is required");
     }
     let evidence = match &config.evidence_file {
         Some(path) => {
-            let text = std::fs::read_to_string(path)
+            let text = files
+                .read_to_string(path)
                 .with_context(|| format!("reading transcript evidence {}", path.display()))?;
             parse_evidence(path, &text)?
         }
         None => Vec::new(),
     };
-    let trace_files = discover_trace_files(&config.inputs)?;
+    let trace_files = discover_trace_files(files, &config.inputs)?;
     if trace_files.is_empty() {
         bail!("no harness JSONL traces found");
     }
 
     let mut sessions = Vec::new();
     for path in trace_files {
-        let bytes =
-            std::fs::read(&path).with_context(|| format!("opening trace {}", path.display()))?;
+        let bytes = files
+            .read(&path)
+            .with_context(|| format!("opening trace {}", path.display()))?;
         let text = crate::project_io::utf8(bytes)
             .with_context(|| format!("reading {}", path.display()))?;
         sessions.extend(traced_session(&path, &text, &evidence)?);
@@ -152,10 +175,12 @@ pub fn render_transcript(config: RenderTranscriptConfig) -> Result<RenderTranscr
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(parent)
+        files
+            .create_dir_all(parent)
             .with_context(|| format!("creating transcript directory {}", parent.display()))?;
     }
-    std::fs::write(&summary.output, html)
+    files
+        .write(&summary.output, html.as_bytes())
         .with_context(|| format!("writing transcript {}", summary.output.display()))?;
     Ok(summary)
 }
@@ -217,30 +242,30 @@ pub(crate) fn render_traces(
     render_sessions(sessions, PathBuf::from("transcript.html"), title)
 }
 
-fn discover_trace_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+fn discover_trace_files(files: &dyn ProjectFiles, inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut traces = BTreeSet::new();
     for input in inputs {
-        if input.is_file() {
+        if files.is_file(input) {
             traces.insert(
-                input
-                    .canonicalize()
+                files
+                    .canonicalize(input)
                     .with_context(|| format!("canonicalizing trace file {}", input.display()))?,
             );
             continue;
         }
-        if !input.is_dir() {
+        if !files.is_dir(input) {
             bail!("trace input does not exist: {}", input.display());
         }
-        for entry in WalkBuilder::new(input).hidden(false).build() {
-            let entry = entry.with_context(|| format!("walking {}", input.display()))?;
-            let path = entry.path();
-            if entry.file_type().is_some_and(|kind| kind.is_file())
+        for entry in files.walk_unignored(input) {
+            let (path, kind) = entry.with_context(|| format!("walking {}", input.display()))?;
+            if kind == FileKind::File
                 && path.extension().and_then(|value| value.to_str()) == Some("jsonl")
             {
-                traces
-                    .insert(path.canonicalize().with_context(|| {
-                        format!("canonicalizing trace file {}", path.display())
-                    })?);
+                traces.insert(
+                    files
+                        .canonicalize(&path)
+                        .with_context(|| format!("canonicalizing trace file {}", path.display()))?,
+                );
             }
         }
     }
@@ -860,6 +885,7 @@ fn escape_html(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_io::memory::MemoryProject;
 
     #[test]
     fn renders_exact_context_continuity_and_generic_evidence() {
@@ -907,6 +933,133 @@ mod tests {
         assert!(html.contains("\"severity\":\"danger\""));
         assert!(!html.contains("<script src="));
         assert!(!html.contains("<link"));
+    }
+
+    fn trace(model: &str) -> String {
+        [
+            json!({"timestamp":"2026-01-01T00:00:00Z","kind":"run.started","payload":{"model":model}}),
+            json!({"timestamp":"2026-01-01T00:00:05Z","kind":"run.finished","payload":{"final_summary":"DONE"}}),
+        ]
+        .iter()
+        .map(|record| format!("{record}\n"))
+        .collect()
+    }
+
+    fn store(project: &MemoryProject, path: &str, content: &str) -> PathBuf {
+        let path = project.path().join(path);
+        project.create_dir_all(path.parent().unwrap()).unwrap();
+        project.write(&path, content).unwrap();
+        path
+    }
+
+    fn render(
+        project: &MemoryProject,
+        inputs: Vec<PathBuf>,
+        output: PathBuf,
+    ) -> Result<RenderTranscriptSummary> {
+        render_transcript_in(
+            project,
+            RenderTranscriptConfig {
+                inputs,
+                output,
+                title: "Runs".into(),
+                evidence_file: None,
+            },
+        )
+    }
+
+    #[test]
+    fn nested_and_hidden_traces_are_found_once_and_the_page_is_written() {
+        let project = MemoryProject::new();
+        let nested = store(&project, "traces/a/one.jsonl", &trace("one"));
+        let hidden = store(&project, "traces/.kept/two.jsonl", &trace("two"));
+        store(&project, "traces/notes.txt", "not a trace");
+        let inputs = vec![nested.clone(), project.path().join("traces")];
+        assert_eq!(
+            discover_trace_files(&project, &inputs).unwrap(),
+            [hidden, nested]
+        );
+
+        let output = project.path().join("reports/new/transcript.html");
+        let summary = render(&project, inputs, output.clone()).unwrap();
+
+        assert_eq!(summary.session_count, 2);
+        let html = project.read_to_string(&output).unwrap();
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("\"model\":\"one\"") && html.contains("\"model\":\"two\""));
+    }
+
+    #[test]
+    fn missing_inputs_and_directories_without_traces_are_refused() {
+        let project = MemoryProject::new();
+        let output = project.path().join("transcript.html");
+        let missing = project.path().join("missing");
+        let error = render(&project, vec![missing.clone()], output.clone()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("trace input does not exist: {}", missing.display())
+        );
+
+        store(&project, "notes.txt", "not a trace");
+        let root = project.path().to_owned();
+        let error = render(&project, vec![root], output.clone()).unwrap_err();
+        assert_eq!(error.to_string(), "no harness JSONL traces found");
+        assert!(!project.exists(output));
+    }
+
+    /// Hidden traces are found, and `.gitignore` applies only once the
+    /// directory is in a repository.
+    fn ignore_rules_need_a_repository(files: &dyn ProjectFiles, root: &Path) {
+        for directory in [".kept", "logs/deep"] {
+            files.create_dir_all(&root.join(directory)).unwrap();
+        }
+        for (path, content) in [
+            (".gitignore", "ignored.jsonl\n"),
+            (".kept/run.jsonl", ""),
+            ("logs/deep/ignored.jsonl", ""),
+            ("logs/deep/run.jsonl", ""),
+        ] {
+            files.write(&root.join(path), content.as_bytes()).unwrap();
+        }
+        let root = files.canonicalize(root).unwrap();
+        let found = |input: &str| -> Vec<PathBuf> {
+            discover_trace_files(files, &[root.join(input)])
+                .unwrap()
+                .into_iter()
+                .map(|path| path.strip_prefix(&root).unwrap().to_owned())
+                .collect()
+        };
+        let all = [
+            ".kept/run.jsonl",
+            "logs/deep/ignored.jsonl",
+            "logs/deep/run.jsonl",
+        ];
+        assert_eq!(found(""), all.map(PathBuf::from));
+
+        files.create_dir_all(&root.join(".git")).unwrap();
+        assert_eq!(found(""), [all[0], all[2]].map(PathBuf::from));
+        // The repository's rules also reach an input below its root.
+        assert_eq!(found("logs"), [PathBuf::from(all[2])]);
+    }
+
+    #[test]
+    fn hidden_traces_are_found_and_ignore_rules_need_a_repository() {
+        let project = MemoryProject::new();
+        ignore_rules_need_a_repository(&project, project.path());
+    }
+
+    #[test]
+    #[ignore = "integration: the real file system, with the temporary directory outside any repository"]
+    fn the_real_walk_finds_hidden_traces_and_ignore_rules_need_a_repository() {
+        let directory = tempfile::tempdir().unwrap();
+        for ancestor in directory.path().canonicalize().unwrap().ancestors() {
+            assert!(
+                !ancestor.join(".git").exists() && !ancestor.join(".jj").exists(),
+                "{} is a repository; set TMPDIR to a directory outside one",
+                ancestor.display()
+            );
+        }
+        ignore_rules_need_a_repository(&crate::project_io::DiskFiles, directory.path());
     }
 
     #[test]

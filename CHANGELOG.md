@@ -20,6 +20,9 @@ The release workflow publishes each version's section as its GitHub release note
   need a real terminal or process run only on request, with
   `cargo test --all-features --test tui -- --ignored` (also `termination` and
   `microgentic_cli`). The conversation's behavior does not change.
+- When `$SHELL` is unset or is not a file, a `!` shell command in the
+  conversation now runs in `/bin/bash`, or in `/bin/sh` when there is no Bash.
+  Before, it always ran in `/bin/sh`.
 
 ## [0.11.0] - 2026-12-09
 

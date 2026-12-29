@@ -10,7 +10,7 @@ use crate::conversation::SessionState;
 use crate::guidance::{Discovery, Scope, Status};
 use crate::model_gateways::ModelGateways;
 use crate::preferences::Preferences;
-use crate::project_io::{DiskFiles, RunIo};
+use crate::project_io::RunIo;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,7 +107,9 @@ impl Session {
 
     /// Discover project guidance off the render loop, as the worker will.
     pub(super) fn refresh_guidance(&mut self) {
-        self.request_guidance_refresh(&mut SystemCommandIo);
+        self.request_guidance_refresh(&mut SystemCommandIo {
+            io: self.io.clone(),
+        });
     }
 
     pub(super) fn request_guidance_refresh(&mut self, io: &mut impl CommandIo) {
@@ -139,7 +141,9 @@ impl Session {
     /// Ask git for the project state without blocking the view. Called at
     /// start, after each exchange, and after `/clear`; never on a timer.
     pub(super) fn refresh_git(&mut self) {
-        self.request_git_refresh(&mut SystemCommandIo);
+        self.request_git_refresh(&mut SystemCommandIo {
+            io: self.io.clone(),
+        });
     }
 
     pub(super) fn request_git_refresh(&mut self, io: &mut impl CommandIo) {
@@ -182,15 +186,21 @@ pub(super) trait CommandIo {
     fn save_conversation(&mut self, path: &Path, state: &SessionState) -> anyhow::Result<()>;
 }
 
-pub(super) struct SystemCommandIo;
+/// The commands' effects, through the session's own gateways.
+pub(super) struct SystemCommandIo {
+    pub(super) io: RunIo,
+}
 
 impl CommandIo for SystemCommandIo {
     fn load_agent(&mut self, path: &Path) -> anyhow::Result<AgentFile> {
-        agent_file::load(path)
+        agent_file::load_in(self.io.files(), path)
     }
 
     fn start_git_refresh(&mut self, root: PathBuf) -> Option<JoinHandle<Option<GitStatus>>> {
-        Some(tokio::spawn(async move { git_status(&root).await }))
+        let commands = Arc::clone(&self.io.project.commands);
+        Some(tokio::spawn(async move {
+            git_status(commands.as_ref(), &root).await
+        }))
     }
 
     fn start_guidance_refresh(
@@ -199,24 +209,30 @@ impl CommandIo for SystemCommandIo {
         user_file: Option<PathBuf>,
         budget: usize,
     ) -> Option<JoinHandle<Discovery>> {
+        let io = self.io.clone();
         Some(tokio::task::spawn_blocking(move || {
-            discover_guidance(&root, user_file.as_deref(), budget)
+            discover_guidance(&io, &root, user_file.as_deref(), budget)
         }))
     }
 
     fn load_conversation(&mut self, path: &Path) -> anyhow::Result<Option<SessionState>> {
-        path.exists()
-            .then(|| crate::conversation::load_saved(&DiskFiles, path))
+        let files = self.io.files();
+        files
+            .exists(path)
+            .then(|| crate::conversation::load_saved(files, path))
             .transpose()
     }
 
     fn save_conversation(&mut self, path: &Path, state: &SessionState) -> anyhow::Result<()> {
-        crate::conversation::save_saved(&DiskFiles, path, state)
+        crate::conversation::save_saved(self.io.files(), path, state)
     }
 }
 
 pub(super) fn run_command(view: &mut View, session: &mut Session, command: Command) {
-    run_command_with_io(view, session, command, &mut SystemCommandIo);
+    let mut io = SystemCommandIo {
+        io: session.io.clone(),
+    };
+    run_command_with_io(view, session, command, &mut io);
 }
 
 pub(super) fn run_command_with_io(
@@ -231,7 +247,7 @@ pub(super) fn run_command_with_io(
             // Asked for directly, so read the files now rather than show a
             // result that may be a moment old.
             let (root, user_file, budget) = session.guidance_inputs();
-            session.guidance = discover_guidance(&root, user_file.as_deref(), budget);
+            session.guidance = discover_guidance(&session.io, &root, user_file.as_deref(), budget);
             guidance_report(&session.guidance, &view.guidance_shown)
         }
         Command::Agent => match &session.agent {
@@ -352,17 +368,21 @@ impl Drop for Session {
 }
 
 fn discover_guidance(
+    io: &RunIo,
     root: &std::path::Path,
     user_file: Option<&std::path::Path>,
     budget: usize,
 ) -> Discovery {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    crate::guidance::discover(&crate::guidance::Sources {
-        project: root,
-        home: home.as_deref(),
-        user_file,
-        budget_tokens: budget,
-    })
+    let home = (io.variable)("HOME").map(PathBuf::from);
+    crate::guidance::discover_in(
+        io.files(),
+        &crate::guidance::Sources {
+            project: root,
+            home: home.as_deref(),
+            user_file,
+            budget_tokens: budget,
+        },
+    )
 }
 
 /// Each guidance file with its size and status, most general first.
@@ -728,6 +748,64 @@ pub(super) mod tests {
         assert!(history_text(&view).ends_with(
             "Effort set to model default for the next request. Conversation history kept. Use microgentic setup to make it the default.\n"
         ));
+    }
+
+    #[test]
+    fn guidance_lists_the_projects_files_and_shows_the_user_file_under_home() {
+        let project = crate::project_io::memory::MemoryProject::new();
+        project
+            .write(project.path().join("AGENTS.md"), "project rules")
+            .unwrap();
+        project.create_dir_all("/memory/home/settings").unwrap();
+        project
+            .write("/memory/home/settings/AGENTS.md", "user rules")
+            .unwrap();
+        let mut session = session();
+        session.root = project.path().to_owned();
+        session.config_path = Some(PathBuf::from("/memory/home/settings/config.json"));
+        session.io = RunIo {
+            variable: |name| (name == "HOME").then(|| "/memory/home".into()),
+            ..project.run_io()
+        };
+        let mut view = view();
+
+        submit(
+            &mut view,
+            &mut session,
+            &mut MemoryIo::default(),
+            "/guidance",
+        );
+
+        assert!(
+            history_text(&view).ends_with(
+                "Project guidance, most general first:\n  ~/settings/AGENTS.md  10 B  included\n  AGENTS.md  13 B  included\n"
+            ),
+            "{}",
+            history_text(&view)
+        );
+    }
+
+    #[test]
+    fn the_sessions_own_files_hold_the_agent_and_the_conversation() {
+        let project = crate::project_io::memory::MemoryProject::new();
+        let mut io = SystemCommandIo {
+            io: project.run_io(),
+        };
+        let path = project.path().join("conversation.json");
+        assert!(io.load_conversation(&path).unwrap().is_none());
+        let state = serde_json::from_value(saved_conversation()).unwrap();
+        io.save_conversation(&path, &state).unwrap();
+        let loaded = io.load_conversation(&path).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap(),
+            serde_json::to_value(state).unwrap()
+        );
+
+        let agent = project.path().join("careful.md");
+        project
+            .write(&agent, "---\nname: careful\n---\nRead closely.\n")
+            .unwrap();
+        assert_eq!(io.load_agent(&agent).unwrap().name, "careful");
     }
 
     #[test]

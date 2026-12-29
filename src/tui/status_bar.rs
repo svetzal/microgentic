@@ -1,11 +1,11 @@
 //! The status bar: model, effort, project folder, git state, and context fill.
 //!
-//! Everything here is pure except `git_status`, a thin shell around one
-//! `git status` call. Segments drop from the least important when the
+//! Everything here is pure except `git_status`, which makes one `git status`
+//! call through the command gateway. Segments drop from the least important when the
 //! terminal is narrow, so the bar never wraps.
 use super::styled::{Role, Styled};
+use crate::project_io::{CommandRequest, ProjectCommands};
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 use unicode_width::UnicodeWidthChar;
 
@@ -60,17 +60,19 @@ pub(super) fn parse_git_status(porcelain: &str) -> Option<GitStatus> {
 
 /// Ask git about the project. `None` outside a repository, without git, or
 /// when git does not answer in time; the bar then omits the segment.
-pub(super) async fn git_status(root: &Path) -> Option<GitStatus> {
-    let output = tokio::process::Command::new("git")
-        .args(["status", "--porcelain=v2", "--branch"])
-        .current_dir(root)
+pub(super) async fn git_status(commands: &dyn ProjectCommands, root: &Path) -> Option<GitStatus> {
+    let request = CommandRequest {
         // A status bar must never take the index lock from the user's git.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(GIT_TIMEOUT, output).await.ok()?.ok()?;
+        env: vec![("GIT_OPTIONAL_LOCKS", "0")],
+        // Nothing to read, so git never waits on the terminal.
+        stdin: Some(Vec::new()),
+        ..CommandRequest::new("git", &["status", "--porcelain=v2", "--branch"])
+    }
+    .in_directory(root);
+    let output = tokio::time::timeout(GIT_TIMEOUT, commands.run(request))
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -243,6 +245,7 @@ pub(super) fn cells(text: &Styled) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_io::memory::{MemoryProject, Reply};
 
     fn status_bar(state: &BarState, width: usize) -> Styled {
         join_segments(&status_segments(state, width))
@@ -306,6 +309,35 @@ mod tests {
             parse_git_status("# branch.oid (initial)\n# branch.head main\n? a.txt\n").unwrap();
         assert_eq!((local.ahead, local.behind, local.untracked), (0, 0, 1));
         assert_eq!(parse_git_status("fatal: not a git repository"), None);
+    }
+
+    #[tokio::test]
+    async fn git_status_asks_git_in_the_project_without_taking_its_locks() {
+        let project = MemoryProject::new();
+        let root = project.path().to_owned();
+        project.commands.on("git", move |call| {
+            let request = call.request;
+            assert_eq!(request.args, ["status", "--porcelain=v2", "--branch"]);
+            assert_eq!(request.cwd.as_deref(), Some(root.as_path()));
+            assert_eq!(request.env, [("GIT_OPTIONAL_LOCKS", "0")]);
+            assert_eq!(request.stdin.as_deref(), Some(&[][..]));
+            Reply::exit(0).stdout("# branch.oid 57d988f7\n# branch.head main\n? a.txt\n")
+        });
+        let status = git_status(&project.commands, project.path()).await.unwrap();
+        assert_eq!((status.branch.as_str(), status.untracked), ("main", 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn git_status_is_absent_outside_a_repository_and_after_two_seconds() {
+        let project = MemoryProject::new();
+        let started = tokio::time::Instant::now();
+        project.commands.on("git", |_| Reply::exit(128));
+        assert_eq!(git_status(&project.commands, project.path()).await, None);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        project.commands.on("git", |_| Reply::never());
+        assert_eq!(git_status(&project.commands, project.path()).await, None);
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
     }
 
     #[test]

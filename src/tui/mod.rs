@@ -17,7 +17,7 @@ mod tool_lines;
 mod wrap;
 
 use crate::conversation::ConversationEvent;
-use crate::project_io::RunIo;
+use crate::project_io::{CommandControl, CommandRequest, RunIo, RunningCommand};
 use anyhow::{Context, Result};
 use canvas::Canvas;
 use commands::{Command, Submission, complete, footer, parse_submission};
@@ -41,7 +41,7 @@ use status_bar::{BarState, ContextUsage, join_segments, status_segments};
 use std::ffi::OsString;
 use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -86,7 +86,7 @@ impl Drop for Screen {
 }
 
 struct ActiveRun {
-    pid: Option<u32>,
+    control: Box<dyn CommandControl>,
     /// When the reply started, on the conversation's own clock.
     started: Duration,
     cancelled: bool,
@@ -298,7 +298,10 @@ fn submit(
     active: &mut Option<ActiveRun>,
     now: Duration,
 ) -> Result<()> {
-    submit_with_io(view, session, active, now, &mut SystemCommandIo)
+    let mut io = SystemCommandIo {
+        io: session.io.clone(),
+    };
+    submit_with_io(view, session, active, now, &mut io)
 }
 
 fn submit_with_io(
@@ -401,15 +404,20 @@ fn start_reply(
     if session.owner.is_none() {
         session.owner = Some(crate::sessions::Lease::owner(session.io.files(), &state)?);
     }
-    let mut command = tokio::process::Command::new(std::env::current_exe()?);
-    command
-        .args(worker_arguments(session, prompt, &state))
-        .current_dir(&session.root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+    // The worker shares this process group: it handles its own cancellation
+    // and cleanup, so nothing here kills it.
+    let started = session.io.project.commands.start(CommandRequest {
+        program: (session.io.executable)()?.into(),
+        args: worker_arguments(session, prompt, &state),
+        cwd: Some(session.root.clone()),
+        ..CommandRequest::default()
+    });
+    let RunningCommand {
+        stdout,
+        finished,
+        control,
+    } = match started {
+        Ok(running) => running,
         Err(error) => {
             view.history.start_line();
             view.history
@@ -418,7 +426,6 @@ fn start_reply(
         }
     };
     let (sender, events) = unbounded_channel();
-    let stdout = child.stdout.take().context("opening worker stream")?;
     let reader = tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         while let Some(line) = lines.next_line().await? {
@@ -427,13 +434,12 @@ fn start_reply(
         }
         Ok::<_, std::io::Error>(())
     });
-    let pid = child.id();
     Ok(Some(ActiveRun {
-        pid,
+        control,
         started: now,
         cancelled: false,
         result: tokio::spawn(async move {
-            let output = child.wait_with_output().await?;
+            let output = finished.await?;
             reader.await.map_err(std::io::Error::other)??;
             Ok(output)
         }),
@@ -617,7 +623,7 @@ fn handle_event(
             if key.kind == KeyEventKind::Press && handle_panel_key(view, session, key) => {}
         Event::Key(key)
             if key.kind == KeyEventKind::Press
-                && shell::key(view, &session.root, shell_run, key, active.is_some()) => {}
+                && shell::key(view, session, shell_run, key, active.is_some()) => {}
         Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
             KeyCode::Esc => {
                 if active.is_none() && shell_run.is_none() {
@@ -862,6 +868,9 @@ async fn run_session(
         active: None,
         shell: None,
     };
+    let mut command_io = SystemCommandIo {
+        io: conversation.session.io.clone(),
+    };
     let mut redraw = Redraw::new(palette);
     let outcome: Result<()> = async {
         loop {
@@ -879,7 +888,7 @@ async fn run_session(
                 }
             }
             let wait = conversation
-                .turn(&mut redraw, now, &mut SystemCommandIo, terminal::size, draw)
+                .turn(&mut redraw, now, &mut command_io, terminal::size, draw)
                 .await?;
             if input::wait(wait)? == input::Wait::Closed {
                 anyhow::bail!("the terminal closed; the conversation ended");
@@ -1290,14 +1299,9 @@ fn unfinished_outcome(summary: &serde_json::Value) -> Option<crate::outcome::Run
         .filter(|outcome| !outcome.is_success())
 }
 
+/// Only our worker is signalled; its runtime owns cancellation and cleanup.
 fn interrupt(run: &mut ActiveRun) {
-    #[cfg(unix)]
-    if let Some(pid) = run.pid {
-        // Only our worker is signalled; its runtime owns cancellation and cleanup.
-        unsafe {
-            libc::kill(pid as i32, libc::SIGINT);
-        }
-    }
+    run.control.interrupt();
     run.cancelled = true;
 }
 
@@ -1305,6 +1309,7 @@ fn interrupt(run: &mut ActiveRun) {
 mod tests {
     use super::*;
     use crate::preferences::Preferences;
+    use crate::project_io::ProjectIo;
     use styled::rows_text;
 
     fn session() -> Session {
@@ -1357,7 +1362,7 @@ mod tests {
         for draft in ["", "touch should-not-run"] {
             assert!(shell::key(
                 &mut view,
-                &session.root,
+                &session,
                 &mut run,
                 event::KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT),
                 false
@@ -1373,7 +1378,7 @@ mod tests {
             );
             assert!(shell::key(
                 &mut view,
-                &session.root,
+                &session,
                 &mut run,
                 event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
                 false
@@ -1385,7 +1390,7 @@ mod tests {
         view.input = "Tell me!".into();
         assert!(!shell::key(
             &mut view,
-            &session.root,
+            &session,
             &mut run,
             key(KeyCode::Char('!')),
             false
@@ -1398,24 +1403,18 @@ mod tests {
         let mut view = view();
         let session = session();
         let mut run = None;
-        shell::key(
-            &mut view,
-            &session.root,
-            &mut run,
-            key(KeyCode::Char('!')),
-            true,
-        );
+        shell::key(&mut view, &session, &mut run, key(KeyCode::Char('!')), true);
         view.input = "/bin/echo hello".into();
         assert!(shell::key(
             &mut view,
-            &session.root,
+            &session,
             &mut run,
             key(KeyCode::Tab),
             true
         ));
         assert!(shell::key(
             &mut view,
-            &session.root,
+            &session,
             &mut run,
             key(KeyCode::Enter),
             true
@@ -1458,11 +1457,19 @@ mod tests {
     async fn shell_start_failure_returns_to_agent_with_a_visible_error() {
         let mut view = view();
         let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path().join("missing-directory");
+        let mut session = session();
+        session.io.project = ProjectIo::real();
+        session.root = workspace.path().join("missing-directory");
         let mut run = None;
-        shell::key(&mut view, &root, &mut run, key(KeyCode::Char('!')), false);
+        shell::key(
+            &mut view,
+            &session,
+            &mut run,
+            key(KeyCode::Char('!')),
+            false,
+        );
         view.input = "printf hello".into();
-        shell::key(&mut view, &root, &mut run, key(KeyCode::Enter), false);
+        shell::key(&mut view, &session, &mut run, key(KeyCode::Enter), false);
         assert!(!view.shell_mode);
         assert!(run.is_none());
         assert!(history_text(&view).contains("Could not start shell command:"));
@@ -1474,13 +1481,14 @@ mod tests {
     async fn shell_enter_executes_in_project_and_shows_output_without_starting_conversation() {
         let workspace = tempfile::tempdir().unwrap();
         let mut session = session();
+        session.io.project = ProjectIo::real();
         session.root = workspace.path().to_owned();
         session.state = None;
         let mut view = view();
         let mut run = None;
         shell::key(
             &mut view,
-            &session.root,
+            &session,
             &mut run,
             key(KeyCode::Char('!')),
             false,
@@ -1490,7 +1498,7 @@ mod tests {
                 .into();
         assert!(shell::key(
             &mut view,
-            &session.root,
+            &session,
             &mut run,
             key(KeyCode::Enter),
             false
@@ -1502,7 +1510,7 @@ mod tests {
         view.input = "next message".into();
         assert!(shell::key(
             &mut view,
-            &session.root,
+            &session,
             &mut run,
             key(KeyCode::Enter),
             false
@@ -1554,29 +1562,24 @@ mod tests {
             tail
         });
         let mut session = session();
+        session.io.project = ProjectIo::real();
         session.root = workspace.path().to_owned();
         session.state = None;
         let mut view = view();
         let mut run = None;
         shell::key(
             &mut view,
-            &session.root,
+            &session,
             &mut run,
             key(KeyCode::Char('!')),
             false,
         );
         view.input = "(exec 3>events; printf 'ready\\n' >&3; read -r release < control; printf late > late) & wait".into();
-        shell::key(
-            &mut view,
-            &session.root,
-            &mut run,
-            key(KeyCode::Enter),
-            false,
-        );
+        shell::key(&mut view, &session, &mut run, key(KeyCode::Enter), false);
         assert_eq!(ready_rx.await.unwrap(), "ready\n");
         assert!(shell::key(
             &mut view,
-            &session.root,
+            &session,
             &mut run,
             event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
             false
@@ -1594,14 +1597,14 @@ mod tests {
         let mut run = None;
         shell::key(
             &mut view,
-            &session.root,
+            &session,
             &mut run,
             key(KeyCode::Char('!')),
             false,
         );
         assert!(shell::key(
             &mut view,
-            &session.root,
+            &session,
             &mut run,
             key(KeyCode::Enter),
             false
@@ -1624,7 +1627,7 @@ mod tests {
     fn placeholder_run() -> ActiveRun {
         let (_sender, events) = unbounded_channel();
         ActiveRun {
-            pid: None,
+            control: crate::project_io::memory::no_command(),
             started: Duration::ZERO,
             cancelled: false,
             result: tokio::spawn(async { Err(std::io::Error::other("unused")) }),

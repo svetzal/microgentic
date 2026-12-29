@@ -9,17 +9,17 @@ use crate::transcript::RenderTranscriptConfig;
 use anyhow::Result;
 use std::path::PathBuf;
 
-pub(super) fn analyze_trace(traces: &[PathBuf]) -> Result<()> {
+pub(super) fn analyze_trace(io: &RunIo, traces: &[PathBuf]) -> Result<()> {
     let summaries = traces
         .iter()
-        .map(crate::trace_analysis::analyze_trace)
+        .map(|path| crate::trace_analysis::analyze_trace_in(io.files(), path))
         .collect::<Result<Vec<_>>>()?;
     println!("{}", serde_json::to_string_pretty(&summaries)?);
     Ok(())
 }
 
-pub(super) fn render_transcript(config: RenderTranscriptConfig) -> Result<()> {
-    let summary = crate::transcript::render_transcript(config)?;
+pub(super) fn render_transcript(io: &RunIo, config: RenderTranscriptConfig) -> Result<()> {
+    let summary = crate::transcript::render_transcript_in(io.files(), config)?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }

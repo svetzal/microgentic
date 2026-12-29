@@ -840,7 +840,26 @@ longer consults it: in-process tests give the session a finished listing.
 | `tui_ends_when_its_terminal_hangs_up` | Integration test of the same name. |
 | `tui_ends_on_a_termination_signal_and_restores_the_terminal` | Integration test of the same name. |
 | `tui_ends_on_sigterm_while_a_reply_streams` | Integration test of the same name. |
-| `tui_shell_mode_runs_commands_and_returns_to_agent_entry` | `journeys::shell_mode_opens_from_a_key_or_a_paste_and_ctrl_c_returns_to_the_agent`. Running the command is in `tui::tests::shell_enter_executes_in_project_and_shows_output_without_starting_conversation`, which still starts a shell. |
+| `tui_shell_mode_runs_commands_and_returns_to_agent_entry` | `journeys::shell_mode_opens_from_a_key_or_a_paste_and_ctrl_c_returns_to_the_agent`. Running the command: `journeys::a_shell_command_runs_as_typed_in_the_project_and_shows_how_it_ended`, `journeys::a_shell_command_in_a_missing_project_reports_that_it_did_not_start` and `journeys::ctrl_c_kills_a_shell_command_once_and_keeps_what_it_printed`, with scripted commands. The ignored `tui::tests::shell_*` tests run a real shell and its descendants. |
+
+The conversation starts its worker, its shell commands and `git status` through
+the command gateway in `src/project_io.rs`, so the gate scripts them:
+
+| Assertion | Test |
+| --- | --- |
+| A message starts the executable in the project with `worker_arguments`, outside its own process group, and its JSON lines reach the screen. | `journeys::a_message_runs_the_worker_and_shows_the_events_it_prints` |
+| A worker that cannot start, and one that prints a malformed line, are each reported. | `journeys::a_worker_that_cannot_start_is_reported`, `journeys::a_malformed_worker_line_is_a_run_error` |
+| Ctrl-C interrupts the worker once and never kills it. | `journeys::ctrl_c_interrupts_the_worker_and_never_kills_it` |
+| The status bar's Git request has its exact arguments, directory and environment, and gives nothing on exit 128 or after two seconds of simulated time. | `tui::status_bar::tests::git_status_*` |
+| `/guidance` reads the session's own files and shows the user file under the given `HOME`. | `tui::session::tests::guidance_lists_the_projects_files_and_shows_the_user_file_under_home` |
+| The session's own files hold the agent file and the saved conversation. | `tui::session::tests::the_sessions_own_files_hold_the_agent_and_the_conversation` |
+
+Trace commands read and write through the file gateway. `trace_analysis::tests`
+and `transcript::tests` cover them in memory. The ignored
+`transcript::tests::the_real_walk_finds_hidden_traces_and_ignore_rules_need_a_repository`
+runs the same cases as its in-memory counterpart against a real directory. It
+needs a temporary directory outside any repository; set `TMPDIR` if `/tmp` has a
+`.git`.
 
 The session cases below submit slash-command text through the TUI's Enter path
 in process. They start with an explicit config path and a conversation path.

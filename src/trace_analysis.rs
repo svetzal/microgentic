@@ -1,3 +1,4 @@
+use crate::project_io::{ProjectFiles, RunIo};
 use crate::provenance::HarnessSourceState;
 use crate::runtime_events as events;
 use anyhow::{Context, Result};
@@ -336,10 +337,21 @@ pub enum RunOutcome {
     Unknown,
 }
 
+/// Read and analyze one trace file.
+///
+/// ```no_run
+/// let analysis = adaptive_agent_harness::trace_analysis::analyze_trace("traces/run.jsonl")?;
+/// println!("{}", analysis.status);
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn analyze_trace(path: impl AsRef<Path>) -> Result<TraceAnalysis> {
-    let path = path.as_ref();
-    let content =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    analyze_trace_in(RunIo::real().files(), path.as_ref())
+}
+
+pub(crate) fn analyze_trace_in(files: &dyn ProjectFiles, path: &Path) -> Result<TraceAnalysis> {
+    let content = files
+        .read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
     analyze_trace_text(path, &content)
 }
 
@@ -1067,6 +1079,30 @@ mod tests {
 
     fn analyze(trace: &str) -> TraceAnalysis {
         analyze_trace_text(Path::new("run-test.jsonl"), trace).unwrap()
+    }
+
+    #[test]
+    fn a_stored_trace_is_analyzed_as_its_text_and_a_missing_one_is_named() {
+        let project = crate::project_io::memory::MemoryProject::new();
+        let path = project.path().join("run.jsonl");
+        let trace = concat!(
+            r#"{"timestamp":"2026-06-11T00:00:00Z","kind":"run.started","payload":{"model":"qwen"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-06-11T00:00:09Z","kind":"run.finished","payload":{}}"#,
+            "\n"
+        );
+        project.write(&path, trace).unwrap();
+
+        let stored = analyze_trace_in(&project, &path).unwrap();
+        assert_eq!(stored.model.as_deref(), Some("qwen"));
+        assert_eq!(
+            serde_json::to_value(stored).unwrap(),
+            serde_json::to_value(analyze_trace_text(&path, trace).unwrap()).unwrap()
+        );
+
+        let missing = project.path().join("missing.jsonl");
+        let error = analyze_trace_in(&project, &missing).unwrap_err();
+        assert_eq!(error.to_string(), format!("reading {}", missing.display()));
     }
 
     #[test]

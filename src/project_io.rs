@@ -9,6 +9,7 @@ use crate::provenance::HarnessSourceState;
 use crate::signals::StopRequest;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::fs::TryLockError;
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Arc;
 use std::time::SystemTime;
+use tokio::io::AsyncRead;
 use tokio::task::JoinHandle;
 
 #[cfg(test)]
@@ -93,6 +95,10 @@ pub(crate) trait ProjectFiles: Debug + Send + Sync {
     /// Everything visible below `root`: not hidden and not ignored by Git
     /// rules. Symbolic links are reported, not followed.
     fn walk_visible(&self, root: &Path, max_depth: usize) -> Vec<(PathBuf, FileKind)>;
+    /// `root` and everything below it, hidden entries included. Git ignore
+    /// rules apply only inside a repository. Symbolic links are reported, not
+    /// followed, and an entry that cannot be read is an error in its place.
+    fn walk_unignored(&self, root: &Path) -> Vec<io::Result<(PathBuf, FileKind)>>;
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     /// Take the exclusive lock on a file, creating it when it is missing. The
@@ -312,6 +318,18 @@ impl ProjectFiles for DiskFiles {
             .collect()
     }
 
+    fn walk_unignored(&self, root: &Path) -> Vec<io::Result<(PathBuf, FileKind)>> {
+        ignore::WalkBuilder::new(root)
+            .hidden(false)
+            .build()
+            .map(|entry| {
+                let entry = entry.map_err(io::Error::other)?;
+                let kind = entry.file_type().map_or(FileKind::Other, file_kind);
+                Ok((entry.into_path(), kind))
+            })
+            .collect()
+    }
+
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         std::fs::create_dir_all(path)
     }
@@ -353,7 +371,7 @@ impl ProjectFiles for DiskFiles {
 /// is the command's failure where the shell supports it.
 pub(crate) const PIPEFAIL_PREAMBLE: &str = "(set -o pipefail) 2>/dev/null && set -o pipefail; ";
 
-/// One program to run to completion with its output captured.
+/// One program to run, with its output captured.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommandRequest {
     pub(crate) program: OsString,
@@ -403,10 +421,37 @@ impl CommandFailure {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommandSignal {
+    Interrupt,
+    Kill,
+}
+
+/// Signals a started command. Does nothing where the platform has no signals.
+pub(crate) trait CommandControl: Debug + Send + Sync {
+    /// Ask the command itself to stop. Its children are not signalled.
+    fn interrupt(&self);
+    /// End the command, with its whole process group when it has its own.
+    fn kill(&self);
+}
+
+/// A command that started and may still be running.
+pub(crate) struct RunningCommand {
+    pub(crate) stdout: Box<dyn AsyncRead + Send + Unpin>,
+    /// The exit status and error output. Its `stdout` is empty: that goes to
+    /// the reader above, which must be read for the command to finish.
+    pub(crate) finished: BoxFuture<'static, io::Result<Output>>,
+    pub(crate) control: Box<dyn CommandControl>,
+}
+
 #[async_trait]
 pub(crate) trait ProjectCommands: Debug + Send + Sync {
     /// Run a command to completion. Dropping the future kills the command.
     async fn run(&self, request: CommandRequest) -> Result<Output, CommandFailure>;
+    /// Start a command and return while it runs, with no input to read; the
+    /// request's `stdin` and `stdout_limit` do not apply. Dropping `finished`
+    /// kills a command with its own process group and leaves any other alone.
+    fn start(&self, request: CommandRequest) -> io::Result<RunningCommand>;
     /// The shell that runs model-written and declared commands.
     fn shell(&self) -> PathBuf;
 }
@@ -414,30 +459,36 @@ pub(crate) trait ProjectCommands: Debug + Send + Sync {
 #[derive(Debug)]
 pub(crate) struct SystemCommands;
 
+fn system_command(request: &CommandRequest) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(&request.program);
+    command
+        .args(&request.args)
+        .envs(request.env.iter().copied());
+    if let Some(cwd) = &request.cwd {
+        command.current_dir(cwd);
+    }
+    #[cfg(unix)]
+    if request.process_group {
+        command.process_group(0);
+    }
+    command
+}
+
 #[async_trait]
 impl ProjectCommands for SystemCommands {
     async fn run(&self, request: CommandRequest) -> Result<Output, CommandFailure> {
         use std::process::Stdio;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut command = tokio::process::Command::new(&request.program);
+        let mut command = system_command(&request);
         command
-            .args(&request.args)
-            .envs(request.env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(match request.stdout_limit {
                 Some(_) => Stdio::null(),
                 None => Stdio::piped(),
             })
             .kill_on_drop(true);
-        if let Some(cwd) = &request.cwd {
-            command.current_dir(cwd);
-        }
         if request.stdin.is_some() {
             command.stdin(Stdio::piped());
-        }
-        #[cfg(unix)]
-        if request.process_group {
-            command.process_group(0);
         }
         let mut child = command.spawn().map_err(CommandFailure::Spawn)?;
         // Declared before the wait below takes the child, so that dropping
@@ -472,6 +523,26 @@ impl ProjectCommands for SystemCommands {
         })
     }
 
+    fn start(&self, request: CommandRequest) -> io::Result<RunningCommand> {
+        use std::process::Stdio;
+        let mut child = system_command(&request)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(request.process_group)
+            .spawn()?;
+        let stdout = child.stdout.take().expect("stdout is piped above");
+        let control = SystemControl {
+            pid: child.id(),
+            process_group: request.process_group,
+        };
+        Ok(RunningCommand {
+            stdout: Box::new(stdout),
+            finished: Box::pin(child.wait_with_output()),
+            control: Box::new(control),
+        })
+    }
+
     fn shell(&self) -> PathBuf {
         select_shell_path(
             std::env::var_os("SHELL").as_deref(),
@@ -501,14 +572,42 @@ struct ProcessGroup(Option<u32>);
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(process_group) = self.0.and_then(|pid| i32::try_from(pid).ok()) {
-            // SAFETY: the child was started in a new process group whose id
-            // is its pid. A negative target asks kill(2) to signal that group
-            // only.
-            unsafe {
-                libc::kill(-process_group, libc::SIGKILL);
-            }
+        signal_child(self.0, true, CommandSignal::Kill);
+    }
+}
+
+#[derive(Debug)]
+struct SystemControl {
+    pid: Option<u32>,
+    process_group: bool,
+}
+
+impl CommandControl for SystemControl {
+    fn interrupt(&self) {
+        signal_child(self.pid, false, CommandSignal::Interrupt);
+    }
+
+    fn kill(&self) {
+        signal_child(self.pid, self.process_group, CommandSignal::Kill);
+    }
+}
+
+/// Signal a child this process started: the child alone, or the process group
+/// it was started to lead.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn signal_child(pid: Option<u32>, whole_group: bool, signal: CommandSignal) {
+    #[cfg(unix)]
+    if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
+        let signal = match signal {
+            CommandSignal::Interrupt => libc::SIGINT,
+            CommandSignal::Kill => libc::SIGKILL,
+        };
+        // SAFETY: kill(2) takes two integers and touches no memory here. `pid`
+        // came from a child this process spawned, so it is positive. A
+        // negative target signals only the group with that id, which callers
+        // ask for only when the child was started as that group's leader.
+        unsafe {
+            libc::kill(if whole_group { -pid } else { pid }, signal);
         }
     }
 }
@@ -535,6 +634,8 @@ pub(crate) struct RunIo {
     /// Look up one environment variable.
     pub(crate) variable: fn(&str) -> Option<OsString>,
     pub(crate) working_dir: fn() -> io::Result<PathBuf>,
+    /// This program's own executable, which conversation workers run.
+    pub(crate) executable: fn() -> io::Result<PathBuf>,
     /// Change the working directory.
     pub(crate) enter_dir: fn(&Path) -> io::Result<()>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -552,6 +653,7 @@ impl RunIo {
             harness_source_state: crate::provenance::capture,
             variable,
             working_dir: std::env::current_dir,
+            executable: std::env::current_exe,
             enter_dir: |path| std::env::set_current_dir(path),
             clock: Arc::new(SystemClock),
             models: Arc::new(ProviderGateways { variable }),
