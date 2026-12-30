@@ -9,6 +9,7 @@ use super::text_edit::{
 };
 use super::{ToolScope, required_array, required_str, to_mojentic_error};
 use crate::project_io::ProjectIo;
+use crate::runtime_events as events;
 use crate::sha256::sha256_hex;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -35,7 +36,8 @@ impl LlmTool for WriteFileTool {
             Ok(value) => value.clone(),
             Err(error) => json!({ "error": error.to_string() }),
         };
-        self.scope.trace_tool_event("tool.write_file", payload);
+        self.scope
+            .trace_tool_event(events::TOOL_WRITE_FILE, payload);
         result
     }
 
@@ -133,7 +135,7 @@ impl LlmTool for EditFileTool {
             Ok(value) => value.clone(),
             Err(error) => json!({ "error": error.to_string() }),
         };
-        self.scope.trace_tool_event("tool.edit_file", payload);
+        self.scope.trace_tool_event(events::TOOL_EDIT_FILE, payload);
         result
     }
 
@@ -422,7 +424,7 @@ impl LlmTool for UnifiedLineEditTool {
             Ok(value) => value.clone(),
             Err(error) => json!({ "error": error.to_string() }),
         };
-        self.scope.trace_tool_event("tool.edit_file", payload);
+        self.scope.trace_tool_event(events::TOOL_EDIT_FILE, payload);
         result
     }
 

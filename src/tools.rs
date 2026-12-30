@@ -31,6 +31,7 @@ use crate::runtime::{
     MutationSource, RuntimeDecision, RuntimeEvent, RuntimePolicy, RuntimeState,
     SuccessfulValidation, ValidationRepair,
 };
+use crate::runtime_events as events;
 use crate::sha256::sha256_hex;
 use crate::trace::TraceRecorder;
 use anyhow::{Context, Result, bail};
@@ -617,7 +618,7 @@ impl ToolScope {
         drop(runtime);
         if first_source_mutation {
             self.trace.event(
-                "agent.stage.first_source_mutation",
+                events::AGENT_STAGE_FIRST_SOURCE_MUTATION,
                 json!({
                     "action": "write_intent",
                     "paths": source_paths,
@@ -668,7 +669,7 @@ impl ToolScope {
         drop(runtime);
         if first_source_mutation {
             let _ = self.trace.event(
-                "agent.stage.first_source_mutation",
+                events::AGENT_STAGE_FIRST_SOURCE_MUTATION,
                 json!({
                     "action": "shell_mutation",
                     "paths": source_paths,
@@ -827,7 +828,7 @@ impl ToolScope {
 
         if first_validation_probe {
             self.trace.event(
-                "agent.stage.first_validation_probe",
+                events::AGENT_STAGE_FIRST_VALIDATION_PROBE,
                 json!({
                     "probe_id": probe_id,
                     "command": &reported_command,
@@ -839,7 +840,7 @@ impl ToolScope {
             )?;
         }
         self.trace.event(
-            "agent.validation_probe.observed",
+            events::AGENT_VALIDATION_PROBE_OBSERVED,
             json!({
                 "probe_id": probe_id,
                 "command": &reported_command,
@@ -883,7 +884,7 @@ impl ToolScope {
         }
         let snapshot = repair.expect("failed validation activates repair state");
         self.trace
-            .event("agent.validation.repair_required", &snapshot)?;
+            .event(events::AGENT_VALIDATION_REPAIR_REQUIRED, &snapshot)?;
         Ok(Some(snapshot))
     }
 
@@ -1013,7 +1014,7 @@ impl ToolScope {
                 max_tool_result_kind: measurements.max_tool_result_kind.clone(),
             }
         };
-        let _ = self.trace.event("tool.payload.measured", &snapshot);
+        let _ = self.trace.event(events::TOOL_PAYLOAD_MEASURED, &snapshot);
         let _ = self.trace.value_event(kind, payload);
     }
 
@@ -1307,10 +1308,10 @@ impl ToolScope {
         });
         if first {
             self.trace
-                .event("agent.stage.first_validation_probe", &payload)?;
+                .event(events::AGENT_STAGE_FIRST_VALIDATION_PROBE, &payload)?;
         }
         self.trace
-            .event("agent.validation_probe.observed", &payload)?;
+            .event(events::AGENT_VALIDATION_PROBE_OBSERVED, &payload)?;
         Ok(())
     }
 

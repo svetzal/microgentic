@@ -347,6 +347,72 @@ fn effects_are_parameters_and_never_looked_up_or_swapped_under_test() {
     );
 }
 
+/// Modules outside [`AGENT_SOURCES`] and [`TOOLS_SOURCES`] that emit or read
+/// trace events.
+const TRACE_EVENT_SOURCES: &[(&str, &str)] = sources![
+    "src/conversation.rs",
+    "src/recovery.rs",
+    "src/residency.rs",
+    "src/retry.rs",
+    "src/trace.rs",
+    "src/trace_analysis.rs",
+    "src/transcript.rs",
+    "examples/provider_benchmark.rs",
+];
+
+/// The event names that `source` defines as `pub const NAME: &str = "value";`,
+/// on one line or two. The schema version and the `tool.` prefix are not event
+/// names.
+fn event_names(source: &str) -> Vec<&str> {
+    source
+        .split("\npub const ")
+        .skip(1)
+        .filter_map(|item| {
+            let (name, rest) = item.split_once(": &str =")?;
+            let value = rest.trim_start().strip_prefix('"')?.split_once('"')?.0;
+            (!["RUNTIME_EVENT_SCHEMA_VERSION", "TOOL_CALL_KIND_PREFIX"].contains(&name))
+                .then_some(value)
+        })
+        .collect()
+}
+
+#[test]
+fn emitters_and_readers_share_the_trace_event_constants() {
+    let names = event_names(include_str!("../src/runtime_events.rs"));
+    for known in [
+        "run.finished",
+        "tool.execute_probe",
+        "agent.validation.repair_depth_hard_failed",
+    ] {
+        assert!(names.contains(&known), "{known} was not found: {names:?}");
+    }
+
+    let mut failures = Vec::new();
+    for (path, source) in TRACE_EVENT_SOURCES
+        .iter()
+        .chain(AGENT_SOURCES)
+        .chain(TOOLS_SOURCES)
+    {
+        let production = strip_test_modules(source);
+        for name in &names {
+            if production.contains(&format!("\"{name}\"")) {
+                failures.push(format!("{path}: {name:?}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "use the constant from `src/runtime_events.rs` for these event names:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn event_names_reads_one_and_two_line_constants_only() {
+    let source = "use a::B;\npub const RUNTIME_EVENT_SCHEMA_VERSION: &str = \"v1\";\npub const A: &str = \"a.one\";\n/// Doc.\npub const B: &str =\n    \"b.two\";\npub const TOOL_CALL_KIND_PREFIX: &str = \"tool.\";\nfn f() { g(\"c.three\") }\n";
+    assert_eq!(event_names(source), ["a.one", "b.two"]);
+}
+
 /// The files behind `source`'s own `mod name;` lines, for a parent module at
 /// `src/<parent>.rs`.
 fn child_module_paths(parent: &str, source: &str) -> Vec<String> {

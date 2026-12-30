@@ -3,6 +3,7 @@ use crate::agent::{AgentRunConfig, AgentRunSummary, Provider};
 pub(crate) use crate::context_snapshot::ContextSnapshot;
 use crate::context_snapshot::RequestFacts;
 use crate::project_io::{ProjectFiles, RunIo};
+use crate::runtime_events as events;
 use anyhow::{Context, Result, bail};
 use mojentic::llm::gateway::ReasoningEffort;
 use mojentic::llm::models::{LlmMessage, MessageRole};
@@ -464,21 +465,21 @@ impl ConversationRun {
     }
 
     pub(crate) fn observe(&self, kind: &str, payload: &Value) {
-        if kind == "context.guidance.nested_injected" {
+        if kind == events::CONTEXT_GUIDANCE_NESTED_INJECTED {
             self.emit(ConversationEvent::GuidanceInjected {
                 path: payload["path"].as_str().unwrap_or_default().into(),
             });
             return;
         }
-        if kind == crate::runtime_events::LLM_PROVIDER_REQUEST_ASSEMBLED {
+        if kind == events::LLM_PROVIDER_REQUEST_ASSEMBLED {
             self.snapshot_request(payload);
             return;
         }
         let message = match kind {
-            "llm.stream.thinking" => {
+            events::LLM_STREAM_THINKING => {
                 format!("Thinking · {} characters", payload["total_thinking_chars"])
             }
-            "llm.context_assembly.ledger" => {
+            events::LLM_CONTEXT_ASSEMBLY_LEDGER => {
                 if let Some(usage) = context_usage(payload) {
                     if let ConversationEvent::ContextUsage { window_tokens, .. } = &usage {
                         let mut requests = self.requests.lock().expect("request tracking poisoned");
@@ -496,12 +497,12 @@ impl ConversationRun {
                         .unwrap_or("unknown")
                 )
             }
-            "llm.stream.progress"
+            events::LLM_STREAM_PROGRESS
                 if payload["accumulated_tool_call_count"].as_u64().unwrap_or(0) > 0 =>
             {
                 "Preparing tool request".into()
             }
-            "llm.progress.status" => {
+            events::LLM_PROGRESS_STATUS => {
                 progress_label(payload["progress_state"].as_str().unwrap_or_default()).into()
             }
             _ => return,

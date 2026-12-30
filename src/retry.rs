@@ -306,8 +306,8 @@ fn inspect_trace(path: &Path, content: &str) -> Result<TraceRetryEvidence> {
                     evidence.failed_repair_cycles += 1;
                 }
             }
-            "agent.terminal.done_observed" => evidence.accepted_done = true,
-            "agent.terminal.fail_observed" => evidence.explicit_fail = true,
+            runtime_events::AGENT_TERMINAL_DONE_OBSERVED => evidence.accepted_done = true,
+            runtime_events::AGENT_TERMINAL_FAIL_OBSERVED => evidence.explicit_fail = true,
             _ => {}
         }
     }
@@ -370,7 +370,7 @@ fn newly_failed_trace(
             if record["payload"]["tool_root"].as_str() == tool_root.to_str() {
                 matching_root = true;
             }
-            if record["kind"].as_str() == Some("run.failed") {
+            if record["kind"].as_str() == Some(runtime_events::RUN_FAILED) {
                 failed = true;
             }
         }

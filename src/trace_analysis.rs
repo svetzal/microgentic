@@ -674,8 +674,8 @@ pub(crate) fn analyze_trace_text(path: &Path, content: &str) -> Result<TraceAnal
             events::AGENT_VALIDATION_PROBE_PHASE_INVALID => {
                 analysis.declared_probe_phase_invalid_count += 1;
             }
-            "llm.context_assembly.ledger" => apply_context_ledger(&mut analysis, payload),
-            "llm.context_assembly.appended" => apply_context_append(&mut analysis, payload),
+            events::LLM_CONTEXT_ASSEMBLY_LEDGER => apply_context_ledger(&mut analysis, payload),
+            events::LLM_CONTEXT_ASSEMBLY_APPENDED => apply_context_append(&mut analysis, payload),
             events::LLM_PROVIDER_REQUEST_ASSEMBLED => {
                 analysis.provider_request_snapshot_count += 1;
             }
@@ -697,11 +697,11 @@ pub(crate) fn analyze_trace_text(path: &Path, content: &str) -> Result<TraceAnal
                     analysis.truncated_response_tool_call_argument_count += 1;
                 }
             }
-            "llm.stream.progress" => {
+            events::LLM_STREAM_PROGRESS => {
                 analysis.stream_progress_events += 1;
             }
-            "llm.progress.status" => apply_progress_status(&mut analysis, payload),
-            "llm.stream.metrics" => apply_stream_metrics(&mut analysis, payload),
+            events::LLM_PROGRESS_STATUS => apply_progress_status(&mut analysis, payload),
+            events::LLM_STREAM_METRICS => apply_stream_metrics(&mut analysis, payload),
             events::TOOL_PAYLOAD_MEASURED => apply_tool_payload(&mut analysis, payload),
             events::TOOL_WRITE_FILE | events::TOOL_EDIT_FILE | events::TOOL_PATCH_FILE => {
                 apply_legacy_mutation(&mut analysis, kind, payload);
@@ -1548,6 +1548,44 @@ mod tests {
             "llm.thinking_only_stream.hard_failed"
         );
         assert_eq!(analysis.status, "failed");
+    }
+
+    /// The names are literals on purpose: stored traces hold them, so changing
+    /// a constant's value must fail here.
+    #[test]
+    fn classifies_each_published_hard_stop_name() {
+        for (kind, reason) in [
+            (
+                "agent.validation.repair_hard_failed",
+                HardStopReason::ValidationRepair,
+            ),
+            (
+                "agent.validation.repair_depth_hard_failed",
+                HardStopReason::ValidationRepairDepth,
+            ),
+            (
+                "agent.turn.empty_response_hard_failed",
+                HardStopReason::EmptyResponse,
+            ),
+            (
+                "agent.inspection_loop.hard_failed",
+                HardStopReason::InspectionLoop,
+            ),
+            (
+                "llm.no_content_stream.hard_failed",
+                HardStopReason::NoContentStream,
+            ),
+        ] {
+            let trace =
+                format!(r#"{{"timestamp":"2026-01-01T00:00:00Z","kind":"{kind}","payload":{{}}}}"#);
+
+            let hard_stop = analyze(&trace)
+                .hard_stop
+                .unwrap_or_else(|| panic!("{kind} must record a hard stop"));
+
+            assert_eq!(hard_stop.reason, reason, "{kind}");
+            assert_eq!(hard_stop.evidence_event, kind);
+        }
     }
 
     #[test]

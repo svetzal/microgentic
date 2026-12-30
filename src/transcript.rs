@@ -1,4 +1,5 @@
 use crate::project_io::{FileKind, ProjectFiles, RunIo};
+use crate::runtime_events as events;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -307,7 +308,10 @@ fn match_evidence(items: &[IndependentEvidence], trace: &Path, label: &str) -> I
 
 fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
     let records = parse_records(path, text)?;
-    if !records.iter().any(|record| record.kind == "run.started") {
+    if !records
+        .iter()
+        .any(|record| record.kind == events::RUN_STARTED)
+    {
         return Ok(None);
     }
     let started = records.first().and_then(|record| record.timestamp);
@@ -323,22 +327,22 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
     for record in records {
         let at = elapsed_seconds(started, record.timestamp);
         match record.kind.as_str() {
-            "run.started" => run_started = record.payload.clone(),
-            "agent.contract.resolved" => {
+            events::RUN_STARTED => run_started = record.payload.clone(),
+            events::AGENT_CONTRACT_RESOLVED => {
                 profile = record
                     .payload
                     .pointer("/resolved/profile/id")
                     .and_then(Value::as_str)
                     .map(str::to_string);
             }
-            "initial_context.assembled" => {
+            events::INITIAL_CONTEXT_ASSEMBLED => {
                 legacy_initial_user_message = record
                     .payload
                     .get("worker_message")
                     .and_then(Value::as_str)
                     .map(str::to_string);
             }
-            "llm.context_assembly.ledger" => {
+            events::LLM_CONTEXT_ASSEMBLY_LEDGER => {
                 let call = ModelCall {
                     index: calls.len() + 1,
                     turn: value_usize(&record.payload, "turn"),
@@ -361,7 +365,7 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
                 calls.push(call);
                 current_call = Some(calls.len() - 1);
             }
-            "llm.provider_request.assembled" => {
+            events::LLM_PROVIDER_REQUEST_ASSEMBLED => {
                 if let Some(index) = current_call
                     && value_usize(&record.payload, "turn") == calls[index].turn
                     && value_usize(&record.payload, "llm_call_depth") == calls[index].depth
@@ -369,7 +373,7 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
                     calls[index].request = Some(record.payload.clone());
                 }
             }
-            "llm.recovery.lifecycle" | "llm.recovery.final_failure" => {
+            events::LLM_RECOVERY_LIFECYCLE | events::LLM_RECOVERY_FINAL_FAILURE => {
                 if let Some(index) = current_call {
                     calls[index].harness.push(EventCard {
                         at,
@@ -392,7 +396,7 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
                     });
                 }
             }
-            "llm.stream.thinking" => {
+            events::LLM_STREAM_THINKING => {
                 if let Some(index) = current_call {
                     let call = &mut calls[index];
                     append_stream_text(
@@ -403,7 +407,7 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
                     );
                 }
             }
-            "agent.stream.chunk" | "llm.stream.content" => {
+            events::AGENT_STREAM_CHUNK | events::LLM_STREAM_CONTENT => {
                 if let Some(index) = current_call {
                     let call = &mut calls[index];
                     append_stream_text(
@@ -414,12 +418,12 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
                     );
                 }
             }
-            "llm.context_assembly.response" => {
+            events::LLM_CONTEXT_ASSEMBLY_RESPONSE => {
                 if let Some(index) = current_call {
                     calls[index].response = record.payload.clone();
                 }
             }
-            crate::runtime_events::LLM_RESPONSE_TOOL_CALL_NORMALIZED => {
+            events::LLM_RESPONSE_TOOL_CALL_NORMALIZED => {
                 if let Some(index) = current_call
                     && value_usize(&record.payload, "turn") == calls[index].turn
                     && value_usize(&record.payload, "llm_call_depth") == calls[index].depth
@@ -429,7 +433,7 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
                         .push(record.payload.clone());
                 }
             }
-            "agent.turn.finished" => {
+            events::AGENT_TURN_FINISHED => {
                 if let Some(index) = current_call
                     && calls[index].assistant.is_empty()
                     && let Some(response) = record.payload.get("response").and_then(Value::as_str)
@@ -442,7 +446,9 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
                 if let Some(index) = current_call {
                     calls[index].tools.push(ToolCard {
                         kind: kind.to_string(),
-                        name: kind.trim_start_matches("tool.").to_string(),
+                        name: kind
+                            .trim_start_matches(events::TOOL_CALL_KIND_PREFIX)
+                            .to_string(),
                         at,
                         summary: tool_summary(kind, &record.payload),
                         success: record.payload.get("success").and_then(Value::as_bool),
@@ -452,7 +458,7 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
             }
             kind if is_harness_event(kind) => {
                 let (mut title, summary) = harness_summary(kind, &record.payload);
-                let severity = if kind == "run.finished" && hard_stop.is_some() {
+                let severity = if kind == events::RUN_FINISHED && hard_stop.is_some() {
                     title = "Harness stopped".to_string();
                     "danger"
                 } else {
@@ -466,7 +472,7 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
                     severity,
                     payload: record.payload.clone(),
                 };
-                if kind == "run.finished" {
+                if kind == events::RUN_FINISHED {
                     final_summary = record
                         .payload
                         .get("final_summary")
@@ -677,19 +683,19 @@ fn label_for_trace(path: &Path) -> String {
 fn is_tool_event(kind: &str) -> bool {
     matches!(
         kind,
-        "tool.list_tree"
-            | "tool.read_file"
-            | "tool.write_file"
-            | "tool.edit_file"
-            | "tool.patch_file"
-            | "tool.shell_command"
-            | "tool.run_probe"
+        events::TOOL_LIST_TREE
+            | events::TOOL_READ_FILE
+            | events::TOOL_WRITE_FILE
+            | events::TOOL_EDIT_FILE
+            | events::TOOL_PATCH_FILE
+            | events::TOOL_SHELL_COMMAND
+            | events::TOOL_EXECUTE_PROBE
     )
 }
 
 fn is_harness_event(kind: &str) -> bool {
-    kind == "run.finished"
-        || kind == "run.failed"
+    kind == events::RUN_FINISHED
+        || kind == events::RUN_FAILED
         || kind.starts_with("agent.validation")
         || kind.starts_with("agent.stage")
         || kind.starts_with("agent.terminal")
@@ -704,7 +710,7 @@ fn is_harness_event(kind: &str) -> bool {
 
 fn tool_summary(kind: &str, payload: &Value) -> String {
     match kind {
-        "tool.shell_command" => {
+        events::TOOL_SHELL_COMMAND => {
             let command = payload
                 .get("command")
                 .and_then(Value::as_str)
@@ -717,12 +723,12 @@ fn tool_summary(kind: &str, payload: &Value) -> String {
                 .map_or("?".to_string(), Value::to_string);
             format!("{} · exit {status}", truncate(command, 96))
         }
-        "tool.write_file" => format!(
+        events::TOOL_WRITE_FILE => format!(
             "{} · {} bytes written",
             payload.get("path").and_then(Value::as_str).unwrap_or("?"),
             value_usize(payload, "bytes_written")
         ),
-        "tool.list_tree" => format!("{} entries", value_usize(payload, "entry_count")),
+        events::TOOL_LIST_TREE => format!("{} entries", value_usize(payload, "entry_count")),
         _ => payload
             .get("path")
             .or_else(|| payload.get("probe_id"))
@@ -734,7 +740,7 @@ fn tool_summary(kind: &str, payload: &Value) -> String {
 
 fn harness_summary(kind: &str, payload: &Value) -> (String, String) {
     match kind {
-        "agent.validation.repair_required" => (
+        events::AGENT_VALIDATION_REPAIR_REQUIRED => (
             "Repair mode entered".to_string(),
             payload
                 .get("failure_text")
@@ -742,14 +748,14 @@ fn harness_summary(kind: &str, payload: &Value) -> (String, String) {
                 .unwrap_or("Validation failed")
                 .to_string(),
         ),
-        "agent.validation.repair_no_action" => (
+        events::AGENT_VALIDATION_REPAIR_NO_ACTION => (
             "Repair turn produced no action".to_string(),
             format!(
                 "Consecutive no-action turns: {}",
                 value_usize(payload, "consecutive_no_action_turns")
             ),
         ),
-        "agent.stage.first_source_mutation" => (
+        events::AGENT_STAGE_FIRST_SOURCE_MUTATION => (
             "First source mutation".to_string(),
             payload
                 .get("paths")
@@ -763,7 +769,7 @@ fn harness_summary(kind: &str, payload: &Value) -> (String, String) {
                 })
                 .unwrap_or_default(),
         ),
-        "agent.validation_probe.observed" => (
+        events::AGENT_VALIDATION_PROBE_OBSERVED => (
             format!(
                 "Validation {}",
                 if payload.get("success").and_then(Value::as_bool) == Some(true) {
@@ -780,7 +786,7 @@ fn harness_summary(kind: &str, payload: &Value) -> (String, String) {
                 180,
             ),
         ),
-        "llm.thinking_only_stream.action_transitioned" => (
+        events::LLM_THINKING_ONLY_STREAM_ACTION_TRANSITIONED => (
             "Thinking cap transitioned to action".to_string(),
             "The next call was constrained toward a concrete action.".to_string(),
         ),
@@ -825,7 +831,7 @@ fn harness_summary(kind: &str, payload: &Value) -> (String, String) {
                     .unwrap_or(false),
             ),
         ),
-        "run.finished" => (
+        events::RUN_FINISHED => (
             "Harness finished".to_string(),
             payload
                 .get("final_summary")
@@ -833,7 +839,7 @@ fn harness_summary(kind: &str, payload: &Value) -> (String, String) {
                 .unwrap_or_default()
                 .to_string(),
         ),
-        "run.failed" => (
+        events::RUN_FAILED => (
             "Harness failed".to_string(),
             payload
                 .get("error")
@@ -851,17 +857,17 @@ fn harness_summary(kind: &str, payload: &Value) -> (String, String) {
 }
 
 fn severity_for(kind: &str, payload: &Value) -> &'static str {
-    if kind.contains("hard_failed") || kind == "run.failed" {
+    if kind.contains("hard_failed") || kind == events::RUN_FAILED {
         "danger"
     } else if payload.get("success").and_then(Value::as_bool) == Some(false)
         || kind.contains("repair")
         || kind.contains("no_action")
-        || kind == "agent.git_stash.done_rejected"
+        || kind == events::AGENT_GIT_STASH_DONE_REJECTED
     {
         "warning"
     } else if payload.get("success").and_then(Value::as_bool) == Some(true)
         || kind.ends_with("resolved")
-        || kind == "run.finished"
+        || kind == events::RUN_FINISHED
     {
         "success"
     } else {
@@ -933,6 +939,29 @@ mod tests {
         assert!(html.contains("\"severity\":\"danger\""));
         assert!(!html.contains("<script src="));
         assert!(!html.contains("<link"));
+    }
+
+    #[test]
+    fn a_declared_probe_call_has_a_tool_card_named_by_its_id() {
+        let trace: String = [
+            json!({"timestamp":"2026-01-01T00:00:00Z","kind":"run.started","payload":{}}),
+            json!({"timestamp":"2026-01-01T00:00:01Z","kind":"llm.context_assembly.ledger","payload":{"turn":1,"llm_call_depth":0}}),
+            json!({"timestamp":"2026-01-01T00:00:02Z","kind":"tool.execute_probe","payload":{"probe_id":"unit-tests","success":true}}),
+        ]
+        .iter()
+        .map(|record| format!("{record}\n"))
+        .collect();
+
+        let session = parse_session(Path::new("run.jsonl"), &trace)
+            .unwrap()
+            .expect("the trace records a run");
+
+        let [card] = session.calls[0].tools.as_slice() else {
+            panic!("expected one tool card: {:?}", session.calls[0].tools);
+        };
+        assert_eq!(card.name, "execute_probe");
+        assert_eq!(card.summary, "unit-tests");
+        assert_eq!(card.success, Some(true));
     }
 
     fn trace(model: &str) -> String {

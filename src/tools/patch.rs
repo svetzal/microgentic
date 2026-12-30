@@ -4,6 +4,7 @@ use super::patch_text::{patch_path_names, patch_strip_level};
 use super::text_edit::mutation_receipt;
 use super::{PatchFallbackSnapshot, ToolScope, required_str, to_mojentic_error};
 use crate::project_io::{CommandFailure, CommandRequest, ProjectFiles, ProjectIo};
+use crate::runtime_events as events;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use mojentic::llm::tools::{FunctionDescriptor, LlmTool, ToolDescriptor, ToolRunCtx};
@@ -32,7 +33,8 @@ impl LlmTool for PatchFileTool {
             Ok(value) => value.clone(),
             Err(error) => json!({ "error": error.to_string() }),
         };
-        self.scope.trace_tool_event("tool.patch_file", payload);
+        self.scope
+            .trace_tool_event(events::TOOL_PATCH_FILE, payload);
         result
     }
 

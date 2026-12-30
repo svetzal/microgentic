@@ -2,6 +2,7 @@
 //! per file and mutation epoch.
 
 use super::context_ledger::{estimate_tokens, message_chars};
+use crate::runtime_events as events;
 use crate::trace::TraceRecorder;
 use anyhow::Result;
 use mojentic::llm::models::{LlmMessage, LlmToolCall, MessageRole};
@@ -238,7 +239,7 @@ fn retain_latest_file_observation_epochs(
     *messages = retained;
     if removed_projection_count > 0 {
         trace.event(
-            "llm.context_assembly.superseded_file_observations_removed",
+            events::LLM_CONTEXT_ASSEMBLY_SUPERSEDED_FILE_OBSERVATIONS_REMOVED,
             serde_json::json!({
                 "schema_version": "latest_file_observation.v1",
                 "turn": turn,
@@ -371,7 +372,7 @@ fn flush_file_observation_epoch(
     let retained_chars = candidate.iter().map(message_chars).sum::<usize>();
     output.extend(candidate);
     trace.event(
-        "llm.context_assembly.file_observations_coalesced",
+        events::LLM_CONTEXT_ASSEMBLY_FILE_OBSERVATIONS_COALESCED,
         serde_json::json!({
             "schema_version": "file_observation_coalescing.v2",
             "turn": turn,

@@ -16,6 +16,7 @@ use super::{
     hard_stop_error,
 };
 use crate::outcome::HardStopCause;
+use crate::runtime_events as events;
 use anyhow::Result;
 use futures::StreamExt;
 use mojentic::error::MojenticError;
@@ -192,7 +193,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
             since_observable_progress: Duration::ZERO,
         };
         trace.event(
-            "llm.progress.status",
+            events::LLM_PROGRESS_STATUS,
             stream_events::progress_status(&facts, &progress, opening, &projection, None, false),
         )?;
         trace.event(
@@ -251,7 +252,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
         );
         let automatic_interrupt = decision == StreamDecision::Stalled;
         self.trace(
-            "llm.progress.status",
+            events::LLM_PROGRESS_STATUS,
             stream_events::progress_status(
                 &self.facts,
                 &self.progress,
@@ -308,7 +309,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
         self.content.push_str(chunk);
         response.push_str(chunk);
         self.trace(
-            "agent.stream.chunk",
+            events::AGENT_STREAM_CHUNK,
             stream_events::content_chunk(&self.facts, &self.progress, chunk),
         )?;
         self.context.request.trace.stream_content(chunk);
@@ -356,7 +357,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
             action_intent_signal_for_profile(&self.action_intent_buffer, self.context.profile),
         );
         self.trace(
-            "llm.stream.thinking",
+            events::LLM_STREAM_THINKING,
             stream_events::thinking_chunk(&self.facts, &self.progress, thinking),
         )?;
         match decision {
@@ -366,7 +367,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
                     &self.progress,
                     &self.action_intent_buffer,
                 );
-                self.trace("agent.action_boundary.interrupted", &interrupt)?;
+                self.trace(events::AGENT_ACTION_BOUNDARY_INTERRUPTED, &interrupt)?;
                 self.turn_stream.action_boundary_interrupted = Some(interrupt);
             }
             StreamDecision::TransitionThinkingOnly => self.trace(
@@ -392,7 +393,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
             frame.thinking_chars > 0,
         );
         self.trace(
-            "llm.stream.progress",
+            events::LLM_STREAM_PROGRESS,
             stream_events::progress_frame(&self.facts, &self.progress, frame),
         )?;
         if decision != StreamDecision::InterruptRepairWithoutContent {
@@ -400,7 +401,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
         }
         self.turn_stream.repair_no_content_interrupted = true;
         self.trace(
-            "agent.validation.repair_no_content_interrupted",
+            events::AGENT_VALIDATION_REPAIR_NO_CONTENT_INTERRUPTED,
             stream_events::repair_no_content_interrupted(
                 &self.facts,
                 &self.progress,
@@ -418,7 +419,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
             .progress
             .observe_metrics(metrics.eval_count.unwrap_or_default() as usize);
         self.trace(
-            "llm.stream.metrics",
+            events::LLM_STREAM_METRICS,
             stream_events::metrics(&self.facts, &self.progress, &metrics),
         )?;
         if let Some(sample) = throughput_sample(&self.facts, &metrics, request.progress.now()) {
@@ -428,7 +429,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
         self.terminal_metrics = Some(metrics);
         if decision == StreamDecision::HardStopNoContent {
             self.trace(
-                "llm.no_content_stream.hard_failed",
+                events::LLM_NO_CONTENT_STREAM_HARD_FAILED,
                 stream_events::no_content_hard_failed(&self.facts, &self.progress),
             )?;
             return Err(hard_stop_error(
@@ -477,7 +478,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
             residency.reference_text(trace, &self.content, self.facts.turn)?;
         }
         self.trace(
-            "llm.context_assembly.response",
+            events::LLM_CONTEXT_ASSEMBLY_RESPONSE,
             stream_events::response(
                 &self.facts,
                 &self.progress,

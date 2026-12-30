@@ -60,6 +60,7 @@ use self::turn_policy::{
 use self::validation_ledger::{RequestedValidationLedger, RequestedValidationStatus};
 use crate::outcome::{HardStopCause, RunOutcome, WithheldGate};
 use crate::project_io::{ProjectFiles, RunIo};
+use crate::runtime_events as events;
 use crate::tools::{
     FileFingerprint, SuccessfulValidationSnapshot, ToolPolicySnapshot, ToolScope,
     ValidationRepairSnapshot,
@@ -762,7 +763,7 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
             ),
         )?;
         trace.event(
-            "agent.turn.started",
+            events::AGENT_TURN_STARTED,
             serde_json::json!({
                 "turn": turn,
                 "max_iterations": config.max_iterations,
@@ -858,7 +859,7 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
             remove_prior_reasoning_checkpoints(&mut self.messages)
         };
         trace.event(
-            "agent.turn.finished",
+            events::AGENT_TURN_FINISHED,
             serde_json::json!({
                 "turn": turn,
                 "response": response,
@@ -947,7 +948,7 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
                 total_shell_probes_after_turn: policy.total_shell_probes,
             });
         if let Some(record) = &repair_no_action {
-            trace.event("agent.validation.repair_no_action", record)?;
+            trace.event(events::AGENT_VALIDATION_REPAIR_NO_ACTION, record)?;
             if record.escalation_required {
                 trace.event("agent.validation.repair_escalated", record)?;
             }
@@ -1036,7 +1037,7 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
                     let record = finished.repair_no_action.as_ref().expect(
                         "this cause comes from the runtime decision the record is built from",
                     );
-                    trace.event("agent.validation.repair_hard_failed", record)?;
+                    trace.event(events::AGENT_VALIDATION_REPAIR_HARD_FAILED, record)?;
                     repair_hard_failure_summary(record)
                 }
                 HardStopCause::RepairDepth => repair_depth_failure_summary(
@@ -1050,7 +1051,7 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
                         "this cause comes from the runtime decision the record is built from",
                     );
                     trace.event("agent.action_boundary.no_action", record)?;
-                    trace.event("agent.action_boundary.hard_failed", record)?;
+                    trace.event(events::AGENT_ACTION_BOUNDARY_HARD_FAILED, record)?;
                     action_boundary_no_action_failure_summary(record)
                 }
                 HardStopCause::ThinkingOnly => {
@@ -1067,7 +1068,7 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
                         }),
                     )?;
                     trace.event(
-                        "agent.turn.hidden_only_no_action_hard_failed",
+                        events::AGENT_TURN_HIDDEN_ONLY_NO_ACTION_HARD_FAILED,
                         serde_json::json!({
                             "turn": turn,
                             "consecutive_hidden_only_no_action_turns": turns,
@@ -1090,7 +1091,7 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
                     )?;
                     let summary = empty_response_hard_failure_summary(turn, empty);
                     trace.event(
-                        "agent.turn.empty_response_hard_failed",
+                        events::AGENT_TURN_EMPTY_RESPONSE_HARD_FAILED,
                         serde_json::json!({
                             "turn": turn,
                             "consecutive_empty_responses": empty,
@@ -1328,7 +1329,7 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
                         let comparison = comparison
                             .as_ref()
                             .expect("only a stash comparison closes this gate");
-                        trace.event("agent.git_stash.done_rejected", comparison)?;
+                        trace.event(events::AGENT_GIT_STASH_DONE_REJECTED, comparison)?;
                         self.final_summary =
                             "FAIL unresolved Git stash state at completion".to_string();
                         comparison.prompt()
@@ -1613,7 +1614,7 @@ fn trace_run_failed(
     goal_file: &Path,
 ) -> Result<()> {
     trace.event(
-        "run.failed",
+        events::RUN_FAILED,
         serde_json::json!({
             "phase": phase,
             "turn": turn,
@@ -1822,9 +1823,9 @@ async fn stream_response<G: LlmGateway + ?Sized>(
         if let Some(residency) = trace.residency() {
             residency.annotate_ledger(&mut ledger_record, &messages, active_tools, turn);
         }
-        trace.value_event("llm.context_assembly.ledger", ledger_record)?;
+        trace.value_event(events::LLM_CONTEXT_ASSEMBLY_LEDGER, ledger_record)?;
         if let Some(decision) = repair_depth_decision(rounds.repair_active(), &ledger) {
-            trace.event("agent.validation.repair_depth_hard_failed", &decision)?;
+            trace.event(events::AGENT_VALIDATION_REPAIR_DEPTH_HARD_FAILED, &decision)?;
             trace_stream_finished(trace, turn, &stream.totals, depth, Some(&decision))?;
             return Ok(stream.into_result(messages, rounds.into_ledger(), Some(decision), false));
         }
@@ -1961,7 +1962,7 @@ async fn run_tool_round<G: LlmGateway + ?Sized>(
     let assistant_chars = message_chars(&assistant_message);
     messages.push(assistant_message);
     trace.event(
-        "llm.context_assembly.appended",
+        events::LLM_CONTEXT_ASSEMBLY_APPENDED,
         serde_json::json!({
             "turn": turn,
             "llm_call_depth": depth,
@@ -1992,7 +1993,7 @@ async fn run_tool_round<G: LlmGateway + ?Sized>(
         let tool_message_chars = message_chars(&tool_message);
         messages.push(tool_message);
         trace.event(
-            "llm.context_assembly.appended",
+            events::LLM_CONTEXT_ASSEMBLY_APPENDED,
             serde_json::json!({
                 "turn": turn,
                 "llm_call_depth": depth,
@@ -2011,7 +2012,7 @@ async fn run_tool_round<G: LlmGateway + ?Sized>(
         )?;
         trace.tool_finished(call, tool_result.ok, &tool_result.content);
         if let Some(decision) = inspections.observe(turn, depth, call, &tool_result, *profile) {
-            trace.event("agent.inspection_loop.hard_failed", &decision)?;
+            trace.event(events::AGENT_INSPECTION_LOOP_HARD_FAILED, &decision)?;
             return Err(hard_stop_error(
                 HardStopCause::InspectionLoop,
                 inspection_loop_failure_summary(&decision),
@@ -2073,7 +2074,7 @@ async fn run_tool_round<G: LlmGateway + ?Sized>(
         for file in nested.take_for(&arguments) {
             let message = crate::guidance::nested_message(&file);
             trace.event(
-                "context.guidance.nested_injected",
+                events::CONTEXT_GUIDANCE_NESTED_INJECTED,
                 serde_json::json!({
                     "turn": turn,
                     "llm_call_depth": depth,

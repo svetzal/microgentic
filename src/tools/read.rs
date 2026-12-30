@@ -3,6 +3,7 @@
 use super::text_edit::select_lines;
 use super::workspace_view::{TreeCollectContext, collect_tree};
 use super::{ToolScope, limit_text, required_str, to_mojentic_error};
+use crate::runtime_events as events;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use mojentic::llm::tools::{FunctionDescriptor, LlmTool, ToolDescriptor, ToolRunCtx};
@@ -31,7 +32,7 @@ impl LlmTool for ReadFileTool {
             Ok(value) => value.clone(),
             Err(error) => json!({ "error": error.to_string() }),
         };
-        self.scope.trace_tool_event("tool.read_file", payload);
+        self.scope.trace_tool_event(events::TOOL_READ_FILE, payload);
         result
     }
 
@@ -122,7 +123,7 @@ impl LlmTool for ListTreeTool {
             Ok(value) => value.clone(),
             Err(error) => json!({ "error": error.to_string() }),
         };
-        self.scope.trace_tool_event("tool.list_tree", payload);
+        self.scope.trace_tool_event(events::TOOL_LIST_TREE, payload);
         result
     }
 

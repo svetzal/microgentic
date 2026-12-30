@@ -28,6 +28,7 @@ use crate::context_window::ContextWindow;
 use crate::guidance::{
     Discovery, GuidanceFile, NESTED_MESSAGE_PREFIX, SECTION_HEADING, Scope, Status,
 };
+use crate::runtime_events as events;
 use crate::trace::TraceRecorder;
 use anyhow::Result;
 use mojentic::llm::models::{LlmMessage, MessageRole};
@@ -331,7 +332,7 @@ impl Residency {
             ("context.residency.demoted", event)
         };
         match kind {
-            "llm.context_assembly.tool_result_compacted" => {
+            events::LLM_CONTEXT_ASSEMBLY_TOOL_RESULT_COMPACTED => {
                 let mechanism = if payload["effective_repair_handoff"] == true {
                     "repair_packet_compaction"
                 } else {
@@ -347,7 +348,7 @@ impl Residency {
                     }),
                 )]
             }
-            "llm.context_assembly.file_observations_coalesced" => payload["files"]
+            events::LLM_CONTEXT_ASSEMBLY_FILE_OBSERVATIONS_COALESCED => payload["files"]
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default()
@@ -363,7 +364,7 @@ impl Residency {
                     )
                 })
                 .collect(),
-            "llm.context_assembly.superseded_file_observations_removed" => vec![demoted(
+            events::LLM_CONTEXT_ASSEMBLY_SUPERSEDED_FILE_OBSERVATIONS_REMOVED => vec![demoted(
                 common(Kind::FileObservation, "superseded_file_observation_removal"),
                 json!({"removed_projection_count": payload["removed_projection_count"]}),
             )],

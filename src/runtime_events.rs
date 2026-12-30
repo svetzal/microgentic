@@ -7,12 +7,21 @@
 //! kind, with a doc comment describing the payload fields the analyzer
 //! consumes.
 //!
-//! Every constant here names an event the runtime *already* emits (via
-//! [`crate::trace::Trace::event`] in `agent.rs`/`tools.rs`) **except** the
-//! two documented as additive-only below. Adding a name here never changes
-//! when or why the runtime prompts, permits actions, validates, repairs,
-//! interrupts, or stops — it only gives the analyzer a stable string to
-//! match instead of an inline literal.
+//! The code that emits an event and the code that reads it must both use the
+//! constant here, so that a name cannot differ between them. Tests and stored
+//! fixtures keep the literal names, because they pin the published format.
+//!
+//! Most constants name an event the runtime emits (via
+//! [`crate::trace::TraceRecorder::event`]). The others are:
+//!
+//! - [`AGENT_RUN_MANUAL_STOP`] and [`AGENT_INDEPENDENT_VALIDATION_OBSERVED`],
+//!   reserved for facts the runtime does not record itself.
+//! - The `semantic_context.*` names and
+//!   [`LLM_THINKING_ONLY_STREAM_HARD_FAILED`], kept only to read older traces.
+//! - [`LLM_STREAM_CONTENT`], which only the `provider_benchmark` example emits.
+//!
+//! Adding a name here never changes when or why the runtime prompts, permits
+//! actions, validates, repairs, interrupts, or stops.
 
 use crate::runtime::{RuntimeEvent, TerminalToken};
 use serde::Serialize;
@@ -121,7 +130,7 @@ pub fn legacy_trace_events(event: &RuntimeEvent) -> Vec<LegacyTraceEvent> {
     match event {
         RuntimeEvent::RunStarted => one(RUN_STARTED, json!({})),
         RuntimeEvent::RunFinished => one(RUN_FINISHED, json!({})),
-        RuntimeEvent::TurnStarted { turn } => one("agent.turn.started", json!({ "turn": turn })),
+        RuntimeEvent::TurnStarted { turn } => one(AGENT_TURN_STARTED, json!({ "turn": turn })),
         RuntimeEvent::ModelCallStarted { turn, depth } => one(
             "llm.call.started",
             json!({ "turn": turn, "llm_call_depth": depth }),
@@ -136,7 +145,7 @@ pub fn legacy_trace_events(event: &RuntimeEvent) -> Vec<LegacyTraceEvent> {
             one("llm.tool_call.observed", json!({ "name": name }))
         }
         RuntimeEvent::ModelNoContent => one("llm.no_content_stream.observed", json!({})),
-        RuntimeEvent::ToolRead { path } => one("tool.read_file", json!({ "path": path })),
+        RuntimeEvent::ToolRead { path } => one(TOOL_READ_FILE, json!({ "path": path })),
         RuntimeEvent::ToolMutation {
             paths,
             evidence_invalidating_paths,
@@ -179,10 +188,10 @@ pub fn legacy_trace_events(event: &RuntimeEvent) -> Vec<LegacyTraceEvent> {
             }),
         ),
         RuntimeEvent::ActionBoundaryInterrupted { turn } => {
-            one("agent.action_boundary.interrupted", json!({ "turn": turn }))
+            one(AGENT_ACTION_BOUNDARY_INTERRUPTED, json!({ "turn": turn }))
         }
         RuntimeEvent::RepairNoContentInterrupted { turn } => one(
-            "agent.validation.repair_no_content_interrupted",
+            AGENT_VALIDATION_REPAIR_NO_CONTENT_INTERRUPTED,
             json!({ "turn": turn }),
         ),
         RuntimeEvent::RepairDepthExceeded { turn, reason } => one(
@@ -201,7 +210,7 @@ pub fn legacy_trace_events(event: &RuntimeEvent) -> Vec<LegacyTraceEvent> {
             probed,
             ..
         } => one(
-            "agent.turn.finished",
+            AGENT_TURN_FINISHED,
             json!({
                 "turn": turn,
                 "content": content,
@@ -211,8 +220,8 @@ pub fn legacy_trace_events(event: &RuntimeEvent) -> Vec<LegacyTraceEvent> {
             }),
         ),
         RuntimeEvent::TerminalToken { token } => match token {
-            TerminalToken::Done => one("agent.terminal.done_observed", json!({})),
-            TerminalToken::Fail => one("agent.terminal.fail_observed", json!({})),
+            TerminalToken::Done => one(AGENT_TERMINAL_DONE_OBSERVED, json!({})),
+            TerminalToken::Fail => one(AGENT_TERMINAL_FAIL_OBSERVED, json!({})),
         },
         RuntimeEvent::ManualStop { reason } => {
             one(AGENT_RUN_MANUAL_STOP, json!({ "reason": reason }))
@@ -245,7 +254,8 @@ pub const RUN_FAILED: &str = "run.failed";
 /// Emitted the first time any tool call other than the accounting echo
 /// [`TOOL_PAYLOAD_MEASURED`] is observed. Any `tool.*` kind qualifies:
 /// [`TOOL_WRITE_FILE`], [`TOOL_EDIT_FILE`], [`TOOL_PATCH_FILE`],
-/// [`TOOL_SHELL_COMMAND`], `tool.read_file`, `tool.list_tree`.
+/// [`TOOL_SHELL_COMMAND`], [`TOOL_READ_FILE`], [`TOOL_LIST_TREE`],
+/// [`TOOL_EXECUTE_PROBE`].
 pub const TOOL_CALL_KIND_PREFIX: &str = "tool.";
 
 /// Accounting echo emitted alongside every real tool event with estimated
@@ -271,6 +281,16 @@ pub const TOOL_PATCH_FILE: &str = "tool.patch_file";
 /// `validation_probe` (bool), `status` (process exit code), `success`
 /// (bool), `repair_required` (present/non-null when a repair is active).
 pub const TOOL_SHELL_COMMAND: &str = "tool.shell_command";
+
+/// A file read. Payload field consumed: `path`.
+pub const TOOL_READ_FILE: &str = "tool.read_file";
+
+/// A directory listing. Payload field consumed: `entry_count`.
+pub const TOOL_LIST_TREE: &str = "tool.list_tree";
+
+/// A declared validation probe run by its ID. Payload fields consumed: `path`,
+/// `probe_id`, `success`.
+pub const TOOL_EXECUTE_PROBE: &str = "tool.execute_probe";
 
 /// Emitted the first time a write or shell mutation touches a path the
 /// runtime classifies as requiring validation. Payload fields: `action`
@@ -302,6 +322,40 @@ pub const AGENT_VALIDATION_PROBE_PHASE_OBSERVED: &str = "agent.validation_probe.
 /// decoded. Payload fields: `probe_id`, `command_family`, `stream`, `reason`,
 /// and `marker_preview`.
 pub const AGENT_VALIDATION_PROBE_PHASE_INVALID: &str = "agent.validation_probe.phase_invalid";
+
+/// A failed validation put the run into repair. Payload field consumed:
+/// `failure_text`.
+pub const AGENT_VALIDATION_REPAIR_REQUIRED: &str = "agent.validation.repair_required";
+
+/// A repair turn ended without an edit or a probe. Payload field consumed:
+/// `consecutive_no_action_turns`.
+pub const AGENT_VALIDATION_REPAIR_NO_ACTION: &str = "agent.validation.repair_no_action";
+
+/// A repair call was interrupted because its progress frames carried no
+/// content. No reader consumes its payload fields.
+pub const AGENT_VALIDATION_REPAIR_NO_CONTENT_INTERRUPTED: &str =
+    "agent.validation.repair_no_content_interrupted";
+
+/// A turn started. Payload field shared by every emitter: `turn`.
+pub const AGENT_TURN_STARTED: &str = "agent.turn.started";
+
+/// A turn ended. Payload field consumed: `response`, which stands in for the
+/// assistant text when no stream chunk was recorded.
+pub const AGENT_TURN_FINISHED: &str = "agent.turn.finished";
+
+/// A call was interrupted because its reasoning kept announcing an action
+/// without taking it. Payload field shared by every emitter: `turn`.
+pub const AGENT_ACTION_BOUNDARY_INTERRUPTED: &str = "agent.action_boundary.interrupted";
+
+/// The run accepted a DONE token. The payload is empty.
+pub const AGENT_TERMINAL_DONE_OBSERVED: &str = "agent.terminal.done_observed";
+
+/// The run observed a FAIL token. The payload is empty.
+pub const AGENT_TERMINAL_FAIL_OBSERVED: &str = "agent.terminal.fail_observed";
+
+/// A DONE token was withheld because the Git stash differed from its state at
+/// the start of the run. No reader consumes its payload fields.
+pub const AGENT_GIT_STASH_DONE_REJECTED: &str = "agent.git_stash.done_rejected";
 
 /// Escalated hard-stop: repeated action-boundary interrupts without source
 /// mutation or validation. Maps to
@@ -369,6 +423,72 @@ pub const LLM_RESPONSE_TOOL_CALL_NORMALIZED: &str = "llm.response.tool_call.norm
 /// batch. Its aggregate count can be compared with normalized per-call events
 /// to detect incomplete response evidence.
 pub const LLM_STREAM_TOOL_CALLS_COMPLETED: &str = "llm.stream.tool_calls_completed";
+
+/// Emitted before each model call with the compact measurement of its context.
+/// Payload fields consumed: `turn`, `llm_call_depth`, `estimated_tokens`,
+/// `utilization`, `pressure_band`, `delta_chars_from_previous_call`,
+/// `assembly_policy`, `transcript_policy`, `components`, `known_window`,
+/// `residency`.
+pub const LLM_CONTEXT_ASSEMBLY_LEDGER: &str = "llm.context_assembly.ledger";
+
+/// A message was added to the context during a turn. Payload fields consumed:
+/// `component`, `message_chars` (`content_chars` in older traces).
+pub const LLM_CONTEXT_ASSEMBLY_APPENDED: &str = "llm.context_assembly.appended";
+
+/// A model call finished. Readers keep the payload whole, as the summary of the
+/// response.
+pub const LLM_CONTEXT_ASSEMBLY_RESPONSE: &str = "llm.context_assembly.response";
+
+/// A retained tool result was replaced with a summary. Payload fields consumed:
+/// `turn`, `llm_call_depth`, `message_index`, `tool_name`,
+/// `original_estimated_tokens`, `retained_estimated_tokens`,
+/// `effective_repair_handoff`.
+pub const LLM_CONTEXT_ASSEMBLY_TOOL_RESULT_COMPACTED: &str =
+    "llm.context_assembly.tool_result_compacted";
+
+/// Retained file reads were combined into one observation. Payload fields
+/// consumed: `turn`, `llm_call_depth`, `epoch`, `files`.
+pub const LLM_CONTEXT_ASSEMBLY_FILE_OBSERVATIONS_COALESCED: &str =
+    "llm.context_assembly.file_observations_coalesced";
+
+/// File observations that a later one replaced were removed. Payload fields
+/// consumed: `turn`, `llm_call_depth`, `removed_projection_count`.
+pub const LLM_CONTEXT_ASSEMBLY_SUPERSEDED_FILE_OBSERVATIONS_REMOVED: &str =
+    "llm.context_assembly.superseded_file_observations_removed";
+
+/// Guidance for a nested directory was added to the context. Payload field
+/// consumed: `path`.
+pub const CONTEXT_GUIDANCE_NESTED_INJECTED: &str = "context.guidance.nested_injected";
+
+/// A provider progress frame arrived. Payload field consumed:
+/// `accumulated_tool_call_count`.
+pub const LLM_STREAM_PROGRESS: &str = "llm.stream.progress";
+
+/// A periodic check of a model call's progress. Payload fields consumed:
+/// `progress_state`, `runner_activity_evidence`, `runner_activity`.
+pub const LLM_PROGRESS_STATUS: &str = "llm.progress.status";
+
+/// The provider reported the metrics of a call. Payload fields consumed:
+/// `eval_count`, `tokens_per_second`, `packet_type`, `expected_output_tokens`.
+pub const LLM_STREAM_METRICS: &str = "llm.stream.metrics";
+
+/// A chunk of surfaced reasoning. Payload fields consumed: `preview`, `chars`,
+/// `total_thinking_chars`.
+pub const LLM_STREAM_THINKING: &str = "llm.stream.thinking";
+
+/// A chunk of assistant text. Payload fields consumed: `preview`, `chars`.
+pub const AGENT_STREAM_CHUNK: &str = "agent.stream.chunk";
+
+/// A chunk of assistant text from the `provider_benchmark` example. Readers
+/// treat it as [`AGENT_STREAM_CHUNK`].
+pub const LLM_STREAM_CONTENT: &str = "llm.stream.content";
+
+/// A provider request changed state during recovery. Payload fields consumed:
+/// `transition`, `failure`.
+pub const LLM_RECOVERY_LIFECYCLE: &str = "llm.recovery.lifecycle";
+
+/// A provider request failed for good. Payload field consumed: `failure`.
+pub const LLM_RECOVERY_FINAL_FAILURE: &str = "llm.recovery.final_failure";
 
 /// Additive, documented-only event: **not currently emitted by the
 /// runtime**. Reserved for an explicit operator-initiated stop (as opposed

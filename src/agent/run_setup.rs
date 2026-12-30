@@ -17,6 +17,7 @@ use crate::guidance::NestedGuidance;
 use crate::initial_context::InitialContextPacket;
 use crate::profile::DomainProfile;
 use crate::project_io::{ProjectFiles, RunIo};
+use crate::runtime_events as events;
 use crate::tools::{FileFingerprint, ToolScope, ToolSurface, tools_for_profile};
 use crate::trace::TraceRecorder;
 use anyhow::{Context, Result};
@@ -459,7 +460,7 @@ fn trace_run_started(
     trace: &TraceRecorder,
 ) -> Result<()> {
     trace.event(
-        "run.started",
+        events::RUN_STARTED,
         serde_json::json!({
             "experiment_dir": input.experiment_dir,
             "tool_root": input.tool_root,
@@ -924,7 +925,7 @@ pub(super) async fn finish_run(run: PreparedRun, end: LoopEnd) -> Result<AgentRu
         checks,
         harness_source_state,
     };
-    trace.event("run.finished", &summary)?;
+    trace.event(events::RUN_FINISHED, &summary)?;
     trace.conversation_checkpoint(&messages);
     Ok(summary)
 }

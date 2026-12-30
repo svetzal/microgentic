@@ -1,6 +1,7 @@
 //! Worker request recovery, operator admission, and credential-safe persistence.
 //! The Mojentic engine owns retries; this module never replays an agent or a tool.
 use crate::project_io::{CommandRequest, ProjectIo, RunIo};
+use crate::runtime_events as events;
 use crate::{sha256::sha256_hex, trace::TraceRecorder};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -465,7 +466,7 @@ impl Evidence {
     }
     fn event(&self, kind: &str, value: Value) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.final_failure_recorded |= kind == "llm.recovery.final_failure";
+        state.final_failure_recorded |= kind == events::LLM_RECOVERY_FINAL_FAILURE;
         if let Some(trace) = &state.trace
             && trace.event(kind, value).is_err()
         {
@@ -593,7 +594,7 @@ impl Evidence {
             .is_err()
         {
             self.event(
-                "llm.recovery.final_failure",
+                events::LLM_RECOVERY_FINAL_FAILURE,
                 json!({"outcome":"terminal_evidence_drain_failed"}),
             );
             bail!("request cancellation did not retain terminal lifecycle evidence");
@@ -615,7 +616,7 @@ impl Evidence {
                 .final_failure_recorded
             {
                 self.event(
-                    "llm.recovery.final_failure",
+                    events::LLM_RECOVERY_FINAL_FAILURE,
                     json!({"outcome":"observer_failed"}),
                 );
             }
@@ -646,7 +647,7 @@ impl LifecycleObserver for Evidence {
                 value["identifying_metadata_redacted"] = json!(true);
             }
         }
-        self.event("llm.recovery.lifecycle", value);
+        self.event(events::LLM_RECOVERY_LIFECYCLE, value);
         if let Some(identity) = &event.identity {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(
@@ -954,7 +955,7 @@ impl<G: RecoveryCompletion> WorkerGateway<G> {
                     || contaminated
                     || self.call.cancellation.is_cancelled()
                 {
-                    self.evidence.event("llm.recovery.final_failure", json!({"outcome": if contaminated { "interrupted" } else if self.call.cancellation.is_cancelled() { "cancelled" } else { "observer_failed" }, "report": response.report, "credential_redacted": contaminated}));
+                    self.evidence.event(events::LLM_RECOVERY_FINAL_FAILURE, json!({"outcome": if contaminated { "interrupted" } else if self.call.cancellation.is_cancelled() { "cancelled" } else { "observer_failed" }, "report": response.report, "credential_redacted": contaminated}));
                     return Err(mojentic::error::MojenticError::GatewayError(
                         "safe worker completion rejected".into(),
                     ));
@@ -970,7 +971,7 @@ impl<G: RecoveryCompletion> WorkerGateway<G> {
                             .and_then(|failure| failure.identity.as_ref())
                     }));
                 self.evidence
-                    .event("llm.recovery.final_failure", json!({"error": error}));
+                    .event(events::LLM_RECOVERY_FINAL_FAILURE, json!({"error": error}));
                 if self.evidence.finish().is_err() {
                     self.evidence.event(
                         "llm.recovery.capture_failure",
@@ -1198,7 +1199,7 @@ impl<G: RecoveryCompletion> LlmGateway for WorkerGateway<G> {
                                     || evidence.failed()
                                     || cancellation.is_cancelled()
                                 {
-                                    evidence.event("llm.recovery.final_failure", json!({"outcome": if contaminated { "interrupted" } else if cancellation.is_cancelled() { "cancelled" } else { "observer_failed" }, "report": response.report, "credential_redacted": contaminated}));
+                                    evidence.event(events::LLM_RECOVERY_FINAL_FAILURE, json!({"outcome": if contaminated { "interrupted" } else if cancellation.is_cancelled() { "cancelled" } else { "observer_failed" }, "report": response.report, "credential_redacted": contaminated}));
                                     // No metrics for a rejected completion: the agent
                                     // must read the rejection, not a no-content stop.
                                     ready.push_back(Err(
@@ -1230,7 +1231,7 @@ impl<G: RecoveryCompletion> LlmGateway for WorkerGateway<G> {
                                     },
                                 ));
                                 evidence.event(
-                                    "llm.recovery.final_failure",
+                                    events::LLM_RECOVERY_FINAL_FAILURE,
                                     json!({"error": error, "credential_redacted": contaminated}),
                                 );
                                 if evidence.finish().is_err() {

@@ -2,6 +2,7 @@
 //! `submit_acceptance_evidence`.
 
 use super::{ToolScope, required_array, required_str, to_mojentic_error};
+use crate::runtime_events as events;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use mojentic::llm::tools::{FunctionDescriptor, LlmTool, ToolDescriptor, ToolRunCtx};
@@ -118,7 +119,8 @@ impl LlmTool for ExecuteProbeTool {
             Ok(value) => value.clone(),
             Err(error) => json!({ "error": error.to_string() }),
         };
-        self.scope.trace_tool_event("tool.execute_probe", payload);
+        self.scope
+            .trace_tool_event(events::TOOL_EXECUTE_PROBE, payload);
         result
     }
 

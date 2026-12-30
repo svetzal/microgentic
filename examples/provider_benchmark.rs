@@ -1,4 +1,5 @@
 //! Controlled Mojentic gateway probes; no adaptive coding policy or shell access.
+use adaptive_agent_harness::runtime_events as events;
 use adaptive_agent_harness::trace::TraceRecorder;
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
@@ -146,11 +147,11 @@ impl Probe<'_> {
         };
         config.validate_reasoning()?;
         let serialized = serde_json::to_string(messages)?;
-        self.trace.event("llm.context_assembly.ledger",json!({"turn":1,"llm_call_depth":depth,
+        self.trace.event(events::LLM_CONTEXT_ASSEMBLY_LEDGER,json!({"turn":1,"llm_call_depth":depth,
             "assembly_policy":"controlled_append_only","message_count":messages.len(),
             "message_chars":serialized.chars().count(),"common_serialized_prefix_chars":shared_prefix(&self.previous,&serialized),
             "benchmark_phase":label}))?;
-        self.trace.event("llm.provider_request.assembled",json!({"turn":1,"llm_call_depth":depth,
+        self.trace.event(events::LLM_PROVIDER_REQUEST_ASSEMBLED,json!({"turn":1,"llm_call_depth":depth,
             "provider":self.cfg.provider,"model":self.cfg.model,"messages":messages,
             "tools":tools.iter().map(|t| t.descriptor()).collect::<Vec<_>>(),
             "completion":{"num_ctx":262144,"max_tokens":config.max_tokens,"num_predict":config.max_tokens,"temperature":config.temperature,"reasoning_effort":config.reasoning_effort,"reasoning_profile":config.reasoning_profile,"preserve_reasoning":config.preserve_reasoning}}))?;
@@ -176,7 +177,7 @@ impl Probe<'_> {
                     if !s.is_empty() {
                         first.get_or_insert(start.elapsed().as_secs_f64());
                     }
-                    self.trace.event("llm.stream.content",json!({"turn":1,"llm_call_depth":depth,"text":s,"chars":s.chars().count(),"truncated":false}))?;
+                    self.trace.event(events::LLM_STREAM_CONTENT,json!({"turn":1,"llm_call_depth":depth,"text":s,"chars":s.chars().count(),"truncated":false}))?;
                     content += &s;
                 }
                 StreamChunk::Thinking(s) => {
@@ -184,7 +185,7 @@ impl Probe<'_> {
                     if self.cfg.preserve_reasoning {
                         reasoning_content += &s;
                     }
-                    self.trace.event("llm.stream.thinking",json!({"turn":1,"llm_call_depth":depth,"text":s,"chars":s.chars().count(),"truncated":false}))?;
+                    self.trace.event(events::LLM_STREAM_THINKING,json!({"turn":1,"llm_call_depth":depth,"text":s,"chars":s.chars().count(),"truncated":false}))?;
                 }
                 StreamChunk::ToolCalls(c) => {
                     if !c.is_empty() {
@@ -197,13 +198,13 @@ impl Probe<'_> {
             }
         }
         for (index, call) in calls.iter().enumerate() {
-            self.trace.event("llm.response.tool_call.normalized",json!({
+            self.trace.event(events::LLM_RESPONSE_TOOL_CALL_NORMALIZED,json!({
             "turn":1,"llm_call_depth":depth,"response_index":index,"tool_call_id":call.id,
             "tool_name":call.name,"arguments_json":serde_json::to_string(&call.arguments)?,"arguments_complete":true}))?;
         }
         let row = json!({"call":depth,"phase":label,"duration_seconds":start.elapsed().as_secs_f64(),
             "first_gateway_action_seconds":first,"content":content,"thinking_chars":thinking,"tool_calls":calls,"metrics":metrics});
-        self.trace.event("llm.context_assembly.response",json!({"turn":1,"llm_call_depth":depth,
+        self.trace.event(events::LLM_CONTEXT_ASSEMBLY_RESPONSE,json!({"turn":1,"llm_call_depth":depth,
             "duration_ms":start.elapsed().as_millis(),"content_chars":content.chars().count(),"thinking_chars":thinking,
             "tool_call_count":calls.len(),"benchmark_phase":label}))?;
         self.rows.push(row);
@@ -351,10 +352,10 @@ async fn main() -> Result<()> {
     );
     std::fs::create_dir(&cfg.output)?;
     let trace = TraceRecorder::create(&cfg.output.join("traces"))?;
-    trace.event("run.started",json!({"model":cfg.model,"provider":cfg.provider,"benchmark":cfg.workload,"reasoning_effort":cfg.reasoning_effort,"reasoning_profile":cfg.reasoning_profile,"preserve_reasoning":cfg.preserve_reasoning,"max_tokens":cfg.max_tokens,"temperature":cfg.temperature}))?;
+    trace.event(events::RUN_STARTED,json!({"model":cfg.model,"provider":cfg.provider,"benchmark":cfg.workload,"reasoning_effort":cfg.reasoning_effort,"reasoning_profile":cfg.reasoning_profile,"preserve_reasoning":cfg.preserve_reasoning,"max_tokens":cfg.max_tokens,"temperature":cfg.temperature}))?;
     match run(&cfg, &trace).await {
         Ok(result) => {
-            trace.event("run.finished", &result)?;
+            trace.event(events::RUN_FINISHED, &result)?;
             std::fs::write(
                 cfg.output.join("result.json"),
                 serde_json::to_vec_pretty(&result)?,
@@ -364,7 +365,7 @@ async fn main() -> Result<()> {
         }
         Err(e) => {
             let result = json!({"status":"provider_or_measurement_error","error":e.to_string()});
-            trace.event("run.failed", &result)?;
+            trace.event(events::RUN_FAILED, &result)?;
             std::fs::write(
                 cfg.output.join("result.json"),
                 serde_json::to_vec_pretty(&result)?,

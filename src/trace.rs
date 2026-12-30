@@ -1,4 +1,5 @@
 use crate::project_io::{AppendFile, Clock, ProjectFiles, RunIo};
+use crate::runtime_events as events;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -118,7 +119,7 @@ impl TraceRecorder {
     }
 
     pub fn value_event(&self, kind: &str, mut payload: Value) -> Result<()> {
-        if kind == "llm.context_assembly.ledger"
+        if kind == events::LLM_CONTEXT_ASSEMBLY_LEDGER
             && let Some(conversation) = &self.conversation
         {
             conversation.label_ledger(&mut payload);

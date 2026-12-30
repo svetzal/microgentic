@@ -24,6 +24,11 @@ The release workflow publishes each version's section as its GitHub release note
   conversation now runs in `/bin/bash`, or in `/bin/sh` when there is no Bash.
   Before, it always ran in `/bin/sh`.
 
+### Fixed
+
+- Transcripts show the calls to declared probes (`execute_probe`). Before, they
+  left them out.
+
 ## [0.11.0] - 2026-12-09
 
 ### Changed

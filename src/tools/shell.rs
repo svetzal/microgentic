@@ -3,6 +3,7 @@
 use super::workspace_view::changed_shell_mutation_paths;
 use super::{ToolScope, required_str, to_mojentic_error};
 use crate::project_io::{CommandFailure, CommandRequest, PIPEFAIL_PREAMBLE};
+use crate::runtime_events as events;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use mojentic::llm::tools::{FunctionDescriptor, LlmTool, ToolDescriptor, ToolRunCtx};
@@ -32,7 +33,8 @@ impl LlmTool for ShellCommandTool {
             Ok(value) => value.clone(),
             Err(error) => json!({ "error": error.to_string() }),
         };
-        self.scope.trace_tool_event("tool.shell_command", payload);
+        self.scope
+            .trace_tool_event(events::TOOL_SHELL_COMMAND, payload);
         result
     }
 

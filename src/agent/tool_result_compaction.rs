@@ -4,6 +4,7 @@ use super::TranscriptPolicy;
 use super::context_ledger::{estimate_prompt_tokens, estimate_tokens, pressure_band};
 use super::file_observations::FILE_OBSERVATION_PREFIX;
 use super::stream_events::limit_preview;
+use crate::runtime_events as events;
 use crate::trace::TraceRecorder;
 use anyhow::Result;
 use mojentic::llm::models::{LlmMessage, MessageRole};
@@ -114,7 +115,7 @@ pub(super) fn compact_retained_tool_results(
         let retained_chars = summary.len();
         message.content = Some(summary);
         trace.event(
-            "llm.context_assembly.tool_result_compacted",
+            events::LLM_CONTEXT_ASSEMBLY_TOOL_RESULT_COMPACTED,
             serde_json::json!({
                 "turn": turn,
                 "llm_call_depth": llm_call_depth,
