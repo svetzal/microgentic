@@ -26,12 +26,19 @@ Publishing needs user authorization. A direct request to publish supplies it.
 3. Move the `Unreleased` entries in `CHANGELOG.md` under a new `[VERSION] - DATE`
    section and update the comparison links. Packaging fails without that
    section, and the release workflow publishes it as the GitHub release notes.
-4. Run the checks in `AGENTS.md`.
+4. Run the gates in `AGENTS.md`, then the integration suite. Do not release if
+   either fails. `AGENTS.md` states what `TMPDIR` must not contain.
+
+   ```sh
+   cargo test --locked --all-features --tests --no-fail-fast -- --ignored --skip replay_preserved
+   ```
+
 5. Commit the release preparation.
 6. Push the commit to `main`, and create and push an annotated `vVERSION` tag
    at that commit. The tag starts the release workflow. Do not wait for the
    `main` CI run first: the release workflow runs the same platform checks and
-   publishes nothing unless all of them pass.
+   publishes nothing unless all of them pass. It does not run the integration
+   suite, so step 4 must have passed on this commit's code.
 7. Install the release locally with Cargo (see `AGENTS.md`) and continue work.
    Let both workflow runs finish; never cancel them.
 8. Later, when the release workflow has passed, download the archives and
@@ -45,8 +52,11 @@ new patch version rather than replacing the tag.
 
 The tag must match the Cargo version. The workflow checks formatting, lint,
 tests, collection validation, and installed binaries on native runners.
-It publishes assets only after all platform jobs pass. Each release build embeds
-`MICROGENTIC_RELEASE_REVISION`; development builds retain live-checkout provenance.
+It publishes assets only after all platform jobs pass. The integration suite is
+not one of those jobs: it runs every night on the same platforms
+(`.github/workflows/nightly.yml`) and by hand in step 4. Each release build
+embeds `MICROGENTIC_RELEASE_REVISION`; development builds retain live-checkout
+provenance.
 Release packaging refuses a dirty source checkout or mismatched revision.
 
 The tap update is a separate, reviewed commit. The release workflow needs no

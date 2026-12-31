@@ -1,6 +1,7 @@
 //! Integration suite: the real executable's exit status and configuration
-//! file. It starts processes and writes temporary files, so it runs only on
-//! request:
+//! file. It starts processes and writes temporary files, so it runs every
+//! night and before each release, never in the build gates. To run just this
+//! suite:
 //!
 //! `cargo test --all-features --test microgentic_cli -- --ignored`
 //!

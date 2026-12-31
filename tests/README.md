@@ -7,7 +7,17 @@ Tests do no I/O (Stacey, 2026-12-14). The gate
 no terminals or sockets, reads and writes no files, reads no environment
 variables and uses no real clock or sleep. A test that needs a real terminal
 or OS process is an integration test: it carries
-`#[ignore = "integration: <what it needs>"]` and runs only on request.
+`#[ignore = "integration: <what it needs>"]` and runs every night and
+before every release, never in the build gates. One command runs every suite in
+the table:
+
+```sh
+cargo test --locked --all-features --tests --no-fail-fast -- --ignored --skip replay_preserved
+```
+
+`.github/workflows/nightly.yml` runs it on each shipped platform and reports a
+failure in an issue assigned to the repository owner. The commands in the table
+run one suite each, for diagnosis.
 
 | Integration suite | Command | What it needs |
 | --- | --- | --- |
@@ -17,8 +27,8 @@ or OS process is an integration test: it carries
 | Unix descendant timeouts | `cargo test --locked --all-features --lib tools::tests::descendant_timeout:: -- --ignored` | A shell, `mkfifo`, and process groups |
 | Ignored lib tests | `cargo test --locked --all-features --lib -- --ignored --skip replay_preserved` | A shell, `patch`, Git, named pipes, process groups, symbolic links and file locks |
 
-The two `replay_preserved` lib tests also need a preserved trace, named by
-`HARNESS_FILE_OBSERVATION_REPLAY_TRACE`.
+The two `replay_preserved` lib tests stay manual, because they need a preserved
+trace, named by `HARNESS_FILE_OBSERVATION_REPLAY_TRACE`.
 
 Files and commands go through the gateways in `src/project_io.rs`. Its `memory`
 module holds the in-memory project and the scripted commands that the gate's
@@ -805,7 +815,7 @@ terminal, starts a process, reads the environment or touches a file.
 
 Run the Unix input wait cases in process with scripted polls and simulated
 time. The ignored executable journeys exercise actual terminal input and
-hang-up wiring on demand.
+hang-up wiring in the integration suite. These commands run just those cases:
 
 ```sh
 cargo test --locked --all-features --lib tui::input::tests
@@ -878,7 +888,8 @@ persistence and the inputs to the Git and guidance refreshes.
 The executable check exercises rereading an edited agent file and saving effort
 through the real filesystem adapter. It compares the saved conversation payload
 and confirms that clearing leaves the conversation and config files' bytes
-intact. It uses a socket-free worker gateway and runs on demand:
+intact. It uses a socket-free worker gateway and runs in the integration
+suite. To run just this check:
 
 ```sh
 cargo test --locked --all-features --test tui tui_session_commands_use_the_real_files -- --ignored --exact

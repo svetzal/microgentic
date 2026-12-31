@@ -1,6 +1,7 @@
 //! Integration suite: the conversation on a real pseudo-terminal, with its
 //! real worker processes, session files and signals. It needs a terminal and
-//! starts processes, so it runs only on request:
+//! starts processes, so it runs every night and before each release, never in
+//! the build gates. To run just this suite:
 //!
 //! `cargo test --all-features --test tui -- --ignored`
 //!

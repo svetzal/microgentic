@@ -1,6 +1,7 @@
 //! Integration suite: real CLI signal dispatch with a socket-free gateway and
 //! pipe handshakes. It starts processes, creates named pipes and sends
-//! signals, so it runs only on request:
+//! signals, so it runs every night and before each release, never in the build
+//! gates. To run just this suite:
 //!
 //! `cargo test --all-features --test termination -- --ignored`
 #![cfg(all(

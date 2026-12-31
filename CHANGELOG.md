@@ -17,9 +17,8 @@ The release workflow publishes each version's section as its GitHub release note
   change.
 - The test suite that runs on every build and in the gates does no I/O. The
   conversation's screens, keys and commands are tested in process. Tests that
-  need a real terminal or process run only on request, with
-  `cargo test --all-features --test tui -- --ignored` (also `termination` and
-  `microgentic_cli`). The conversation's behavior does not change.
+  need a real terminal or process run every night and before each release, and a
+  nightly failure opens an issue. The conversation's behavior does not change.
 - When `$SHELL` is unset or is not a file, a `!` shell command in the
   conversation now runs in `/bin/bash`, or in `/bin/sh` when there is no Bash.
   Before, it always ran in `/bin/sh`.

@@ -62,23 +62,31 @@ through the gateways in `src/project_io.rs`; its `memory` module has the
 in-memory project and the scripted commands that tests use.
 
 A test that needs a real terminal or OS process is an integration test. Mark it
-`#[ignore = "integration: <what it needs>"]`; it runs only when someone asks for
-it, never in the gates. A test that skips itself when a tool is missing is an
-integration test too. Keep these few. The integration suites are
-`tests/tui.rs`, `tests/termination.rs`, `tests/microgentic_cli.rs` and the
-ignored lib tests. The `replay_preserved` lib tests also need a preserved
-trace, named by `HARNESS_FILE_OBSERVATION_REPLAY_TRACE`:
+`#[ignore = "integration: <what it needs>"]`; it runs every night and
+before every release, never in the build gates. A test that skips itself when a
+tool is missing is an integration test too. Keep these few. The integration
+suites are `tests/tui.rs`, `tests/termination.rs`, `tests/microgentic_cli.rs`
+and the ignored lib tests. One command runs them all:
 
 ```sh
-cargo test --locked --all-features --lib -- --ignored --skip replay_preserved
-cargo test --all-features --test tui -- --ignored
-cargo test --all-features --test termination -- --ignored
-cargo test --all-features --test microgentic_cli -- --ignored
+cargo test --locked --all-features --tests --no-fail-fast -- --ignored --skip replay_preserved
 ```
 
+`.github/workflows/nightly.yml` runs that command every night on each shipped
+platform. A failure opens or updates the issue "Nightly integration suite
+failed", assigned to the repository owner. Before a release, run the command
+yourself as well as the gates above. `TMPDIR` must have no `.git`, `.jj` or
+`Cargo.toml` in it or in any directory above it; tests that need a directory
+outside a project fail there.
+
+The two `replay_preserved` lib tests stay manual, because they need a preserved
+trace, named by `HARNESS_FILE_OBSERVATION_REPLAY_TRACE`.
+
+The single-test commands below are for diagnosis.
+
 The Unix descendant-timeout checks use a real shell, FIFO readiness, and process
-groups, with Tokio's clock paused and advanced by the test. Run both ignored
-paths on demand:
+groups, with Tokio's clock paused and advanced by the test. To run just both
+ignored paths:
 
 ```sh
 cargo test --locked --all-features --lib tools::tests::descendant_timeout:: -- --ignored
@@ -91,7 +99,7 @@ Unix input polling runs in process with
 `cargo test --locked --all-features --lib tui::input::tests`.
 `interrupted_wait_only_spends_the_remaining_timeout_and_returns_idle` and
 `typed_input_is_ready_on_the_first_poll` use scripted poll results and
-simulated time. Run the executable terminal input and hang-up checks on demand:
+simulated time. To run just the executable terminal input and hang-up checks:
 
 ```sh
 cargo test --locked --all-features --test tui tui_opens_without_a_provider_and_restores_the_terminal -- --ignored --exact
@@ -107,7 +115,7 @@ cargo test --locked --all-features --test tui tui_session_commands_use_the_real_
 The `trace::tests::public_recorder_writes_scripted_timestamps_and_events_in_order`
 and `trace::tests::public_recorders_number_collisions_and_preserve_the_existing_trace`
 tests drive the public recorder with in-memory project files and scripted UTC
-times. Run the real-filesystem exclusive-create check on demand:
+times. To run just the real-filesystem exclusive-create check:
 
 ```sh
 cargo test --locked --all-features --lib trace::tests::rapid_and_concurrent_recorders_share_a_directory -- --ignored --exact

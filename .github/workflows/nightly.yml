@@ -1,0 +1,50 @@
+name: Nightly integration suite
+
+on:
+  schedule:
+    - cron: '17 7 * * *'
+  workflow_dispatch:
+    inputs:
+      rehearse_report:
+        description: Report a failure even when the suite passes, to check that the report arrives
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    uses: ./.github/workflows/integration.yml
+
+  report:
+    name: Report the failure
+    needs: integration
+    # always() also reports a suite that timed out or was cancelled.
+    if: ${{ always() && (needs.integration.result != 'success' || inputs.rehearse_report) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ASSIGNEE: ${{ github.repository_owner }}
+          RESULT: ${{ needs.integration.result }}
+          REHEARSAL: ${{ inputs.rehearse_report }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title='Nightly integration suite failed'
+          body="Integration suite result: $RESULT. Run: $RUN_URL"
+          if [ "$REHEARSAL" = true ]; then
+            body="Rehearsal of the failure report. $body"
+          fi
+          issue=$(gh issue list --state open --limit 1000 --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body" --assignee "$ASSIGNEE"
+          fi
