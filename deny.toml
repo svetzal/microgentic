@@ -1,0 +1,31 @@
+# Supply-chain policy for `cargo deny --locked check`, a required gate.
+# Accepting an advisory is the owner's decision: do not add an `ignore` list.
+
+[graph]
+# Every target, not only the ones released, and every feature.
+all-features = true
+
+[advisories]
+# By default cargo-deny says nothing of these in transitive dependencies.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

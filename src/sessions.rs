@@ -6,7 +6,7 @@ use crate::{
     project_io::{HeldLock, ProjectFiles, RunIo},
 };
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use mojentic::llm::{
     CompletionConfig, LlmGateway, LlmMessage, gateway::ReasoningEffort, models::MessageRole,
 };
@@ -89,7 +89,8 @@ pub(crate) struct Listing {
     pub(crate) id: String,
     pub(crate) project: PathBuf,
     pub(crate) model: String,
-    pub(crate) updated_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::timestamps::serialize")]
+    pub(crate) updated_at: Timestamp,
     pub(crate) status: &'static str,
     pub(crate) intent: String,
     pub(crate) intent_source: &'static str,
@@ -141,15 +142,16 @@ pub(crate) fn list(
                 } else {
                     "ready"
                 };
+            let modified = files
+                .metadata(&path)?
+                .modified
+                .context("reading the session's modification time")?;
             Ok(Listing {
                 id: id.clone(),
                 project: state.root,
                 model: state.model,
-                updated_at: files
-                    .metadata(&path)?
-                    .modified
-                    .context("reading the session's modification time")?
-                    .into(),
+                updated_at: Timestamp::try_from(modified)
+                    .context("converting the session's modification time")?,
                 status,
                 intent,
                 intent_source,

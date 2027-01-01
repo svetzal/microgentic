@@ -156,7 +156,7 @@ fn runtime_reducer_and_policy_are_effect_free() {
         "use std::fs",
         "use std::process",
         "use std::time",
-        "use chrono",
+        "use jiff",
         "use tracing",
         "crate::trace::",
         "crate::profile::",
@@ -164,7 +164,7 @@ fn runtime_reducer_and_policy_are_effect_free() {
         // Effects can also arrive by full path or through a parent module.
         ".await",
         "Instant::now",
-        "Utc::now",
+        "Timestamp::now",
         "std::env",
         "TraceRecorder",
         "ToolScope",

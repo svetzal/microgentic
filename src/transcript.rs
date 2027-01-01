@@ -1,7 +1,7 @@
 use crate::project_io::{FileKind, ProjectFiles, RunIo};
 use crate::runtime_events as events;
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -117,7 +117,7 @@ struct EventCard {
 
 #[derive(Debug)]
 struct TraceRecord {
-    timestamp: Option<DateTime<Utc>>,
+    timestamp: Option<Timestamp>,
     kind: String,
     payload: Value,
 }
@@ -640,16 +640,14 @@ fn append_stream_text(
     }
 }
 
-fn parse_time(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|timestamp| timestamp.with_timezone(&Utc))
+fn parse_time(value: &str) -> Option<Timestamp> {
+    value.parse().ok()
 }
 
-fn elapsed_seconds(start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>) -> Option<f64> {
+fn elapsed_seconds(start: Option<Timestamp>, end: Option<Timestamp>) -> Option<f64> {
     start
         .zip(end)
-        .map(|(start, end)| (end - start).num_milliseconds() as f64 / 1_000.0)
+        .map(|(start, end)| end.duration_since(start).as_millis() as f64 / 1_000.0)
 }
 
 fn value_usize(value: &Value, key: &str) -> usize {

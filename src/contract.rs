@@ -11,11 +11,11 @@
 //! Two adapters populate a [`ResolvedRunContract`]:
 //!
 //! - The **legacy coding adapter**
-//!   ([`crate::profile::coding::resolve_legacy_coding_contract`], moved
+//!   (`crate::profile::coding::resolve_legacy_coding_contract`, moved
 //!   there in Slice 3 — see `GENERALIZATION_PLAN.md`) wraps today's
 //!   shell-fence scraping so existing `task.md` files keep working
 //!   unchanged.
-//! - The **explicit adapter** ([`resolve_explicit_contract`]) parses a
+//! - The **explicit adapter** (`resolve_explicit_contract`) parses a
 //!   `SuppliedExplicitContract` JSON document, validates it fully before any
 //!   effect, and resolves it using declared probe IDs/commands instead of
 //!   scraping.

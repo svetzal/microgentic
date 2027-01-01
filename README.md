@@ -108,7 +108,16 @@ locations, traces, benchmark mode, and research controls. Its source is in
 cargo build
 cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
+cargo test --locked --doc --all-features
+RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features
+cargo llvm-cov --locked --all-targets --all-features --summary-only --fail-under-lines 90
+cargo deny --locked check
 ```
+
+The last two commands need
+[`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov) and
+[`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny). `cargo deny` also
+needs network access.
 
 The end-to-end tests are Rust and run under `cargo test`. `tests/tui.rs`
 drives the real TUI in a pseudo-terminal and reads the rendered screen.

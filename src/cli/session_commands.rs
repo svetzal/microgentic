@@ -97,7 +97,7 @@ fn session_lines(sessions: &[Listing]) -> Vec<String> {
             "{} · {} · {} UTC",
             session.id,
             session.status,
-            session.updated_at.format("%Y-%m-%d %H:%M")
+            session.updated_at.strftime("%Y-%m-%d %H:%M")
         ));
         lines.push(format!("  {}", session.intent));
         lines.push(format!(
@@ -128,7 +128,7 @@ mod tests {
             id: "session-AbCd12".to_string(),
             project: PathBuf::from("/work/my\nproject"),
             model: "small  model".to_string(),
-            updated_at: chrono::DateTime::UNIX_EPOCH,
+            updated_at: jiff::Timestamp::UNIX_EPOCH,
             status: "waiting",
             intent: "Fix the parser".to_string(),
             intent_source: "message",

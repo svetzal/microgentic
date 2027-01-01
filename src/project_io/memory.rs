@@ -10,25 +10,25 @@ use std::time::Duration;
 /// A time of day that moves only by its own step, once per reading.
 #[derive(Debug)]
 pub(crate) struct SteppingClock {
-    next: Mutex<DateTime<Utc>>,
-    step: chrono::Duration,
+    next: Mutex<Timestamp>,
+    step: Duration,
 }
 
 impl SteppingClock {
-    pub(crate) fn new(start: DateTime<Utc>, step: chrono::Duration) -> Self {
+    pub(crate) fn new(start: Timestamp, step: Duration) -> Self {
         Self {
             next: Mutex::new(start),
             step,
         }
     }
 
-    pub(crate) fn fixed(at: DateTime<Utc>) -> Self {
-        Self::new(at, chrono::Duration::zero())
+    pub(crate) fn fixed(at: Timestamp) -> Self {
+        Self::new(at, Duration::ZERO)
     }
 }
 
 impl Clock for SteppingClock {
-    fn utc_now(&self) -> DateTime<Utc> {
+    fn utc_now(&self) -> Timestamp {
         let mut next = self.next.lock().expect("clock mutex poisoned");
         let now = *next;
         *next += self.step;
@@ -296,7 +296,7 @@ impl MemoryProject {
                     Err(missing())
                 }
             },
-            clock: Arc::new(SteppingClock::fixed(DateTime::UNIX_EPOCH)),
+            clock: Arc::new(SteppingClock::fixed(Timestamp::UNIX_EPOCH)),
             models: Arc::new(NoModels),
             watch_termination: |_| Ok(tokio::spawn(async {})),
         }

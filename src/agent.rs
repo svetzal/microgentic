@@ -2097,8 +2097,8 @@ async fn run_tool_round<G: LlmGateway + ?Sized>(
     Ok(())
 }
 
-fn stream_correlation_id(turn: usize, now: chrono::DateTime<chrono::Utc>) -> String {
-    format!("harness-turn-{turn}-{}", now.timestamp_millis())
+fn stream_correlation_id(turn: usize, now: jiff::Timestamp) -> String {
+    format!("harness-turn-{turn}-{}", now.as_millisecond())
 }
 
 fn prune_superseded_agent_loop_guidance(
@@ -6067,7 +6067,7 @@ mod tests {
     struct FakeProgress {
         samples: StdMutex<Vec<ThroughputSample>>,
         activity: RunnerActivitySample,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     }
 
     impl Default for FakeProgress {
@@ -6075,7 +6075,7 @@ mod tests {
             Self {
                 samples: StdMutex::new(Vec::new()),
                 activity: inactive_runner(),
-                now: chrono::DateTime::UNIX_EPOCH,
+                now: jiff::Timestamp::UNIX_EPOCH,
             }
         }
     }
@@ -6099,7 +6099,7 @@ mod tests {
             Duration::from_secs(DEFAULT_PROGRESS_STATUS_INTERVAL_SECONDS)
         }
 
-        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        fn now(&self) -> jiff::Timestamp {
             self.now
         }
     }

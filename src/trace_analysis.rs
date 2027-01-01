@@ -2,7 +2,7 @@ use crate::project_io::{ProjectFiles, RunIo};
 use crate::provenance::HarnessSourceState;
 use crate::runtime_events as events;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -299,8 +299,7 @@ pub struct ValidationCommandSummary {
 /// narrative notes or invoking matrix-specific classification code.
 ///
 /// Variants are checked in the order they are declared below; the first
-/// matching rule wins. See [`crate::trace_analysis::classify_outcome`] for
-/// the precedence.
+/// matching rule wins. See `classify_outcome` for the precedence.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RunOutcome {
@@ -721,7 +720,7 @@ pub(crate) fn analyze_trace_text(path: &Path, content: &str) -> Result<TraceAnal
     }
     analysis.runtime_seconds = first_timestamp
         .zip(last_timestamp)
-        .map(|(first, last)| (last - first).num_milliseconds() as f64 / 1000.0);
+        .map(|(first, last)| last.duration_since(first).as_millis() as f64 / 1000.0);
     analysis.provider_request_trace_complete = analysis.llm_call_count > 0
         && analysis.provider_request_snapshot_count == analysis.llm_call_count;
     analysis.response_tool_call_trace_complete = (analysis.response_tool_call_batch_count > 0
@@ -1050,10 +1049,8 @@ fn value_usize(payload: &Value, key: &str) -> Option<usize> {
     payload[key].as_u64().map(|value| value as usize)
 }
 
-fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|timestamp| timestamp.with_timezone(&Utc))
+fn parse_timestamp(value: &str) -> Option<Timestamp> {
+    value.parse().ok()
 }
 
 fn pressure_rank(band: &str) -> u8 {

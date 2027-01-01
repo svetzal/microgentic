@@ -499,7 +499,7 @@ impl<'a, G: LlmGateway + ?Sized> CallRun<'a, G> {
 fn throughput_sample(
     facts: &CallFacts<'_>,
     metrics: &StreamMetrics,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: jiff::Timestamp,
 ) -> Option<ThroughputSample> {
     Some(ThroughputSample {
         timestamp,

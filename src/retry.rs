@@ -481,7 +481,7 @@ fn next_summary_path(io: &RunIo, dir: &Path) -> Result<PathBuf> {
     io.files()
         .create_dir_all(dir)
         .with_context(|| format!("creating retry summary directory {}", dir.display()))?;
-    let timestamp = io.clock.utc_now().format("%Y%m%dT%H%M%S%.9fZ");
+    let timestamp = io.clock.utc_now().strftime("%Y%m%dT%H%M%S%.9fZ");
     Ok(dir.join(format!("sequence-{timestamp}.json")))
 }
 

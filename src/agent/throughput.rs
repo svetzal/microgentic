@@ -21,7 +21,8 @@ pub(super) struct ModelProgressProjection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ThroughputSample {
-    pub(super) timestamp: chrono::DateTime<chrono::Utc>,
+    #[serde(serialize_with = "crate::timestamps::serialize")]
+    pub(super) timestamp: jiff::Timestamp,
     pub(super) model: String,
     pub(super) provider: String,
     pub(super) host_signature: String,
@@ -128,7 +129,7 @@ pub(super) fn host_signature() -> String {
 #[cfg(test)]
 pub(super) fn throughput_record(provider: &str, tokens_per_second: f64) -> ThroughputSample {
     ThroughputSample {
-        timestamp: chrono::DateTime::UNIX_EPOCH,
+        timestamp: jiff::Timestamp::UNIX_EPOCH,
         model: "same-model".into(),
         provider: provider.into(),
         host_signature: "host".into(),

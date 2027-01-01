@@ -8,7 +8,7 @@ use super::throughput::{ThroughputSample, append_throughput_sample, read_through
 use crate::project_io::RunIo;
 use anyhow::Result;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ pub(super) trait ProgressSource: Send + Sync {
     async fn runner_activity(&self) -> RunnerActivitySample;
     /// How often to check a quiet stream.
     fn status_interval(&self) -> Duration;
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
 }
 
 /// The throughput registry file, this host's processes and the system clock.
@@ -50,7 +50,7 @@ impl ProgressSource for SystemProgress {
         )
     }
 
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         self.io.clock.utc_now()
     }
 }

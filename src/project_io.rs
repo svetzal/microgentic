@@ -8,8 +8,8 @@ use crate::openai_compatible::Dialect;
 use crate::provenance::HarnessSourceState;
 use crate::signals::StopRequest;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use jiff::Timestamp;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::fs::TryLockError;
@@ -614,15 +614,15 @@ fn signal_child(pid: Option<u32>, whole_group: bool, signal: CommandSignal) {
 
 /// The time of day. Durations come from Tokio's clock, which tests pause.
 pub(crate) trait Clock: Debug + Send + Sync {
-    fn utc_now(&self) -> DateTime<Utc>;
+    fn utc_now(&self) -> Timestamp;
 }
 
 #[derive(Debug)]
 pub(crate) struct SystemClock;
 
 impl Clock for SystemClock {
-    fn utc_now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn utc_now(&self) -> Timestamp {
+        Timestamp::now()
     }
 }
 

@@ -34,6 +34,26 @@
       "name": "docs",
       "command": "mdbook build book",
       "required": true
+    },
+    {
+      "name": "doctest",
+      "command": "cargo test --locked --doc --all-features",
+      "required": true
+    },
+    {
+      "name": "rustdoc",
+      "command": "RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features",
+      "required": true
+    },
+    {
+      "name": "coverage",
+      "command": "cargo llvm-cov --locked --all-targets --all-features --summary-only --fail-under-lines 90",
+      "required": true
+    },
+    {
+      "name": "supply-chain",
+      "command": "cargo deny --locked check",
+      "required": true
     }
   ],
   "verification": {

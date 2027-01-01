@@ -1,7 +1,7 @@
 use crate::project_io::{AppendFile, Clock, ProjectFiles, RunIo};
 use crate::runtime_events as events;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -88,7 +88,7 @@ impl TraceRecorder {
             path: PathBuf::from("in-memory-trace.jsonl"),
             sink: Mutex::new(Sink::Memory(Vec::new())),
             clock: Arc::new(crate::project_io::memory::SteppingClock::fixed(
-                DateTime::UNIX_EPOCH,
+                Timestamp::UNIX_EPOCH,
             )),
             secrets: Vec::new(),
             conversation: None,
@@ -225,8 +225,8 @@ const MAX_TRACE_NAME_ATTEMPTS: usize = 1000;
 /// has nanosecond precision so names sort in start order, which transcripts
 /// rely on. `attempt` 0 is the plain name; later attempts add `_01`, `_02`,
 /// and so on, which sort after the plain name and in order.
-fn trace_file_name(started: DateTime<Utc>, attempt: usize) -> String {
-    let stamp = started.format("%Y%m%dT%H%M%S%.9fZ");
+fn trace_file_name(started: Timestamp, attempt: usize) -> String {
+    let stamp = started.strftime("%Y%m%dT%H%M%S%.9fZ");
     match attempt {
         0 => format!("run-{stamp}.jsonl"),
         n => format!("run-{stamp}_{n:02}.jsonl"),
@@ -240,7 +240,7 @@ fn trace_file_name(started: DateTime<Utc>, attempt: usize) -> String {
 fn create_unique_trace(
     files: &dyn ProjectFiles,
     dir: &Path,
-    started: DateTime<Utc>,
+    started: Timestamp,
 ) -> Result<(PathBuf, Box<dyn AppendFile>)> {
     for attempt in 0..MAX_TRACE_NAME_ATTEMPTS {
         let path = dir.join(trace_file_name(started, attempt));
@@ -256,7 +256,7 @@ fn create_unique_trace(
     anyhow::bail!(
         "creating a trace file in {}: {MAX_TRACE_NAME_ATTEMPTS} names for {} already exist",
         dir.display(),
-        started.format("%Y%m%dT%H%M%S%.9fZ")
+        started.strftime("%Y%m%dT%H%M%S%.9fZ")
     )
 }
 
@@ -274,7 +274,8 @@ pub(crate) fn end_open_stderr_line() {
 
 #[derive(Debug, Serialize)]
 struct TraceEvent<'a> {
-    timestamp: DateTime<Utc>,
+    #[serde(serialize_with = "crate::timestamps::serialize")]
+    timestamp: Timestamp,
     kind: &'a str,
     payload: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -291,16 +292,15 @@ pub fn error_payload(error: &anyhow::Error) -> Value {
 mod tests {
     use super::*;
     use crate::project_io::memory::{MemoryProject, SteppingClock};
-    use chrono::TimeZone;
     use std::collections::BTreeSet;
+    use std::time::Duration;
 
-    fn instant() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 17, 9, 30, 5).unwrap()
-            + chrono::Duration::nanoseconds(123_456_789)
+    fn instant() -> Timestamp {
+        "2026-10-17T09:30:05.123456789Z".parse().unwrap()
     }
 
     /// The project's `RunIo` at `instant()`, moving on by `step` per reading.
-    fn io_from_instant(project: &MemoryProject, step: chrono::Duration) -> RunIo {
+    fn io_from_instant(project: &MemoryProject, step: Duration) -> RunIo {
         RunIo {
             clock: Arc::new(SteppingClock::new(instant(), step)),
             ..project.run_io()
@@ -311,7 +311,7 @@ mod tests {
     fn public_recorder_writes_scripted_timestamps_and_events_in_order() {
         let project = MemoryProject::new();
         let dir = project.path().join("traces");
-        let io = io_from_instant(&project, chrono::Duration::nanoseconds(1));
+        let io = io_from_instant(&project, Duration::from_nanos(1));
         let recorder = TraceRecorder::create_in(&io, &dir).unwrap();
         recorder.event("run.started", json!({"turn": 1})).unwrap();
         recorder
@@ -362,7 +362,7 @@ mod tests {
         let prior = b"{\"prior\":true}\r\n";
         project.write(&taken, prior).unwrap();
 
-        let io = io_from_instant(&project, chrono::Duration::zero());
+        let io = io_from_instant(&project, Duration::ZERO);
         let create = || TraceRecorder::create_in(&io, dir).unwrap();
         let first = create();
         first.event("run.started", json!({})).unwrap();

@@ -52,8 +52,8 @@ impl Experiment {
         // A sequence is named for the time it ends, and one workspace runs
         // two of them.
         workspace.io.clock = std::sync::Arc::new(SteppingClock::new(
-            chrono::DateTime::UNIX_EPOCH,
-            chrono::Duration::microseconds(1),
+            jiff::Timestamp::UNIX_EPOCH,
+            std::time::Duration::from_micros(1),
         ));
         let base = workspace.base.clone();
         let root = workspace.project.clone();

@@ -58,6 +58,8 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Tests
         run: cargo test --locked --all-targets --all-features
+      - name: Documentation examples
+        run: cargo test --locked --doc --all-features
       - name: Collection checks
         run: python3 -m unittest discover -s benchmarks -p 'test_collection_validation.py'
       - name: Benchmark outcome reader
@@ -85,6 +87,52 @@ jobs:
           path: dist/microgentic-*.tar.gz
           if-no-files-found: error
 
+  quality:
+    name: API documentation and coverage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_LLVM_COV_VERSION: '0.9.4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: '1.101.0'
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install --yes pkg-config libssl-dev
+      - name: Install cargo-llvm-cov
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-llvm-cov"
+          curl -sSfL "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP/cargo-llvm-cov"
+          echo "$RUNNER_TEMP/cargo-llvm-cov" >> "$GITHUB_PATH"
+      - name: API documentation
+        run: RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features
+      - name: Coverage
+        run: cargo llvm-cov --locked --all-targets --all-features --summary-only --fail-under-lines 90
+
+  supply-chain:
+    name: Supply chain
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      CARGO_DENY_VERSION: '0.22.3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: '1.101.0'
+      - name: Install cargo-deny
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-deny"
+          curl -sSfL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar xz --strip-components=1 -C "$RUNNER_TEMP/cargo-deny"
+          echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
+      - name: Advisories, licenses, bans and sources
+        run: cargo deny --locked check
+
   docs:
     name: Build documentation
     runs-on: ubuntu-24.04
@@ -107,7 +155,7 @@ jobs:
 
   deploy-docs:
     name: Deploy documentation
-    needs: [check, docs]
+    needs: [check, quality, supply-chain, docs]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10

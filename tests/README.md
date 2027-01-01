@@ -934,7 +934,14 @@ cargo build --locked --release --bins
 python3 -m unittest discover -s benchmarks -p 'test_collection_validation.py'
 python3 -m unittest discover -s benchmarks -p 'test_terminal_outcome.py'
 mdbook build book
+cargo test --locked --doc --all-features
+RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features
+cargo llvm-cov --locked --all-targets --all-features --summary-only --fail-under-lines 90
+cargo deny --locked check
 ```
+
+The coverage gate needs `cargo-llvm-cov` 0.9.4 and the supply-chain gate needs
+`cargo-deny` 0.22.3 with network access. Run coverage with `NO_COLOR` unset.
 
 The collection-validation gate supplies literal Git tree records, blob contents,
 and checker results to the production validator through subprocess doubles.

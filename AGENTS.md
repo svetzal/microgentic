@@ -49,7 +49,17 @@ python3 -m unittest discover -s benchmarks -p 'test_collection_validation.py'
 python3 -m unittest discover -s benchmarks -p 'test_terminal_outcome.py'
 cargo build --locked --release --bins
 mdbook build book
+cargo test --locked --doc --all-features
+RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features
+cargo llvm-cov --locked --all-targets --all-features --summary-only --fail-under-lines 90
+cargo deny --locked check
 ```
+
+The coverage gate needs `cargo-llvm-cov` 0.9.4 and the supply-chain gate needs
+`cargo-deny` 0.22.3 with network access. Run coverage with `NO_COLOR` unset.
+An advisory finding is fixed by an upgrade, never by an `ignore` entry in
+`deny.toml`. A `cargo deny` run that cannot reach the network is a blocked check,
+not a pass.
 
 Tests do no I/O (Stacey, 2026-12-14). The suite that runs on every build and
 in the gates (`cargo test --locked --all-targets --all-features`) starts no
