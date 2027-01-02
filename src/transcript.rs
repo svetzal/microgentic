@@ -316,222 +316,256 @@ fn parse_session(path: &Path, text: &str) -> Result<Option<Session>> {
     }
     let started = records.first().and_then(|record| record.timestamp);
     let last = records.last().and_then(|record| record.timestamp);
-    let mut run_started = Value::Null;
-    let mut profile = None;
-    let mut legacy_initial_user_message = None;
-    let mut calls: Vec<ModelCall> = Vec::new();
-    let mut current_call = None;
-    let mut final_summary = String::new();
-    let mut hard_stop = None;
-
+    let mut session = SessionBuilder::new(started);
     for record in records {
-        let at = elapsed_seconds(started, record.timestamp);
-        match record.kind.as_str() {
-            events::RUN_STARTED => run_started = record.payload.clone(),
+        session.observe(record);
+    }
+    Ok(Some(session.finish(path, last)))
+}
+
+/// A session in progress, built from a trace's records in order.
+#[derive(Default)]
+struct SessionBuilder {
+    started: Option<Timestamp>,
+    model: Option<String>,
+    profile: Option<String>,
+    legacy_initial_user_message: Option<String>,
+    calls: Vec<ModelCall>,
+    final_summary: String,
+    /// The last hard stop seen.
+    hard_stop: Option<EventCard>,
+}
+
+impl SessionBuilder {
+    fn new(started: Option<Timestamp>) -> Self {
+        Self {
+            started,
+            ..Self::default()
+        }
+    }
+
+    /// Take in one record. What a model call did belongs to the last call
+    /// opened; before the first one there is nothing to attach it to.
+    fn observe(&mut self, record: TraceRecord) {
+        let at = elapsed_seconds(self.started, record.timestamp);
+        let TraceRecord { kind, payload, .. } = record;
+        let current_call = self.calls.last_mut();
+        match kind.as_str() {
+            events::RUN_STARTED => self.model = owned_text(payload.get("model")),
             events::AGENT_CONTRACT_RESOLVED => {
-                profile = record
-                    .payload
-                    .pointer("/resolved/profile/id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                self.profile = owned_text(payload.pointer("/resolved/profile/id"));
             }
             events::INITIAL_CONTEXT_ASSEMBLED => {
-                legacy_initial_user_message = record
-                    .payload
-                    .get("worker_message")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                self.legacy_initial_user_message = owned_text(payload.get("worker_message"));
             }
             events::LLM_CONTEXT_ASSEMBLY_LEDGER => {
-                let call = ModelCall {
-                    index: calls.len() + 1,
-                    turn: value_usize(&record.payload, "turn"),
-                    depth: value_usize(&record.payload, "llm_call_depth"),
-                    at,
-                    context: record.payload.clone(),
-                    request: None,
-                    request_messages: Vec::new(),
-                    reasoning: String::new(),
-                    reasoning_reported_chars: 0,
-                    reasoning_complete: true,
-                    assistant: String::new(),
-                    assistant_reported_chars: 0,
-                    assistant_complete: true,
-                    response: Value::Null,
-                    response_tool_calls: Vec::new(),
-                    tools: Vec::new(),
-                    harness: Vec::new(),
-                };
-                calls.push(call);
-                current_call = Some(calls.len() - 1);
+                let index = self.calls.len() + 1;
+                self.calls.push(ModelCall::opened(index, at, payload));
             }
             events::LLM_PROVIDER_REQUEST_ASSEMBLED => {
-                if let Some(index) = current_call
-                    && value_usize(&record.payload, "turn") == calls[index].turn
-                    && value_usize(&record.payload, "llm_call_depth") == calls[index].depth
-                {
-                    calls[index].request = Some(record.payload.clone());
+                if let Some(call) = current_call.filter(|call| call.matches(&payload)) {
+                    call.request = Some(payload);
                 }
             }
             events::LLM_RECOVERY_LIFECYCLE | events::LLM_RECOVERY_FINAL_FAILURE => {
-                if let Some(index) = current_call {
-                    calls[index].harness.push(EventCard {
-                        at,
-                        kind: record.kind.clone(),
-                        title: "Request recovery".into(),
-                        summary: record
-                            .payload
-                            .get("transition")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Final failure")
-                            .into(),
-                        severity: if record.payload.get("failure").is_some_and(|v| !v.is_null())
-                            || record.kind.ends_with("failure")
-                        {
-                            "warning"
-                        } else {
-                            "info"
-                        },
-                        payload: record.payload.clone(),
-                    });
+                if let Some(call) = current_call {
+                    call.harness.push(recovery_card(kind, at, payload));
                 }
             }
             events::LLM_STREAM_THINKING => {
-                if let Some(index) = current_call {
-                    let call = &mut calls[index];
+                if let Some(call) = current_call {
                     append_stream_text(
                         &mut call.reasoning,
                         &mut call.reasoning_reported_chars,
                         &mut call.reasoning_complete,
-                        &record.payload,
+                        &payload,
                     );
                 }
             }
             events::AGENT_STREAM_CHUNK | events::LLM_STREAM_CONTENT => {
-                if let Some(index) = current_call {
-                    let call = &mut calls[index];
+                if let Some(call) = current_call {
                     append_stream_text(
                         &mut call.assistant,
                         &mut call.assistant_reported_chars,
                         &mut call.assistant_complete,
-                        &record.payload,
+                        &payload,
                     );
                 }
             }
             events::LLM_CONTEXT_ASSEMBLY_RESPONSE => {
-                if let Some(index) = current_call {
-                    calls[index].response = record.payload.clone();
+                if let Some(call) = current_call {
+                    call.response = payload;
                 }
             }
             events::LLM_RESPONSE_TOOL_CALL_NORMALIZED => {
-                if let Some(index) = current_call
-                    && value_usize(&record.payload, "turn") == calls[index].turn
-                    && value_usize(&record.payload, "llm_call_depth") == calls[index].depth
-                {
-                    calls[index]
-                        .response_tool_calls
-                        .push(record.payload.clone());
+                if let Some(call) = current_call.filter(|call| call.matches(&payload)) {
+                    call.response_tool_calls.push(payload);
                 }
             }
             events::AGENT_TURN_FINISHED => {
-                if let Some(index) = current_call
-                    && calls[index].assistant.is_empty()
-                    && let Some(response) = record.payload.get("response").and_then(Value::as_str)
-                {
-                    calls[index].assistant = response.to_string();
-                    calls[index].assistant_reported_chars = response.chars().count();
+                if let Some(call) = current_call {
+                    call.fill_missing_reply(&payload);
                 }
             }
             kind if is_tool_event(kind) => {
-                if let Some(index) = current_call {
-                    calls[index].tools.push(ToolCard {
-                        kind: kind.to_string(),
-                        name: kind
-                            .trim_start_matches(events::TOOL_CALL_KIND_PREFIX)
-                            .to_string(),
-                        at,
-                        summary: tool_summary(kind, &record.payload),
-                        success: record.payload.get("success").and_then(Value::as_bool),
-                        payload: record.payload.clone(),
-                    });
+                if let Some(call) = current_call {
+                    call.tools.push(tool_card(kind, at, payload));
                 }
             }
-            kind if is_harness_event(kind) => {
-                let (mut title, summary) = harness_summary(kind, &record.payload);
-                let severity = if kind == events::RUN_FINISHED && hard_stop.is_some() {
-                    title = "Harness stopped".to_string();
-                    "danger"
-                } else {
-                    severity_for(kind, &record.payload)
-                };
-                let card = EventCard {
-                    kind: kind.to_string(),
-                    at,
-                    title,
-                    summary,
-                    severity,
-                    payload: record.payload.clone(),
-                };
-                if kind == events::RUN_FINISHED {
-                    final_summary = record
-                        .payload
-                        .get("final_summary")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                }
-                if kind.contains("hard_failed") {
-                    hard_stop = Some(card.clone());
-                }
-                if let Some(index) = current_call {
-                    calls[index].harness.push(card);
-                }
-            }
+            kind if is_harness_event(kind) => self.record_harness_event(kind, at, payload),
             _ => {}
         }
     }
 
-    annotate_request_messages(&mut calls);
-    let request_snapshot_count = calls.iter().filter(|call| call.request.is_some()).count();
-    let exact_request_trace = !calls.is_empty() && request_snapshot_count == calls.len();
-    let turns = calls.iter().map(|call| call.turn).max().unwrap_or_default();
-    let reasoning_chars = calls.iter().map(|call| call.reasoning_reported_chars).sum();
-    let model = run_started
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let fidelity_notes = if exact_request_trace {
+    fn record_harness_event(&mut self, kind: &str, at: Option<f64>, payload: Value) {
+        let (mut title, summary) = harness_summary(kind, &payload);
+        let mut severity = severity_for(kind, &payload);
+        if kind == events::RUN_FINISHED {
+            // Only a stop recorded before this event explains the finish.
+            if self.hard_stop.is_some() {
+                title = "Harness stopped".to_string();
+                severity = "danger";
+            }
+            self.final_summary = owned_text(payload.get("final_summary")).unwrap_or_default();
+        }
+        let card = EventCard {
+            kind: kind.to_string(),
+            at,
+            title,
+            summary,
+            severity,
+            payload,
+        };
+        if kind.contains("hard_failed") {
+            self.hard_stop = Some(card.clone());
+        }
+        if let Some(call) = self.calls.last_mut() {
+            call.harness.push(card);
+        }
+    }
+
+    /// The session, with its totals. `last` is the time of the last record.
+    fn finish(self, path: &Path, last: Option<Timestamp>) -> Session {
+        let mut calls = self.calls;
+        annotate_request_messages(&mut calls);
+        let request_snapshot_count = calls.iter().filter(|call| call.request.is_some()).count();
+        let exact_request_trace = !calls.is_empty() && request_snapshot_count == calls.len();
+        Session {
+            id: label_for_trace(path),
+            trace: path.display().to_string(),
+            model: self.model,
+            profile: self.profile,
+            runtime_seconds: elapsed_seconds(self.started, last),
+            turns: calls.iter().map(|call| call.turn).max().unwrap_or_default(),
+            reasoning_chars: calls.iter().map(|call| call.reasoning_reported_chars).sum(),
+            request_snapshot_count,
+            exact_request_trace,
+            final_summary: self.final_summary,
+            hard_stop: self.hard_stop,
+            evidence: IndependentEvidence::default(),
+            legacy_initial_user_message: self.legacy_initial_user_message,
+            fidelity_notes: fidelity_notes(
+                exact_request_trace,
+                request_snapshot_count,
+                calls.len(),
+            ),
+            calls,
+        }
+    }
+}
+
+impl ModelCall {
+    /// The call a context ledger starts, before anything came back.
+    fn opened(index: usize, at: Option<f64>, payload: Value) -> Self {
+        Self {
+            index,
+            turn: value_usize(&payload, "turn"),
+            depth: value_usize(&payload, "llm_call_depth"),
+            at,
+            context: payload,
+            request: None,
+            request_messages: Vec::new(),
+            reasoning: String::new(),
+            reasoning_reported_chars: 0,
+            reasoning_complete: true,
+            assistant: String::new(),
+            assistant_reported_chars: 0,
+            assistant_complete: true,
+            response: Value::Null,
+            response_tool_calls: Vec::new(),
+            tools: Vec::new(),
+            harness: Vec::new(),
+        }
+    }
+
+    /// Whether `payload` names this call's turn and depth.
+    fn matches(&self, payload: &Value) -> bool {
+        value_usize(payload, "turn") == self.turn
+            && value_usize(payload, "llm_call_depth") == self.depth
+    }
+
+    /// Use the finished turn's response when no reply text was streamed.
+    fn fill_missing_reply(&mut self, payload: &Value) {
+        if self.assistant.is_empty()
+            && let Some(response) = owned_text(payload.get("response"))
+        {
+            self.assistant_reported_chars = response.chars().count();
+            self.assistant = response;
+        }
+    }
+}
+
+fn recovery_card(kind: String, at: Option<f64>, payload: Value) -> EventCard {
+    let failed = payload
+        .get("failure")
+        .is_some_and(|failure| !failure.is_null())
+        || kind.ends_with("failure");
+    EventCard {
+        kind,
+        at,
+        title: "Request recovery".to_string(),
+        summary: owned_text(payload.get("transition"))
+            .unwrap_or_else(|| "Final failure".to_string()),
+        severity: if failed { "warning" } else { "info" },
+        payload,
+    }
+}
+
+fn tool_card(kind: &str, at: Option<f64>, payload: Value) -> ToolCard {
+    ToolCard {
+        kind: kind.to_string(),
+        name: kind
+            .trim_start_matches(events::TOOL_CALL_KIND_PREFIX)
+            .to_string(),
+        at,
+        summary: tool_summary(kind, &payload),
+        success: payload.get("success").and_then(Value::as_bool),
+        payload,
+    }
+}
+
+/// What the reader may conclude about the requests shown.
+fn fidelity_notes(
+    exact_request_trace: bool,
+    request_snapshot_count: usize,
+    call_count: usize,
+) -> Vec<String> {
+    if exact_request_trace {
         vec![format!(
-            "Exact provider-bound requests retained for all {} model calls.",
-            calls.len()
+            "Exact provider-bound requests retained for all {call_count} model calls."
         )]
     } else {
         vec![
             format!(
-                "Legacy or partial trace: exact provider-bound requests retained for {request_snapshot_count} of {} model calls.",
-                calls.len()
+                "Legacy or partial trace: exact provider-bound requests retained for {request_snapshot_count} of {call_count} model calls."
             ),
             "Missing request text cannot be reconstructed from component measurements or policy events.".to_string(),
         ]
-    };
+    }
+}
 
-    Ok(Some(Session {
-        id: label_for_trace(path),
-        trace: path.display().to_string(),
-        model,
-        profile,
-        runtime_seconds: elapsed_seconds(started, last),
-        turns,
-        calls,
-        reasoning_chars,
-        request_snapshot_count,
-        exact_request_trace,
-        final_summary,
-        hard_stop,
-        evidence: IndependentEvidence::default(),
-        legacy_initial_user_message,
-        fidelity_notes,
-    }))
+fn owned_text(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).map(str::to_string)
 }
 
 /// A trace's records. An incomplete last line, left by a run that is still
@@ -960,6 +994,198 @@ mod tests {
         assert_eq!(card.name, "execute_probe");
         assert_eq!(card.summary, "unit-tests");
         assert_eq!(card.success, Some(true));
+    }
+
+    #[test]
+    fn a_partial_trace_keeps_each_part_of_its_session() {
+        let context = |turn: usize| json!({"turn":turn,"llm_call_depth":0});
+        let request =
+            json!({"turn":2,"llm_call_depth":0,"messages":[{"role":"user","content":"task"}]});
+        let recovered = json!({"transition":"retrying","failure":null});
+        let exhausted = json!({"transition":"exhausted","failure":"timeout"});
+        let trace: String = [
+            (0, "run.started", json!({"model":"qwen"})),
+            (
+                1,
+                "agent.contract.resolved",
+                json!({"resolved":{"profile":{"id":"coding"}}}),
+            ),
+            (
+                1,
+                "initial_context.assembled",
+                json!({"worker_message":"Do the task."}),
+            ),
+            // Before the first model call, so it belongs to none.
+            (1, "tool.read_file", json!({"path":"early.txt"})),
+            (2, "llm.context_assembly.ledger", context(1)),
+            // Another call's request and tool call.
+            (
+                2,
+                "llm.provider_request.assembled",
+                json!({"turn":1,"llm_call_depth":1,"messages":[]}),
+            ),
+            (
+                2,
+                "llm.provider_request.assembled",
+                json!({"turn":9,"llm_call_depth":0,"messages":[]}),
+            ),
+            (
+                2,
+                "llm.response.tool_call.normalized",
+                json!({"turn":1,"llm_call_depth":1,"tool_name":"read_file"}),
+            ),
+            (
+                3,
+                "llm.stream.thinking",
+                json!({"preview":"plan","chars":4}),
+            ),
+            (3, "agent.stream.chunk", json!({"preview":"Hel","chars":10})),
+            (4, "llm.recovery.lifecycle", recovered.clone()),
+            (4, "llm.recovery.lifecycle", exhausted.clone()),
+            (4, "llm.recovery.final_failure", json!({})),
+            (4, "agent.turn.finished", json!({"response":"Hello there"})),
+            (5, "agent.validation.repair_hard_failed", json!({})),
+            (6, "llm.context_assembly.ledger", context(2)),
+            (6, "llm.provider_request.assembled", request.clone()),
+            // Nothing streamed, so the finished turn supplies the reply.
+            (7, "agent.turn.finished", json!({"response":"caf\u{e9}"})),
+            (7, "agent.action_boundary.hard_failed", json!({"turn":2})),
+            (8, "run.finished", json!({"final_summary":"stopped"})),
+        ]
+        .into_iter()
+        .map(|(second, kind, payload)| {
+            let timestamp = format!("2026-01-01T00:00:0{second}Z");
+            format!(
+                "{}\n",
+                json!({"timestamp":timestamp,"kind":kind,"payload":payload})
+            )
+        })
+        .collect();
+
+        let session = parse_session(Path::new("run.jsonl"), &trace)
+            .unwrap()
+            .expect("the trace records a run");
+
+        let last_hard_stop = json!({
+            "kind": "agent.action_boundary.hard_failed",
+            "at": 7.0,
+            "title": "agent action boundary hard failed",
+            "summary": "",
+            "severity": "danger",
+            "payload": {"turn": 2},
+        });
+        let recovery = |kind: &str, summary: &str, severity: &str, payload: Value| {
+            json!({
+                "kind": kind,
+                "at": 4.0,
+                "title": "Request recovery",
+                "summary": summary,
+                "severity": severity,
+                "payload": payload,
+            })
+        };
+        assert_eq!(
+            serde_json::to_value(session).unwrap(),
+            json!({
+                "id": "run",
+                "trace": "run.jsonl",
+                "model": "qwen",
+                "profile": "coding",
+                "runtime_seconds": 8.0,
+                "turns": 2,
+                "calls": [
+                    {
+                        "index": 1,
+                        "turn": 1,
+                        "depth": 0,
+                        "at": 2.0,
+                        "context": context(1),
+                        "request": null,
+                        "request_messages": [],
+                        "reasoning": "plan",
+                        "reasoning_reported_chars": 4,
+                        "reasoning_complete": true,
+                        "assistant": "Hel",
+                        "assistant_reported_chars": 10,
+                        "assistant_complete": false,
+                        "response": null,
+                        "response_tool_calls": [],
+                        "tools": [],
+                        "harness": [
+                            recovery("llm.recovery.lifecycle", "retrying", "info", recovered),
+                            recovery("llm.recovery.lifecycle", "exhausted", "warning", exhausted),
+                            recovery(
+                                "llm.recovery.final_failure",
+                                "Final failure",
+                                "warning",
+                                json!({}),
+                            ),
+                            {
+                                "kind": "agent.validation.repair_hard_failed",
+                                "at": 5.0,
+                                "title": "Repair hard stop",
+                                "summary": "The harness stopped repeated repair reasoning without an edit or probe.",
+                                "severity": "danger",
+                                "payload": {},
+                            },
+                        ],
+                    },
+                    {
+                        "index": 2,
+                        "turn": 2,
+                        "depth": 0,
+                        "at": 6.0,
+                        "context": context(2),
+                        "request": request,
+                        "request_messages": [{
+                            "role": "user",
+                            "content": "task",
+                            "index": 0,
+                            "continuity": "initial",
+                            "inclusion_reason": "provider_bound_message",
+                        }],
+                        "reasoning": "",
+                        "reasoning_reported_chars": 0,
+                        "reasoning_complete": true,
+                        "assistant": "caf\u{e9}",
+                        "assistant_reported_chars": 4,
+                        "assistant_complete": true,
+                        "response": null,
+                        "response_tool_calls": [],
+                        "tools": [],
+                        "harness": [
+                            last_hard_stop,
+                            {
+                                "kind": "run.finished",
+                                "at": 8.0,
+                                "title": "Harness stopped",
+                                "summary": "stopped",
+                                "severity": "danger",
+                                "payload": {"final_summary": "stopped"},
+                            },
+                        ],
+                    },
+                ],
+                "reasoning_chars": 4,
+                "request_snapshot_count": 1,
+                "exact_request_trace": false,
+                "final_summary": "stopped",
+                "hard_stop": last_hard_stop,
+                "evidence": {
+                    "trace": null,
+                    "label": null,
+                    "reward": null,
+                    "passed": 0,
+                    "failed": 0,
+                    "output": "",
+                },
+                "legacy_initial_user_message": "Do the task.",
+                "fidelity_notes": [
+                    "Legacy or partial trace: exact provider-bound requests retained for 1 of 2 model calls.",
+                    "Missing request text cannot be reconstructed from component measurements or policy events.",
+                ],
+            })
+        );
     }
 
     fn trace(model: &str) -> String {

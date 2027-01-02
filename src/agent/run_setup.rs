@@ -12,7 +12,9 @@ use super::{
 use crate::acceptance_interactions::{DEFAULT_MAX_INTERACTION_SCENARIOS, plan_interactions_in};
 use crate::acceptance_ledger::AcceptanceLedgerSpec;
 use crate::acceptance_plan::{DEFAULT_MAX_PLAN_ITEMS, plan_acceptance_in};
+use crate::context_window::ContextWindow;
 use crate::contract::{Probe, ResolvedRunContract, SuppliedContract};
+use crate::conversation::ConversationRun;
 use crate::guidance::NestedGuidance;
 use crate::initial_context::InitialContextPacket;
 use crate::profile::DomainProfile;
@@ -89,62 +91,28 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
     config: AgentRunConfig,
     gateway: &G,
     recovery_evidence: Option<Arc<crate::recovery::Evidence>>,
-    conversation: Option<Arc<crate::conversation::ConversationRun>>,
+    conversation: Option<Arc<ConversationRun>>,
     cancellation: CancellationToken,
     shared_gateway: Option<Arc<dyn LlmGateway>>,
 ) -> Result<(PreparedRun, Vec<LlmMessage>)> {
-    let mut completion_config = agent_completion_config(
-        config.max_model_interactions,
-        config.max_tokens,
-        config.context_window_tokens,
-        config.reasoning_effort,
-    )?;
-    completion_config.reasoning_profile = config.reasoning_profile.clone();
-    completion_config.preserve_reasoning = config.preserve_reasoning;
-    completion_config.validate_reasoning()?;
+    let completion_config = run_completion_config(&config)?;
     let input = load_run_input(&io, &config, &tool_root).await?;
 
     // Everyday runs reply like the conversation without keeping its session.
     let conversational = config.conversational || conversation.is_some();
-    let residency_settings =
-        crate::residency::Settings::with(config.standing_context_limit, config.guidance_fraction);
-    // Ollama runs each request with the num_ctx it is sent, so that bounds
-    // the window Microgentic accounts against.
-    let context_window = config
-        .context_window
-        .clone()
-        .map(|window| match config.provider {
-            Provider::Ollama => window.within_num_ctx(requested_num_ctx(&completion_config)),
-            Provider::Omlx | Provider::Vllm | Provider::Lmstudio => window,
-        });
-    // Accounting uses the known window; `num_ctx` and run policies keep
-    // `context_window_tokens`.
-    let accounting_window_tokens = context_window
-        .as_ref()
-        .map_or(config.context_window_tokens, |window| window.tokens);
+    let window = WindowAccounting::resolve(&config, &completion_config);
     // An agent file too large for this window stops the run before it starts.
     if let Some(agent) = &config.agent {
-        agent.check_budget(accounting_window_tokens)?;
+        agent.check_budget(window.tokens)?;
     }
-    let trace = TraceRecorder::create_for_conversation(
+    let trace = open_run_trace(
         &io,
-        &input.trace_dir,
-        conversation.clone(),
+        &input,
+        &window,
+        conversation.as_ref(),
         conversational,
+        recovery_evidence.as_deref(),
     )?;
-    let trace = Arc::new(match &context_window {
-        Some(window) => trace.with_residency(crate::residency::Residency::new(
-            window.clone(),
-            residency_settings,
-        )),
-        None => trace,
-    });
-    if let Some(session) = &conversation {
-        report_retained_conversation(session, &trace)?;
-    }
-    if let Some(evidence) = &recovery_evidence {
-        evidence.bind(trace.clone());
-    }
     let baseline = capture_baseline(&io, &input, &trace).await;
     let harness_source_state = (io.harness_source_state)();
     let tool_surface = ToolSurface::from_variable(io.variable)?;
@@ -156,139 +124,59 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
         &harness_source_state,
         &trace,
     )?;
-    if let Some(window) = &context_window {
-        trace.event("context.window.resolved", window)?;
-    }
-    // Explicit settings are recorded in every mode; benchmark runs have no
-    // ledger residency to carry them.
-    if config.standing_context_limit.is_some() || config.guidance_fraction.is_some() {
-        trace.event("context.residency.settings", residency_settings)?;
-    }
+    trace_window_settings(&config, &window, &trace)?;
     trace_starting_state(&input, &baseline, &trace)?;
 
     let profile = crate::profile::profile_by_ref(&input.contract.profile)?;
-    let initial_context = fail_run_on_error(
+    let loaded = load_initial_context(
+        io.files(),
+        &config,
+        &input,
+        conversational,
+        profile,
+        gateway,
         &trace,
-        "initial_context",
-        load_initial_context(
-            io.files(),
-            &config,
-            &input,
-            conversational,
-            profile,
-            gateway,
-            &trace,
-        )
-        .await,
-    )?;
-    let acceptance = fail_run_on_error(
+    )
+    .await;
+    let initial_context = fail_run_on_error(&trace, "initial_context", loaded)?;
+    let planned = plan_acceptance(&io, &config, &input, gateway, &trace).await;
+    let acceptance = fail_run_on_error(&trace, "acceptance_ledger", planned)?;
+
+    let scope = configure_scope(
+        &io,
+        &input,
+        cancellation.clone(),
+        tool_surface,
+        acceptance.as_ref().map(|plan| &plan.spec),
         &trace,
-        "acceptance_ledger",
-        plan_acceptance(&io, &config, &input, gateway, &trace).await,
     )?;
-
-    let scope = project_scope(&io, &input, &trace)?.with_cancellation(cancellation.clone());
-    scope.configure_tool_surface(tool_surface);
-    scope.configure_probes(input.contract.probes.clone())?;
-    if let Some(plan) = &acceptance {
-        scope.configure_acceptance_ledger(plan.spec.clone())?;
-    }
-    let mut tools = tools_for_profile(&scope, profile);
-    if config.calculator {
-        tools.push(Box::new(crate::calculator::CalculateTool));
-    }
-    let starts_tasks = config.start_task == crate::start_task::StartTaskMode::Immediate;
-    if starts_tasks {
-        let gateway =
-            shared_gateway.context("start_task needs a gateway the subagent can share")?;
-        tools.push(Box::new(crate::start_task::StartTaskTool::new(
-            crate::start_task::Subagent {
-                io: io.clone(),
-                coordinator: config.clone(),
-                context_window: context_window.clone(),
-                gateway,
-                tool_root: input.tool_root.clone(),
-                evidence: recovery_evidence,
-                cancellation,
-                trace: Arc::clone(&trace),
-                state_dir: input.experiment_dir.clone(),
-                started: Default::default(),
-            },
-        )));
-    }
-    let agent_section = match &config.agent {
-        Some(agent) => {
-            let delivery = if starts_tasks {
-                crate::agent_file::Delivery::SubagentNote
-            } else {
-                crate::agent_file::Delivery::FullSection
-            };
-            trace.event(
-                crate::agent_file::LOADED_EVENT,
-                agent.trace_payload(delivery, accounting_window_tokens),
-            )?;
-            Some(agent.system_text(delivery))
-        }
-        None => None,
-    };
-    // Project guidance is read after the tool set is fixed and never changes
-    // tools, permissions or stop policy.
-    let guidance = if config.project_guidance {
-        let budget_tokens = crate::guidance::budget_for(
-            accounting_window_tokens,
-            residency_settings.guidance_fraction,
-        );
-        discover_guidance(
-            &io,
-            &config,
-            &input.tool_root,
-            budget_tokens,
-            conversation.as_deref(),
-            &trace,
-        )?
-    } else {
-        ProjectGuidance::default()
-    };
-    let system_prompt = assemble_system_prompt(SystemPromptParts {
-        base: tool_surface.adapt_system_guidance(if conversational {
-            crate::conversation::system_guidance()
-        } else {
-            profile.system_guidance()
-        }),
-        calculator: config.calculator.then_some(crate::calculator::GUIDANCE),
-        start_task: starts_tasks.then_some(crate::start_task::GUIDANCE),
-        agent: agent_section.as_deref(),
-        project_guidance: guidance.system_section.as_deref(),
-    });
-
-    let stash_guidance = if conversational {
-        None
-    } else {
-        crate::stash::entry_prompt(&baseline.stash)
-    };
-    let worker_message = assemble_worker_message(WorkerMessageParts {
-        base: &initial_context.worker_message,
-        acceptance: acceptance.as_ref().map(|plan| &plan.spec),
-        probes: &input.contract.probes,
-        stash_guidance: stash_guidance.as_deref(),
-    });
-    trace_deliveries(acceptance.as_ref(), &input, &worker_message, &trace)?;
-    let protected_users = conversation
-        .as_ref()
-        .map_or(1, |session| session.protected_users());
-    if let Some(residency) = trace.residency() {
-        residency.set_protected_users(protected_users);
-    }
-    let worker_message = with_guidance_notice(worker_message, guidance.notice.as_deref());
-    let messages = if let Some(session) = &conversation {
-        session.initial_messages(system_prompt, worker_message)
-    } else {
-        vec![
-            LlmMessage::system(system_prompt),
-            LlmMessage::user(worker_message),
-        ]
-    };
-    trace.conversation_checkpoint(&messages);
+    let tools = run_tools(RunToolParts {
+        io: &io,
+        config: &config,
+        input: &input,
+        context_window: window.window.as_ref(),
+        profile,
+        scope: &scope,
+        shared_gateway,
+        recovery_evidence,
+        cancellation,
+        trace: &trace,
+    })?;
+    let first_turn = assemble_first_turn(FirstTurnParts {
+        io: &io,
+        config: &config,
+        input: &input,
+        window: &window,
+        conversation: conversation.as_deref(),
+        conversational,
+        tool_surface,
+        profile,
+        entry_stash: &baseline.stash,
+        initial_context: &initial_context,
+        acceptance: acceptance.as_ref(),
+        trace: &trace,
+    })?;
+    trace.conversation_checkpoint(&first_turn.messages);
 
     let run = PreparedRun {
         io,
@@ -301,13 +189,303 @@ pub(super) async fn prepare_run<G: LlmGateway + ?Sized>(
         profile,
         scope,
         tools,
-        nested_guidance: guidance.nested,
-        protected_users,
+        nested_guidance: first_turn.nested_guidance,
+        protected_users: first_turn.protected_users,
         initial_context,
         acceptance,
         harness_source_state,
     };
-    Ok((run, messages))
+    Ok((run, first_turn.messages))
+}
+
+/// The request controls every turn starts from.
+fn run_completion_config(config: &AgentRunConfig) -> Result<CompletionConfig> {
+    let mut completion_config = agent_completion_config(
+        config.max_model_interactions,
+        config.max_tokens,
+        config.context_window_tokens,
+        config.reasoning_effort,
+    )?;
+    completion_config.reasoning_profile = config.reasoning_profile.clone();
+    completion_config.preserve_reasoning = config.preserve_reasoning;
+    completion_config.validate_reasoning()?;
+    Ok(completion_config)
+}
+
+/// The window the run's context is accounted against.
+struct WindowAccounting {
+    /// The known window, as far as the provider will use it.
+    window: Option<ContextWindow>,
+    /// Accounting uses the known window; `num_ctx` and run policies keep
+    /// `context_window_tokens`.
+    tokens: Option<usize>,
+    residency: crate::residency::Settings,
+}
+
+impl WindowAccounting {
+    fn resolve(config: &AgentRunConfig, completion_config: &CompletionConfig) -> Self {
+        // Ollama runs each request with the num_ctx it is sent, so that bounds
+        // the window Microgentic accounts against.
+        let window = config
+            .context_window
+            .clone()
+            .map(|window| match config.provider {
+                Provider::Ollama => window.within_num_ctx(requested_num_ctx(completion_config)),
+                Provider::Omlx | Provider::Vllm | Provider::Lmstudio => window,
+            });
+        Self {
+            tokens: window
+                .as_ref()
+                .map_or(config.context_window_tokens, |window| window.tokens),
+            window,
+            residency: crate::residency::Settings::with(
+                config.standing_context_limit,
+                config.guidance_fraction,
+            ),
+        }
+    }
+}
+
+/// Create the run's trace and connect what reports through it.
+fn open_run_trace(
+    io: &RunIo,
+    input: &RunInput,
+    window: &WindowAccounting,
+    conversation: Option<&Arc<ConversationRun>>,
+    conversational: bool,
+    recovery_evidence: Option<&crate::recovery::Evidence>,
+) -> Result<Arc<TraceRecorder>> {
+    let trace = TraceRecorder::create_for_conversation(
+        io,
+        &input.trace_dir,
+        conversation.cloned(),
+        conversational,
+    )?;
+    let trace = Arc::new(match &window.window {
+        Some(known) => trace.with_residency(crate::residency::Residency::new(
+            known.clone(),
+            window.residency,
+        )),
+        None => trace,
+    });
+    if let Some(session) = conversation {
+        report_retained_conversation(session, &trace)?;
+    }
+    if let Some(evidence) = recovery_evidence {
+        evidence.bind(trace.clone());
+    }
+    Ok(trace)
+}
+
+fn trace_window_settings(
+    config: &AgentRunConfig,
+    window: &WindowAccounting,
+    trace: &TraceRecorder,
+) -> Result<()> {
+    if let Some(known) = &window.window {
+        trace.event("context.window.resolved", known)?;
+    }
+    // Explicit settings are recorded in every mode; benchmark runs have no
+    // ledger residency to carry them.
+    if config.standing_context_limit.is_some() || config.guidance_fraction.is_some() {
+        trace.event("context.residency.settings", window.residency)?;
+    }
+    Ok(())
+}
+
+/// Tool access to the project, with everything the run's tools enforce.
+fn configure_scope(
+    io: &RunIo,
+    input: &RunInput,
+    cancellation: CancellationToken,
+    tool_surface: ToolSurface,
+    acceptance: Option<&AcceptanceLedgerSpec>,
+    trace: &Arc<TraceRecorder>,
+) -> Result<ToolScope> {
+    let scope = project_scope(io, input, trace)?.with_cancellation(cancellation);
+    scope.configure_tool_surface(tool_surface);
+    scope.configure_probes(input.contract.probes.clone())?;
+    if let Some(spec) = acceptance {
+        scope.configure_acceptance_ledger(spec.clone())?;
+    }
+    Ok(scope)
+}
+
+fn starts_tasks(config: &AgentRunConfig) -> bool {
+    config.start_task == crate::start_task::StartTaskMode::Immediate
+}
+
+/// What the run's tools are built from, including what a `start_task`
+/// subagent shares with this run.
+struct RunToolParts<'a> {
+    io: &'a RunIo,
+    config: &'a AgentRunConfig,
+    input: &'a RunInput,
+    context_window: Option<&'a ContextWindow>,
+    profile: &'a dyn DomainProfile,
+    scope: &'a ToolScope,
+    shared_gateway: Option<Arc<dyn LlmGateway>>,
+    recovery_evidence: Option<Arc<crate::recovery::Evidence>>,
+    cancellation: CancellationToken,
+    trace: &'a Arc<TraceRecorder>,
+}
+
+fn run_tools(parts: RunToolParts<'_>) -> Result<Vec<Box<dyn LlmTool>>> {
+    let mut tools = tools_for_profile(parts.scope, parts.profile);
+    if parts.config.calculator {
+        tools.push(Box::new(crate::calculator::CalculateTool));
+    }
+    if starts_tasks(parts.config) {
+        let gateway = parts
+            .shared_gateway
+            .context("start_task needs a gateway the subagent can share")?;
+        tools.push(Box::new(crate::start_task::StartTaskTool::new(
+            crate::start_task::Subagent {
+                io: parts.io.clone(),
+                coordinator: parts.config.clone(),
+                context_window: parts.context_window.cloned(),
+                gateway,
+                tool_root: parts.input.tool_root.clone(),
+                evidence: parts.recovery_evidence,
+                cancellation: parts.cancellation,
+                trace: Arc::clone(parts.trace),
+                state_dir: parts.input.experiment_dir.clone(),
+                started: Default::default(),
+            },
+        )));
+    }
+    Ok(tools)
+}
+
+/// What the first turn's messages are assembled from.
+struct FirstTurnParts<'a> {
+    io: &'a RunIo,
+    config: &'a AgentRunConfig,
+    input: &'a RunInput,
+    window: &'a WindowAccounting,
+    conversation: Option<&'a ConversationRun>,
+    conversational: bool,
+    tool_surface: ToolSurface,
+    profile: &'static dyn DomainProfile,
+    entry_stash: &'a crate::stash::Inventory,
+    initial_context: &'a InitialContextPacket,
+    acceptance: Option<&'a PlannedAcceptance>,
+    trace: &'a TraceRecorder,
+}
+
+struct FirstTurn {
+    messages: Vec<LlmMessage>,
+    nested_guidance: Option<NestedGuidance>,
+    protected_users: usize,
+}
+
+/// Load the remaining guidance and assemble the messages that carry it,
+/// recording what they deliver. The run's tools are already fixed.
+fn assemble_first_turn(parts: FirstTurnParts<'_>) -> Result<FirstTurn> {
+    let FirstTurnParts {
+        io,
+        config,
+        input,
+        window,
+        conversation,
+        conversational,
+        tool_surface,
+        profile,
+        entry_stash,
+        initial_context,
+        acceptance,
+        trace,
+    } = parts;
+    let agent_section = load_agent_section(config, window.tokens, trace)?;
+    // Project guidance is read after the tool set is fixed and never changes
+    // tools, permissions or stop policy.
+    let guidance = if config.project_guidance {
+        let budget_tokens =
+            crate::guidance::budget_for(window.tokens, window.residency.guidance_fraction);
+        discover_guidance(
+            io,
+            config,
+            &input.tool_root,
+            budget_tokens,
+            conversation,
+            trace,
+        )?
+    } else {
+        ProjectGuidance::default()
+    };
+    let system_prompt = assemble_system_prompt(SystemPromptParts {
+        base: tool_surface.adapt_system_guidance(if conversational {
+            crate::conversation::system_guidance()
+        } else {
+            profile.system_guidance()
+        }),
+        calculator: config.calculator.then_some(crate::calculator::GUIDANCE),
+        start_task: starts_tasks(config).then_some(crate::start_task::GUIDANCE),
+        agent: agent_section.as_deref(),
+        project_guidance: guidance.system_section.as_deref(),
+    });
+    let stash_guidance = if conversational {
+        None
+    } else {
+        crate::stash::entry_prompt(entry_stash)
+    };
+    let worker_message = assemble_worker_message(WorkerMessageParts {
+        base: &initial_context.worker_message,
+        acceptance: acceptance.map(|plan| &plan.spec),
+        probes: &input.contract.probes,
+        stash_guidance: stash_guidance.as_deref(),
+    });
+    trace_deliveries(acceptance, input, &worker_message, trace)?;
+    let protected_users = conversation.map_or(1, |session| session.protected_users());
+    if let Some(residency) = trace.residency() {
+        residency.set_protected_users(protected_users);
+    }
+    Ok(FirstTurn {
+        messages: first_messages(
+            conversation,
+            system_prompt,
+            with_guidance_notice(worker_message, guidance.notice.as_deref()),
+        ),
+        nested_guidance: guidance.nested,
+        protected_users,
+    })
+}
+
+/// Record the agent file, if the run has one, and render its system text.
+fn load_agent_section(
+    config: &AgentRunConfig,
+    window_tokens: Option<usize>,
+    trace: &TraceRecorder,
+) -> Result<Option<String>> {
+    let Some(agent) = &config.agent else {
+        return Ok(None);
+    };
+    let delivery = if starts_tasks(config) {
+        crate::agent_file::Delivery::SubagentNote
+    } else {
+        crate::agent_file::Delivery::FullSection
+    };
+    trace.event(
+        crate::agent_file::LOADED_EVENT,
+        agent.trace_payload(delivery, window_tokens),
+    )?;
+    Ok(Some(agent.system_text(delivery)))
+}
+
+/// The messages the first turn sends: the conversation so far with this
+/// request, or this request alone.
+fn first_messages(
+    conversation: Option<&ConversationRun>,
+    system_prompt: String,
+    worker_message: String,
+) -> Vec<LlmMessage> {
+    match conversation {
+        Some(session) => session.initial_messages(system_prompt, worker_message),
+        None => vec![
+            LlmMessage::system(system_prompt),
+            LlmMessage::user(worker_message),
+        ],
+    }
 }
 
 /// Resolve the run's paths and typed contract, before any tool scope, trace,
@@ -373,10 +551,7 @@ async fn load_run_input(io: &RunIo, config: &AgentRunConfig, tool_root: &Path) -
     })
 }
 
-fn report_retained_conversation(
-    session: &crate::conversation::ConversationRun,
-    trace: &TraceRecorder,
-) -> Result<()> {
+fn report_retained_conversation(session: &ConversationRun, trace: &TraceRecorder) -> Result<()> {
     trace.event(
         "session.context.retained",
         serde_json::json!({
@@ -665,7 +840,7 @@ fn discover_guidance(
     config: &AgentRunConfig,
     tool_root: &Path,
     budget_tokens: usize,
-    conversation: Option<&crate::conversation::ConversationRun>,
+    conversation: Option<&ConversationRun>,
     trace: &TraceRecorder,
 ) -> Result<ProjectGuidance> {
     let home = (io.variable)("HOME").map(PathBuf::from);
@@ -933,6 +1108,45 @@ pub(super) async fn finish_run(run: PreparedRun, end: LoopEnd) -> Result<AgentRu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The accounting for a run on `provider` that configures 8,192 tokens.
+    fn accounting(provider: Provider, known: Option<ContextWindow>) -> WindowAccounting {
+        let config = AgentRunConfig {
+            provider,
+            context_window_tokens: Some(8_192),
+            context_window: known,
+            ..crate::recovery_test_io::config(Path::new("/project"))
+        };
+        WindowAccounting::resolve(&config, &run_completion_config(&config).unwrap())
+    }
+
+    #[test]
+    fn only_ollama_limits_the_known_window_to_num_ctx() {
+        let known = ContextWindow::configured(Some(262_144), None);
+        let limited = accounting(Provider::Ollama, Some(known.clone()));
+        assert_eq!(limited.tokens, Some(8_192));
+        assert_eq!(
+            limited.window,
+            Some(ContextWindow {
+                tokens: Some(8_192),
+                advertised_tokens: Some(262_144),
+                ..known.clone()
+            })
+        );
+
+        for provider in [Provider::Omlx, Provider::Vllm, Provider::Lmstudio] {
+            let whole = accounting(provider, Some(known.clone()));
+            assert_eq!(whole.tokens, Some(262_144), "{provider:?}");
+            assert_eq!(whole.window, Some(known.clone()), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_known_window_accounting_uses_the_configured_tokens() {
+        let fallback = accounting(Provider::Ollama, None);
+        assert_eq!(fallback.tokens, Some(8_192));
+        assert_eq!(fallback.window, None);
+    }
 
     #[test]
     fn system_prompt_sections_keep_their_order_and_separators() {

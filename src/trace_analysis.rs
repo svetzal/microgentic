@@ -356,356 +356,173 @@ pub(crate) fn analyze_trace_in(files: &dyn ProjectFiles, path: &Path) -> Result<
 
 /// Analyze a trace file's text; `path` names it in the result and messages.
 pub(crate) fn analyze_trace_text(path: &Path, content: &str) -> Result<TraceAnalysis> {
-    let mut analysis = TraceAnalysis {
-        trace_file: path.to_path_buf(),
-        status: "unknown".to_string(),
-        max_pressure_band: "unknown".to_string(),
-        ..Default::default()
-    };
-    let mut first_timestamp = None;
-    let mut last_timestamp = None;
-    let mut saw_action_boundary_hard_failed = false;
-    let mut saw_hidden_only_no_action_hard_failed = false;
-
+    let mut scan = TraceScan::new(path);
     for (line_number, line) in content.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let record: Value = serde_json::from_str(line)
             .with_context(|| format!("parsing {} line {}", path.display(), line_number + 1))?;
+        scan.observe(&record);
+    }
+    Ok(scan.finish())
+}
+
+/// An analysis in progress, built from a trace's records in order.
+struct TraceScan {
+    analysis: TraceAnalysis,
+    first_timestamp: Option<Timestamp>,
+    last_timestamp: Option<Timestamp>,
+    // Seen at any point in the trace, where `analysis.hard_stop` is only the
+    // first hard stop.
+    saw_action_boundary_hard_failed: bool,
+    saw_hidden_only_no_action_hard_failed: bool,
+}
+
+impl TraceScan {
+    fn new(path: &Path) -> Self {
+        Self {
+            analysis: TraceAnalysis {
+                trace_file: path.to_path_buf(),
+                status: "unknown".to_string(),
+                max_pressure_band: "unknown".to_string(),
+                ..Default::default()
+            },
+            first_timestamp: None,
+            last_timestamp: None,
+            saw_action_boundary_hard_failed: false,
+            saw_hidden_only_no_action_hard_failed: false,
+        }
+    }
+
+    fn observe(&mut self, record: &Value) {
         let kind = record["kind"].as_str().unwrap_or_default();
         let payload = &record["payload"];
         if let Some(timestamp) = record["timestamp"].as_str().and_then(parse_timestamp) {
-            first_timestamp.get_or_insert(timestamp);
-            last_timestamp = Some(timestamp);
+            self.first_timestamp.get_or_insert(timestamp);
+            self.last_timestamp = Some(timestamp);
         }
-
         if kind.starts_with(events::TOOL_CALL_KIND_PREFIX) && kind != events::TOOL_PAYLOAD_MEASURED
         {
-            analysis.first_tool_call.get_or_insert_with(|| Milestone {
-                evidence_event: kind.to_string(),
-                detail: value_string(payload, "path").or_else(|| value_string(payload, "command")),
-            });
-        }
-
-        match kind {
-            events::RUN_STARTED => apply_run_started(&mut analysis, payload),
-            events::RUN_FINISHED => apply_run_finished(&mut analysis, payload),
-            events::RUN_FAILED => {
-                analysis.status = "failed".to_string();
-            }
-            events::AGENT_ACTION_BOUNDARY_HARD_FAILED => {
-                saw_action_boundary_hard_failed = true;
-                set_hard_stop(&mut analysis, HardStopReason::ActionBoundary, kind);
-            }
-            events::AGENT_TURN_HIDDEN_ONLY_NO_ACTION_HARD_FAILED => {
-                saw_hidden_only_no_action_hard_failed = true;
-                set_hard_stop(&mut analysis, HardStopReason::HiddenOnlyNoAction, kind);
-            }
-            events::AGENT_VALIDATION_REPAIR_HARD_FAILED => {
-                set_hard_stop(&mut analysis, HardStopReason::ValidationRepair, kind);
-            }
-            events::AGENT_VALIDATION_REPAIR_DEPTH_HARD_FAILED => {
-                set_hard_stop(&mut analysis, HardStopReason::ValidationRepairDepth, kind);
-            }
-            events::AGENT_TURN_EMPTY_RESPONSE_HARD_FAILED => {
-                set_hard_stop(&mut analysis, HardStopReason::EmptyResponse, kind);
-            }
-            events::AGENT_INSPECTION_LOOP_HARD_FAILED => {
-                set_hard_stop(&mut analysis, HardStopReason::InspectionLoop, kind);
-            }
-            events::LLM_THINKING_ONLY_STREAM_HARD_FAILED => {
-                set_hard_stop(&mut analysis, HardStopReason::ThinkingOnlyStream, kind);
-            }
-            events::LLM_THINKING_ONLY_STREAM_ACTION_TRANSITIONED => {
-                analysis.thinking_only_action_transitions += 1;
-            }
-            events::LLM_NO_CONTENT_STREAM_HARD_FAILED => {
-                set_hard_stop(&mut analysis, HardStopReason::NoContentStream, kind);
-            }
-            events::AGENT_RUN_MANUAL_STOP => {
-                analysis.manual_stop.get_or_insert(ManualStop {
-                    reason: value_string(payload, "reason"),
+            self.analysis
+                .first_tool_call
+                .get_or_insert_with(|| Milestone {
                     evidence_event: kind.to_string(),
+                    detail: value_string(payload, "path")
+                        .or_else(|| value_string(payload, "command")),
                 });
+        }
+        if let Some(reason) = hard_stop_reason(kind) {
+            self.note_hard_stop(reason, kind);
+        }
+        self.apply_event(kind, payload);
+    }
+
+    fn note_hard_stop(&mut self, reason: HardStopReason, kind: &str) {
+        match reason {
+            HardStopReason::ActionBoundary => self.saw_action_boundary_hard_failed = true,
+            HardStopReason::HiddenOnlyNoAction => {
+                self.saw_hidden_only_no_action_hard_failed = true;
             }
+            _ => {}
+        }
+        set_hard_stop(&mut self.analysis, reason, kind);
+    }
+
+    /// Take in what one kind of event says. Hard stops are already noted.
+    fn apply_event(&mut self, kind: &str, payload: &Value) {
+        let analysis = &mut self.analysis;
+        match kind {
+            events::RUN_STARTED => apply_run_started(analysis, payload),
+            events::RUN_FINISHED => apply_run_finished(analysis, payload),
+            events::RUN_FAILED => analysis.status = "failed".to_string(),
+            events::AGENT_RUN_MANUAL_STOP => apply_manual_stop(analysis, kind, payload),
             events::AGENT_INDEPENDENT_VALIDATION_OBSERVED => {
-                analysis.independent_validation = if payload["passed"].as_bool() == Some(true) {
-                    IndependentValidation::Passed
-                } else {
-                    IndependentValidation::Failed
-                };
+                apply_independent_validation(analysis, payload)
             }
             events::AGENT_CONTRACT_SUPPLIED => {
                 analysis.supplied_contract =
                     serde_json::from_value(payload["supplied"].clone()).ok();
             }
-            events::AGENT_CONTRACT_RESOLVED => {
-                analysis.contract_adapter_kind = value_string(payload, "adapter_kind");
-                analysis.resolved_contract =
-                    serde_json::from_value(payload["resolved"].clone()).ok();
-            }
+            events::AGENT_CONTRACT_RESOLVED => apply_contract_resolved(analysis, payload),
             events::AGENT_CONTRACT_PROBES_DELIVERED => {
-                analysis.contract_probe_delivery_count += 1;
-                analysis.delivered_contract_probe_ids = value_string_array(payload, "probe_ids");
-                analysis.delivered_contract_command_probe_ids =
-                    value_string_array(payload, "command_probe_ids");
-                analysis.delivered_contract_assertion_probe_ids =
-                    value_string_array(payload, "assertion_probe_ids");
-                analysis.contract_probe_worker_message_chars = payload["worker_message_chars"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok());
+                apply_contract_probes_delivered(analysis, payload)
             }
-            events::SEMANTIC_ADVISORY_REQUESTED => {
-                analysis.semantic_advisory_call_count += 1;
-                if let Some(kind) = value_string(payload, "advisory_kind")
-                    && !analysis.semantic_advisory_kinds.contains(&kind)
-                {
-                    analysis.semantic_advisory_kinds.push(kind);
-                }
-                if let Some(model) = value_string(payload, "model")
-                    && !analysis.semantic_advisory_models.contains(&model)
-                {
-                    analysis.semantic_advisory_models.push(model);
-                }
-            }
-            events::SEMANTIC_ADVISORY_REJECTED => {
-                analysis.semantic_advisory_rejection_count += 1;
-                if let Some(kind) = value_string(payload, "advisory_kind")
-                    && !analysis.semantic_advisory_kinds.contains(&kind)
-                {
-                    analysis.semantic_advisory_kinds.push(kind);
-                }
-                if let Some(model) = value_string(payload, "model")
-                    && !analysis.semantic_advisory_models.contains(&model)
-                {
-                    analysis.semantic_advisory_models.push(model);
-                }
-                if let Some(error) = value_string(payload, "error") {
-                    analysis.semantic_advisory_errors.push(error);
-                }
-            }
-            events::SEMANTIC_ADVISORY_COMPLETED => {
-                analysis.semantic_advisory_duration_ms_total = analysis
-                    .semantic_advisory_duration_ms_total
-                    .saturating_add(payload["duration_ms"].as_u64().unwrap_or_default());
-            }
-            events::SEMANTIC_ADVISORY_FAILED => {
-                analysis.semantic_advisory_duration_ms_total = analysis
-                    .semantic_advisory_duration_ms_total
-                    .saturating_add(payload["duration_ms"].as_u64().unwrap_or_default());
-                if let Some(error) = value_string(payload, "error") {
-                    analysis.semantic_advisory_errors.push(error);
-                }
-            }
+            events::SEMANTIC_ADVISORY_REQUESTED => apply_advisory_requested(analysis, payload),
+            events::SEMANTIC_ADVISORY_REJECTED => apply_advisory_rejected(analysis, payload),
+            events::SEMANTIC_ADVISORY_COMPLETED => add_advisory_duration(analysis, payload),
+            events::SEMANTIC_ADVISORY_FAILED => apply_advisory_failed(analysis, payload),
             events::INITIAL_CONTEXT_CATALOG_RESOLVED => {
-                analysis.initial_context_catalog_enabled = true;
-                analysis.initial_context_required_ids = value_string_array(payload, "required_ids");
-                analysis.initial_context_excluded_ids = value_string_array(payload, "excluded_ids");
+                apply_initial_context_catalog(analysis, payload)
             }
             events::INITIAL_CONTEXT_POLICY_EVALUATED => {
-                analysis.initial_context_policy_accepted = payload["accepted"].as_bool();
-                analysis.initial_context_required_ids = value_string_array(payload, "required_ids");
-                analysis.initial_context_advisory_selected_ids =
-                    value_string_array(payload, "advisory_selected_ids");
-                analysis.initial_context_excluded_ids = value_string_array(payload, "excluded_ids");
-                analysis.initial_context_guidance_chars = payload["total_guidance_chars"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or_default();
-                analysis.initial_context_policy_violations = payload["violations"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
+                apply_initial_context_policy(analysis, payload)
             }
             events::INITIAL_CONTEXT_POLICY_FAILED => {
-                if let Some(error) = value_string(payload, "error") {
-                    analysis.initial_context_policy_errors.push(error);
-                }
+                let error = value_string(payload, "error");
+                analysis.initial_context_policy_errors.extend(error);
             }
-            events::INITIAL_CONTEXT_ASSEMBLED => {
-                analysis.initial_context_catalog_enabled =
-                    payload["catalog_enabled"].as_bool().unwrap_or_default();
-                analysis.initial_context_required_ids = value_string_array(payload, "required_ids");
-                analysis.initial_context_advisory_selected_ids =
-                    value_string_array(payload, "advisory_selected_ids");
-                analysis.initial_context_excluded_ids = value_string_array(payload, "excluded_ids");
-                analysis.initial_context_guidance_chars = payload["guidance_chars"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or_default();
-                analysis.initial_context_worker_message_chars = payload["worker_message_chars"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or_default();
-                analysis.initial_context_components = payload["components"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            events::ACCEPTANCE_LEDGER_PLANNED => {
-                analysis.acceptance_ledger_enabled = true;
-                analysis.acceptance_ledger_entry_count = payload["entry_count"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or_default();
-            }
-            events::ACCEPTANCE_LEDGER_DELIVERED => {
-                analysis.acceptance_ledger_enabled = true;
-                analysis.acceptance_ledger_delivered_ids = value_string_array(payload, "entry_ids");
-                analysis.acceptance_ledger_entry_count = payload["entry_count"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or(analysis.acceptance_ledger_delivered_ids.len());
-            }
-            events::TOOL_SUBMIT_ACCEPTANCE_EVIDENCE => {
-                analysis.acceptance_ledger_enabled = true;
-                analysis.acceptance_ledger_evidence_submission_count += 1;
-                for id in value_string_array(payload, "accepted_ids") {
-                    if !analysis.acceptance_ledger_covered_ids.contains(&id) {
-                        analysis.acceptance_ledger_covered_ids.push(id);
-                    }
-                }
-                analysis.acceptance_ledger_latest_incomplete_ids =
-                    value_string_array(payload, "incomplete_ids");
-                analysis.acceptance_ledger_latest_mutation_epoch = payload["mutation_epoch"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok());
-            }
+            events::INITIAL_CONTEXT_ASSEMBLED => apply_initial_context_assembled(analysis, payload),
+            events::ACCEPTANCE_LEDGER_PLANNED => apply_ledger_planned(analysis, payload),
+            events::ACCEPTANCE_LEDGER_DELIVERED => apply_ledger_delivered(analysis, payload),
+            events::TOOL_SUBMIT_ACCEPTANCE_EVIDENCE => apply_ledger_evidence(analysis, payload),
             events::ACCEPTANCE_LEDGER_DONE_REJECTED => {
-                analysis.acceptance_ledger_enabled = true;
-                analysis.acceptance_ledger_done_rejection_count += 1;
-                analysis.acceptance_ledger_latest_incomplete_ids =
-                    value_string_array(&payload["ledger"], "incomplete_ids");
-                analysis.acceptance_ledger_latest_mutation_epoch =
-                    payload["ledger"]["mutation_epoch"]
-                        .as_u64()
-                        .and_then(|value| usize::try_from(value).ok());
+                apply_ledger_done_rejected(analysis, payload)
             }
             events::AGENT_REASONING_CHECKPOINT_CAPTURED => {
-                analysis.reasoning_checkpoint_enabled = true;
-                analysis.reasoning_checkpoint_capture_count += 1;
-                analysis.reasoning_checkpoint_max_retained_chars = analysis
-                    .reasoning_checkpoint_max_retained_chars
-                    .max(value_usize(payload, "retained_chars").unwrap_or_default());
-                analysis.reasoning_checkpoint_max_retained_estimated_tokens = analysis
-                    .reasoning_checkpoint_max_retained_estimated_tokens
-                    .max(value_usize(payload, "retained_estimated_tokens").unwrap_or_default());
-                analysis.reasoning_checkpoint_total_omitted_prefix_chars = analysis
-                    .reasoning_checkpoint_total_omitted_prefix_chars
-                    .saturating_add(
-                        value_usize(payload, "omitted_prefix_chars").unwrap_or_default(),
-                    );
-                analysis.reasoning_checkpoint_last_sha256 =
-                    value_string(payload, "retained_sha256");
+                apply_reasoning_checkpoint_captured(analysis, payload)
             }
             events::AGENT_REASONING_CHECKPOINT_DELIVERED => {
-                analysis.reasoning_checkpoint_enabled = true;
-                analysis.reasoning_checkpoint_delivery_count += 1;
+                apply_reasoning_checkpoint_delivered(analysis)
             }
             events::SEMANTIC_CONTEXT_ANALYSIS_STARTED => {
-                analysis.semantic_context_enabled = true;
-                analysis.semantic_context_analyzer_model = value_string(payload, "analyzer_model");
-                analysis.semantic_context_candidate_count = payload["candidate_count"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or_default();
+                apply_semantic_context_started(analysis, payload)
             }
             events::SEMANTIC_CONTEXT_ANALYSIS_COMPLETED => {
                 analysis.semantic_context_analysis_duration_ms = payload["duration_ms"].as_u64();
             }
             events::SEMANTIC_CONTEXT_ANALYSIS_FAILED => {
-                analysis.semantic_context_analysis_duration_ms = payload["duration_ms"].as_u64();
-                analysis.semantic_context_analysis_error = value_string(payload, "error");
+                apply_semantic_context_failed(analysis, payload)
             }
             events::SEMANTIC_CONTEXT_POLICY_EVALUATED => {
-                analysis.semantic_context_policy_accepted = payload["accepted"].as_bool();
-                analysis.semantic_context_selected_ids =
-                    value_string_array(payload, "selected_ids");
-                analysis.semantic_context_injected_chars = payload["injected_chars"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or_default();
-                analysis.semantic_context_policy_violations = payload["violations"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
+                apply_semantic_context_policy(analysis, payload)
             }
             events::SEMANTIC_CONTEXT_INJECTED => {
-                analysis.semantic_context_injected_chars = payload["injected_chars"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or_default();
+                analysis.semantic_context_injected_chars =
+                    value_usize(payload, "injected_chars").unwrap_or_default();
             }
             events::AGENT_STAGE_FIRST_SOURCE_MUTATION => {
-                note_productive_milestone(
-                    &mut analysis.first_source_mutation,
-                    &mut analysis.first_productive_action,
-                    kind,
-                    value_string(payload, "action"),
-                );
+                apply_first_source_mutation(analysis, kind, payload)
             }
             events::AGENT_STAGE_FIRST_VALIDATION_PROBE => {
-                note_productive_milestone(
-                    &mut analysis.validation_probe_reached,
-                    &mut analysis.first_productive_action,
-                    kind,
-                    value_string(payload, "command"),
-                );
+                apply_first_validation_probe(analysis, kind, payload)
             }
             events::AGENT_VALIDATION_PROBE_OBSERVED => {
-                if payload["success"].as_bool() == Some(true) {
-                    analysis.validation_probe_passed.get_or_insert(Milestone {
-                        evidence_event: kind.to_string(),
-                        detail: value_string(payload, "command"),
-                    });
-                }
+                apply_validation_probe_observed(analysis, kind, payload)
             }
-            events::AGENT_VALIDATION_PROBE_PHASE_OBSERVED => {
-                if let Some(phase) = value_string(payload, "phase") {
-                    *analysis
-                        .declared_probe_phase_counts
-                        .entry(phase)
-                        .or_default() += 1;
-                }
-                analysis.declared_probe_phase_events.push(payload.clone());
-            }
+            events::AGENT_VALIDATION_PROBE_PHASE_OBSERVED => apply_probe_phase(analysis, payload),
             events::AGENT_VALIDATION_PROBE_PHASE_INVALID => {
                 analysis.declared_probe_phase_invalid_count += 1;
             }
-            events::LLM_CONTEXT_ASSEMBLY_LEDGER => apply_context_ledger(&mut analysis, payload),
-            events::LLM_CONTEXT_ASSEMBLY_APPENDED => apply_context_append(&mut analysis, payload),
-            events::LLM_PROVIDER_REQUEST_ASSEMBLED => {
-                analysis.provider_request_snapshot_count += 1;
-            }
-            events::LLM_STREAM_TOOL_CALLS_COMPLETED => {
-                let count = payload["tool_call_count"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or_default();
-                analysis.response_tool_call_batch_count += 1;
-                analysis.reported_response_tool_call_count = analysis
-                    .reported_response_tool_call_count
-                    .saturating_add(count);
-                analysis.max_response_tool_call_batch_size =
-                    analysis.max_response_tool_call_batch_size.max(count);
-            }
+            events::LLM_CONTEXT_ASSEMBLY_LEDGER => apply_context_ledger(analysis, payload),
+            events::LLM_CONTEXT_ASSEMBLY_APPENDED => apply_context_append(analysis, payload),
+            events::LLM_PROVIDER_REQUEST_ASSEMBLED => analysis.provider_request_snapshot_count += 1,
+            events::LLM_STREAM_TOOL_CALLS_COMPLETED => apply_tool_call_batch(analysis, payload),
             events::LLM_RESPONSE_TOOL_CALL_NORMALIZED => {
-                analysis.normalized_response_tool_call_count += 1;
-                if payload["arguments_complete"].as_bool() == Some(false) {
-                    analysis.truncated_response_tool_call_argument_count += 1;
-                }
+                apply_normalized_tool_call(analysis, payload)
             }
-            events::LLM_STREAM_PROGRESS => {
-                analysis.stream_progress_events += 1;
+            events::LLM_THINKING_ONLY_STREAM_ACTION_TRANSITIONED => {
+                analysis.thinking_only_action_transitions += 1;
             }
-            events::LLM_PROGRESS_STATUS => apply_progress_status(&mut analysis, payload),
-            events::LLM_STREAM_METRICS => apply_stream_metrics(&mut analysis, payload),
-            events::TOOL_PAYLOAD_MEASURED => apply_tool_payload(&mut analysis, payload),
+            events::LLM_STREAM_PROGRESS => analysis.stream_progress_events += 1,
+            events::LLM_PROGRESS_STATUS => apply_progress_status(analysis, payload),
+            events::LLM_STREAM_METRICS => apply_stream_metrics(analysis, payload),
+            events::TOOL_PAYLOAD_MEASURED => apply_tool_payload(analysis, payload),
             events::TOOL_WRITE_FILE | events::TOOL_EDIT_FILE | events::TOOL_PATCH_FILE => {
-                apply_legacy_mutation(&mut analysis, kind, payload);
+                apply_legacy_mutation(analysis, kind, payload)
             }
-            events::TOOL_SHELL_COMMAND => apply_shell_command(&mut analysis, kind, payload),
+            events::TOOL_SHELL_COMMAND => apply_shell_command(analysis, kind, payload),
+            // Last, so that the tools handled above are not counted here.
             kind if kind.starts_with(events::TOOL_CALL_KIND_PREFIX)
                 && is_failed_tool_payload(payload) =>
             {
@@ -715,27 +532,51 @@ pub(crate) fn analyze_trace_text(path: &Path, content: &str) -> Result<TraceAnal
         }
     }
 
-    if analysis.status == "unknown" {
-        analysis.status = "unfinished".to_string();
-    }
-    analysis.runtime_seconds = first_timestamp
-        .zip(last_timestamp)
-        .map(|(first, last)| last.duration_since(first).as_millis() as f64 / 1000.0);
-    analysis.provider_request_trace_complete = analysis.llm_call_count > 0
-        && analysis.provider_request_snapshot_count == analysis.llm_call_count;
-    analysis.response_tool_call_trace_complete = (analysis.response_tool_call_batch_count > 0
-        || analysis.normalized_response_tool_call_count > 0)
-        .then_some(
-            analysis.reported_response_tool_call_count
-                == analysis.normalized_response_tool_call_count,
+    /// Conclude from the whole trace what no single event says.
+    fn finish(self) -> TraceAnalysis {
+        let mut analysis = self.analysis;
+        if analysis.status == "unknown" {
+            analysis.status = "unfinished".to_string();
+        }
+        analysis.runtime_seconds = self
+            .first_timestamp
+            .zip(self.last_timestamp)
+            .map(|(first, last)| last.duration_since(first).as_millis() as f64 / 1000.0);
+        analysis.provider_request_trace_complete = analysis.llm_call_count > 0
+            && analysis.provider_request_snapshot_count == analysis.llm_call_count;
+        analysis.response_tool_call_trace_complete = (analysis.response_tool_call_batch_count > 0
+            || analysis.normalized_response_tool_call_count > 0)
+            .then_some(
+                analysis.reported_response_tool_call_count
+                    == analysis.normalized_response_tool_call_count,
+            );
+        analysis.outcome = classify_outcome(
+            &analysis,
+            self.saw_action_boundary_hard_failed,
+            self.saw_hidden_only_no_action_hard_failed,
         );
-    analysis.outcome = classify_outcome(
-        &analysis,
-        saw_action_boundary_hard_failed,
-        saw_hidden_only_no_action_hard_failed,
-    );
-    analysis.harness_completion = classify_harness_completion(&analysis);
-    Ok(analysis)
+        analysis.harness_completion = classify_harness_completion(&analysis);
+        analysis
+    }
+}
+
+/// The reason a hard-stop event gives, or `None` for any other event.
+fn hard_stop_reason(kind: &str) -> Option<HardStopReason> {
+    match kind {
+        events::AGENT_ACTION_BOUNDARY_HARD_FAILED => Some(HardStopReason::ActionBoundary),
+        events::AGENT_TURN_HIDDEN_ONLY_NO_ACTION_HARD_FAILED => {
+            Some(HardStopReason::HiddenOnlyNoAction)
+        }
+        events::AGENT_VALIDATION_REPAIR_HARD_FAILED => Some(HardStopReason::ValidationRepair),
+        events::AGENT_VALIDATION_REPAIR_DEPTH_HARD_FAILED => {
+            Some(HardStopReason::ValidationRepairDepth)
+        }
+        events::AGENT_TURN_EMPTY_RESPONSE_HARD_FAILED => Some(HardStopReason::EmptyResponse),
+        events::AGENT_INSPECTION_LOOP_HARD_FAILED => Some(HardStopReason::InspectionLoop),
+        events::LLM_THINKING_ONLY_STREAM_HARD_FAILED => Some(HardStopReason::ThinkingOnlyStream),
+        events::LLM_NO_CONTENT_STREAM_HARD_FAILED => Some(HardStopReason::NoContentStream),
+        _ => None,
+    }
 }
 
 /// Record a hard-stop, first occurrence wins.
@@ -875,6 +716,231 @@ fn apply_run_finished(analysis: &mut TraceAnalysis, payload: &Value) {
     analysis.status = "finished".to_string();
     analysis.final_summary_preview = value_string(payload, "final_summary")
         .map(|summary| summary.chars().take(240).collect::<String>());
+}
+
+fn apply_manual_stop(analysis: &mut TraceAnalysis, kind: &str, payload: &Value) {
+    analysis.manual_stop.get_or_insert(ManualStop {
+        reason: value_string(payload, "reason"),
+        evidence_event: kind.to_string(),
+    });
+}
+
+fn apply_independent_validation(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.independent_validation = if payload["passed"].as_bool() == Some(true) {
+        IndependentValidation::Passed
+    } else {
+        IndependentValidation::Failed
+    };
+}
+
+fn apply_contract_resolved(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.contract_adapter_kind = value_string(payload, "adapter_kind");
+    analysis.resolved_contract = serde_json::from_value(payload["resolved"].clone()).ok();
+}
+
+fn apply_contract_probes_delivered(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.contract_probe_delivery_count += 1;
+    analysis.delivered_contract_probe_ids = value_string_array(payload, "probe_ids");
+    analysis.delivered_contract_command_probe_ids =
+        value_string_array(payload, "command_probe_ids");
+    analysis.delivered_contract_assertion_probe_ids =
+        value_string_array(payload, "assertion_probe_ids");
+    analysis.contract_probe_worker_message_chars = value_usize(payload, "worker_message_chars");
+}
+
+/// List the advisory's kind and model, each once.
+fn note_advisory_identity(analysis: &mut TraceAnalysis, payload: &Value) {
+    if let Some(kind) = value_string(payload, "advisory_kind") {
+        push_unique(&mut analysis.semantic_advisory_kinds, kind);
+    }
+    if let Some(model) = value_string(payload, "model") {
+        push_unique(&mut analysis.semantic_advisory_models, model);
+    }
+}
+
+fn add_advisory_duration(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.semantic_advisory_duration_ms_total = analysis
+        .semantic_advisory_duration_ms_total
+        .saturating_add(payload["duration_ms"].as_u64().unwrap_or_default());
+}
+
+fn apply_advisory_requested(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.semantic_advisory_call_count += 1;
+    note_advisory_identity(analysis, payload);
+}
+
+fn apply_advisory_rejected(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.semantic_advisory_rejection_count += 1;
+    note_advisory_identity(analysis, payload);
+    analysis
+        .semantic_advisory_errors
+        .extend(value_string(payload, "error"));
+}
+
+fn apply_advisory_failed(analysis: &mut TraceAnalysis, payload: &Value) {
+    add_advisory_duration(analysis, payload);
+    analysis
+        .semantic_advisory_errors
+        .extend(value_string(payload, "error"));
+}
+
+fn apply_initial_context_catalog(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.initial_context_catalog_enabled = true;
+    analysis.initial_context_required_ids = value_string_array(payload, "required_ids");
+    analysis.initial_context_excluded_ids = value_string_array(payload, "excluded_ids");
+}
+
+fn apply_initial_context_policy(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.initial_context_policy_accepted = payload["accepted"].as_bool();
+    analysis.initial_context_required_ids = value_string_array(payload, "required_ids");
+    analysis.initial_context_advisory_selected_ids =
+        value_string_array(payload, "advisory_selected_ids");
+    analysis.initial_context_excluded_ids = value_string_array(payload, "excluded_ids");
+    analysis.initial_context_guidance_chars =
+        value_usize(payload, "total_guidance_chars").unwrap_or_default();
+    analysis.initial_context_policy_violations = value_array(payload, "violations");
+}
+
+fn apply_initial_context_assembled(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.initial_context_catalog_enabled =
+        payload["catalog_enabled"].as_bool().unwrap_or_default();
+    analysis.initial_context_required_ids = value_string_array(payload, "required_ids");
+    analysis.initial_context_advisory_selected_ids =
+        value_string_array(payload, "advisory_selected_ids");
+    analysis.initial_context_excluded_ids = value_string_array(payload, "excluded_ids");
+    analysis.initial_context_guidance_chars =
+        value_usize(payload, "guidance_chars").unwrap_or_default();
+    analysis.initial_context_worker_message_chars =
+        value_usize(payload, "worker_message_chars").unwrap_or_default();
+    analysis.initial_context_components = value_array(payload, "components");
+}
+
+fn apply_ledger_planned(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.acceptance_ledger_enabled = true;
+    analysis.acceptance_ledger_entry_count =
+        value_usize(payload, "entry_count").unwrap_or_default();
+}
+
+fn apply_ledger_delivered(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.acceptance_ledger_enabled = true;
+    analysis.acceptance_ledger_delivered_ids = value_string_array(payload, "entry_ids");
+    analysis.acceptance_ledger_entry_count = value_usize(payload, "entry_count")
+        .unwrap_or(analysis.acceptance_ledger_delivered_ids.len());
+}
+
+fn apply_ledger_evidence(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.acceptance_ledger_enabled = true;
+    analysis.acceptance_ledger_evidence_submission_count += 1;
+    for id in value_string_array(payload, "accepted_ids") {
+        push_unique(&mut analysis.acceptance_ledger_covered_ids, id);
+    }
+    note_ledger_progress(analysis, payload);
+}
+
+fn apply_ledger_done_rejected(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.acceptance_ledger_enabled = true;
+    analysis.acceptance_ledger_done_rejection_count += 1;
+    note_ledger_progress(analysis, &payload["ledger"]);
+}
+
+/// Keep the latest account of what the acceptance ledger still lacks.
+fn note_ledger_progress(analysis: &mut TraceAnalysis, ledger: &Value) {
+    analysis.acceptance_ledger_latest_incomplete_ids = value_string_array(ledger, "incomplete_ids");
+    analysis.acceptance_ledger_latest_mutation_epoch = value_usize(ledger, "mutation_epoch");
+}
+
+fn apply_reasoning_checkpoint_captured(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.reasoning_checkpoint_enabled = true;
+    analysis.reasoning_checkpoint_capture_count += 1;
+    analysis.reasoning_checkpoint_max_retained_chars = analysis
+        .reasoning_checkpoint_max_retained_chars
+        .max(value_usize(payload, "retained_chars").unwrap_or_default());
+    analysis.reasoning_checkpoint_max_retained_estimated_tokens = analysis
+        .reasoning_checkpoint_max_retained_estimated_tokens
+        .max(value_usize(payload, "retained_estimated_tokens").unwrap_or_default());
+    analysis.reasoning_checkpoint_total_omitted_prefix_chars = analysis
+        .reasoning_checkpoint_total_omitted_prefix_chars
+        .saturating_add(value_usize(payload, "omitted_prefix_chars").unwrap_or_default());
+    analysis.reasoning_checkpoint_last_sha256 = value_string(payload, "retained_sha256");
+}
+
+fn apply_reasoning_checkpoint_delivered(analysis: &mut TraceAnalysis) {
+    analysis.reasoning_checkpoint_enabled = true;
+    analysis.reasoning_checkpoint_delivery_count += 1;
+}
+
+fn apply_semantic_context_started(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.semantic_context_enabled = true;
+    analysis.semantic_context_analyzer_model = value_string(payload, "analyzer_model");
+    analysis.semantic_context_candidate_count =
+        value_usize(payload, "candidate_count").unwrap_or_default();
+}
+
+fn apply_semantic_context_failed(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.semantic_context_analysis_duration_ms = payload["duration_ms"].as_u64();
+    analysis.semantic_context_analysis_error = value_string(payload, "error");
+}
+
+fn apply_semantic_context_policy(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.semantic_context_policy_accepted = payload["accepted"].as_bool();
+    analysis.semantic_context_selected_ids = value_string_array(payload, "selected_ids");
+    analysis.semantic_context_injected_chars =
+        value_usize(payload, "injected_chars").unwrap_or_default();
+    analysis.semantic_context_policy_violations = value_array(payload, "violations");
+}
+
+fn apply_first_source_mutation(analysis: &mut TraceAnalysis, kind: &str, payload: &Value) {
+    note_productive_milestone(
+        &mut analysis.first_source_mutation,
+        &mut analysis.first_productive_action,
+        kind,
+        value_string(payload, "action"),
+    );
+}
+
+fn apply_first_validation_probe(analysis: &mut TraceAnalysis, kind: &str, payload: &Value) {
+    note_productive_milestone(
+        &mut analysis.validation_probe_reached,
+        &mut analysis.first_productive_action,
+        kind,
+        value_string(payload, "command"),
+    );
+}
+
+fn apply_validation_probe_observed(analysis: &mut TraceAnalysis, kind: &str, payload: &Value) {
+    if payload["success"].as_bool() == Some(true) {
+        analysis.validation_probe_passed.get_or_insert(Milestone {
+            evidence_event: kind.to_string(),
+            detail: value_string(payload, "command"),
+        });
+    }
+}
+
+fn apply_probe_phase(analysis: &mut TraceAnalysis, payload: &Value) {
+    if let Some(phase) = value_string(payload, "phase") {
+        *analysis
+            .declared_probe_phase_counts
+            .entry(phase)
+            .or_default() += 1;
+    }
+    analysis.declared_probe_phase_events.push(payload.clone());
+}
+
+fn apply_tool_call_batch(analysis: &mut TraceAnalysis, payload: &Value) {
+    let count = value_usize(payload, "tool_call_count").unwrap_or_default();
+    analysis.response_tool_call_batch_count += 1;
+    analysis.reported_response_tool_call_count = analysis
+        .reported_response_tool_call_count
+        .saturating_add(count);
+    analysis.max_response_tool_call_batch_size =
+        analysis.max_response_tool_call_batch_size.max(count);
+}
+
+fn apply_normalized_tool_call(analysis: &mut TraceAnalysis, payload: &Value) {
+    analysis.normalized_response_tool_call_count += 1;
+    if payload["arguments_complete"].as_bool() == Some(false) {
+        analysis.truncated_response_tool_call_argument_count += 1;
+    }
 }
 
 fn apply_context_ledger(analysis: &mut TraceAnalysis, payload: &Value) {
@@ -1046,7 +1112,19 @@ fn value_string_array(payload: &Value, key: &str) -> Vec<String> {
 }
 
 fn value_usize(payload: &Value, key: &str) -> Option<usize> {
-    payload[key].as_u64().map(|value| value as usize)
+    payload[key]
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+}
+
+fn value_array(payload: &Value, key: &str) -> Vec<Value> {
+    payload[key].as_array().cloned().unwrap_or_default()
+}
+
+fn push_unique(items: &mut Vec<String>, item: String) {
+    if !items.contains(&item) {
+        items.push(item);
+    }
 }
 
 fn parse_timestamp(value: &str) -> Option<Timestamp> {
@@ -1338,6 +1416,81 @@ mod tests {
             vec!["request exceeds budget"]
         );
         assert_eq!(analysis.outcome, RunOutcome::Failed);
+    }
+
+    #[test]
+    fn an_advisory_requested_then_rejected_is_named_once_and_counted_in_each() {
+        let analysis = analyze(
+            r#"{"kind":"semantic_advisory.requested","payload":{"advisory_kind":"selection","model":"small"}}
+{"kind":"semantic_advisory.rejected","payload":{"advisory_kind":"selection","model":"small"}}
+"#,
+        );
+
+        assert_eq!(analysis.semantic_advisory_kinds, ["selection"]);
+        assert_eq!(analysis.semantic_advisory_models, ["small"]);
+        assert_eq!(analysis.semantic_advisory_call_count, 1);
+        assert_eq!(analysis.semantic_advisory_rejection_count, 1);
+    }
+
+    #[test]
+    fn a_failed_advisory_adds_its_duration_and_error() {
+        let analysis = analyze(
+            r#"{"kind":"semantic_advisory.completed","payload":{"duration_ms":100}}
+{"kind":"semantic_advisory.failed","payload":{"duration_ms":25,"error":"advisor timed out"}}
+"#,
+        );
+
+        assert_eq!(analysis.semantic_advisory_duration_ms_total, 125);
+        assert_eq!(analysis.semantic_advisory_errors, ["advisor timed out"]);
+    }
+
+    #[test]
+    fn a_failed_initial_context_policy_records_its_error() {
+        let analysis = analyze(
+            r#"{"kind":"initial_context.policy.failed","payload":{"error":"too many records"}}"#,
+        );
+
+        assert_eq!(analysis.initial_context_policy_errors, ["too many records"]);
+    }
+
+    #[test]
+    fn a_delivered_ledger_without_a_count_counts_its_ids() {
+        let analysis = analyze(
+            r#"{"kind":"acceptance_ledger.delivered","payload":{"entry_ids":["req-a","req-b"]}}"#,
+        );
+
+        assert!(analysis.acceptance_ledger_enabled);
+        assert_eq!(analysis.acceptance_ledger_entry_count, 2);
+    }
+
+    #[test]
+    fn the_first_hard_stop_is_kept_but_any_action_boundary_stop_sets_the_outcome() {
+        let analysis = analyze(
+            r#"{"kind":"agent.validation.repair_hard_failed","payload":{}}
+{"kind":"agent.action_boundary.hard_failed","payload":{}}
+"#,
+        );
+
+        assert_eq!(
+            analysis.hard_stop.map(|stop| stop.reason),
+            Some(HardStopReason::ValidationRepair)
+        );
+        assert_eq!(analysis.outcome, RunOutcome::ActionBoundaryStop);
+    }
+
+    #[test]
+    fn tool_events_with_their_own_handling_are_not_counted_as_failed() {
+        for (kind, failures) in [
+            ("tool.write_file", 0),
+            ("tool.submit_acceptance_evidence", 0),
+            ("tool.read_file", 1),
+        ] {
+            let analysis = analyze(&format!(
+                r#"{{"kind":"{kind}","payload":{{"error":"refused","success":false}}}}"#
+            ));
+
+            assert_eq!(analysis.failed_tool_events, failures, "{kind}");
+        }
     }
 
     #[test]

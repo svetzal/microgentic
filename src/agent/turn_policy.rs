@@ -12,6 +12,7 @@ use crate::acceptance_ledger::AcceptanceLedgerSnapshot;
 use crate::outcome::{HardStopCause, RunOutcome, WithheldGate};
 use crate::runtime::{RuntimeDecision, TerminalToken, terminal_token};
 use crate::stash::Comparison;
+use crate::tools::{SuccessfulValidationSnapshot, ToolPolicySnapshot};
 
 const HIDDEN_ONLY_NO_ACTION_ESCALATION_TURNS: usize = 2;
 
@@ -67,6 +68,59 @@ pub(super) fn plan_turn(facts: TurnPlanFacts) -> TurnPlan {
         constrained_repair,
         repair_action_only,
     }
+}
+
+/// What a turn did, from the tool counters on either side of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TurnActivity {
+    pub(super) tool_calls: usize,
+    pub(super) wrote: bool,
+    pub(super) probed: bool,
+    pub(super) tool_result_chars: usize,
+}
+
+impl TurnActivity {
+    pub(super) fn between(before: &ToolPolicySnapshot, after: &ToolPolicySnapshot) -> Self {
+        Self {
+            tool_calls: after.total_tool_calls - before.total_tool_calls,
+            wrote: after.total_write_operations > before.total_write_operations,
+            probed: after.total_shell_probes > before.total_shell_probes,
+            tool_result_chars: after
+                .total_tool_result_chars
+                .saturating_sub(before.total_tool_result_chars),
+        }
+    }
+}
+
+/// What was already satisfied when a turn started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ValidationReadiness {
+    /// The runtime accepts a terminal reply.
+    pub(super) terminal: bool,
+    /// Every validation the run requested has passed.
+    pub(super) requested: bool,
+}
+
+/// The validation with which this turn satisfied everything the run asked
+/// for: a probe that made the run ready to finish, or the last requested
+/// command to pass. `policy` and `requested` are as the turn left them.
+pub(super) fn newly_passed_validation(
+    before: ValidationReadiness,
+    terminal_after: bool,
+    activity: TurnActivity,
+    policy: &ToolPolicySnapshot,
+    requested: &RequestedValidationLedger,
+) -> Option<SuccessfulValidationSnapshot> {
+    let became_ready = !before.terminal && terminal_after && activity.probed;
+    became_ready
+        .then(|| policy.latest_successful_validation_after_write.clone())
+        .flatten()
+        .or_else(|| {
+            // An empty ledger is never satisfied, so this needs a request.
+            (!before.requested && requested.is_satisfied())
+                .then(|| requested.latest_successful_validation())
+                .flatten()
+        })
 }
 
 /// How firmly the runtime answers a turn that took no required action.
@@ -337,6 +391,7 @@ pub(super) fn exhausted_outcome(
 
 #[cfg(test)]
 mod tests {
+    use super::super::validation_ledger::RequestedValidationStatus;
     use super::*;
 
     #[test]
@@ -384,6 +439,123 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Tool counters before any tool ran.
+    fn untouched() -> ToolPolicySnapshot {
+        ToolPolicySnapshot {
+            total_tool_calls: 0,
+            writes_since_shell_probe: 0,
+            writes_since_shell_probe_paths: Default::default(),
+            validation_required_after_write: false,
+            total_write_operations: 0,
+            total_shell_probes: 0,
+            validation_repair: None,
+            validation_repair_read_paths: Default::default(),
+            latest_successful_validation_after_write: None,
+            patch_fallbacks: Vec::new(),
+            total_tool_result_chars: 0,
+            total_tool_result_estimated_tokens: 0,
+            max_tool_result_chars: 0,
+            max_tool_result_estimated_tokens: 0,
+            max_tool_result_kind: None,
+            tool_result_chars_by_kind: Default::default(),
+        }
+    }
+
+    #[test]
+    fn turn_activity_is_what_changed_since_the_turn_started() {
+        let before = ToolPolicySnapshot {
+            total_tool_calls: 3,
+            total_write_operations: 1,
+            total_shell_probes: 1,
+            total_tool_result_chars: 100,
+            ..untouched()
+        };
+        assert_eq!(
+            TurnActivity::between(&before, &before),
+            TurnActivity {
+                tool_calls: 0,
+                wrote: false,
+                probed: false,
+                tool_result_chars: 0,
+            }
+        );
+        let after = ToolPolicySnapshot {
+            total_tool_calls: 5,
+            total_write_operations: 2,
+            total_tool_result_chars: 140,
+            ..before.clone()
+        };
+        assert_eq!(
+            TurnActivity::between(&before, &after),
+            TurnActivity {
+                tool_calls: 2,
+                wrote: true,
+                probed: false,
+                tool_result_chars: 40,
+            }
+        );
+        let probed = ToolPolicySnapshot {
+            total_shell_probes: 2,
+            ..before.clone()
+        };
+        assert!(TurnActivity::between(&before, &probed).probed);
+    }
+
+    #[test]
+    fn a_validation_passes_once_by_readiness_or_by_the_requested_commands() {
+        let policy = ToolPolicySnapshot {
+            latest_successful_validation_after_write: Some(SuccessfulValidationSnapshot {
+                command: "make ready".into(),
+                command_family: "make".into(),
+                status: Some(0),
+                total_shell_probes: 1,
+                total_write_operations: 1,
+            }),
+            ..untouched()
+        };
+        let pending = RequestedValidationLedger::new(vec!["make check".into()]);
+        let mut satisfied = pending.clone();
+        satisfied.entries[0].status = RequestedValidationStatus::Passed;
+        satisfied.entries[0].generation = Some(satisfied.generation);
+        satisfied.entries[0].status_code = Some(0);
+        assert!(satisfied.is_satisfied());
+
+        let passed = |terminal, requested, terminal_after, probed, ledger| {
+            let activity = TurnActivity {
+                tool_calls: 1,
+                wrote: false,
+                probed,
+                tool_result_chars: 0,
+            };
+            newly_passed_validation(
+                ValidationReadiness {
+                    terminal,
+                    requested,
+                },
+                terminal_after,
+                activity,
+                &policy,
+                ledger,
+            )
+            .map(|validation| validation.command)
+        };
+        let ready = Some("make ready".to_string());
+        let check = Some("make check".to_string());
+
+        // A probe made the run ready; that answer comes before the ledger's.
+        assert_eq!(passed(false, false, true, true, &pending), ready);
+        assert_eq!(passed(false, false, true, true, &satisfied), ready);
+        // The last requested command passed.
+        assert_eq!(passed(false, false, false, true, &satisfied), check);
+        assert_eq!(passed(true, false, true, true, &satisfied), check);
+        // Both were satisfied before the turn.
+        assert_eq!(passed(true, true, true, true, &satisfied), None);
+        // Readiness without a probe this turn is not a pass.
+        assert_eq!(passed(false, false, true, false, &pending), None);
+        // Nothing is satisfied yet.
+        assert_eq!(passed(false, false, false, true, &pending), None);
     }
 
     /// An empty turn with nothing to report.

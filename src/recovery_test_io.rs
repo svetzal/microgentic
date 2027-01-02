@@ -365,7 +365,7 @@ fn tool() -> LlmToolCall {
     }
 }
 
-fn config(root: &std::path::Path) -> AgentRunConfig {
+pub(crate) fn config(root: &std::path::Path) -> AgentRunConfig {
     use crate::agent::*;
     use std::path::PathBuf;
     AgentRunConfig {

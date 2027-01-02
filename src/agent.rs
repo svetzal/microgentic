@@ -53,9 +53,10 @@ use self::tool_result_compaction::{
     compact_retained_tool_results,
 };
 use self::turn_policy::{
-    CompletionDecision, CompletionFacts, NextTurn, NoAction, ToolSet, TurnDecision, TurnFacts,
-    TurnPlan, TurnPlanFacts, action_boundary_no_action, decide_completion, decide_turn,
-    needs_stash_check, plan_turn, repair_no_action,
+    CompletionDecision, CompletionFacts, NextTurn, NoAction, ToolSet, TurnActivity, TurnDecision,
+    TurnFacts, TurnPlan, TurnPlanFacts, ValidationReadiness, action_boundary_no_action,
+    decide_completion, decide_turn, needs_stash_check, newly_passed_validation, plan_turn,
+    repair_no_action,
 };
 use self::validation_ledger::{RequestedValidationLedger, RequestedValidationStatus};
 use crate::outcome::{HardStopCause, RunOutcome, WithheldGate};
@@ -610,8 +611,28 @@ impl FinishedTurn {
 /// The scope's state as a turn starts, to tell what the turn changed.
 struct TurnStart {
     policy: ToolPolicySnapshot,
-    terminal_readiness: bool,
-    requested_validation_satisfied: bool,
+    readiness: ValidationReadiness,
+}
+
+/// A finished turn as the runtime's answer leaves it, for the records of a
+/// turn that took no required action.
+struct JudgedTurn<'a> {
+    turn: usize,
+    activity: TurnActivity,
+    before: &'a ToolPolicySnapshot,
+    after: &'a ToolPolicySnapshot,
+    runtime: &'a crate::runtime::RuntimeState,
+}
+
+/// What the runtime is told about a finished turn.
+struct TurnObservation<'a> {
+    turn: usize,
+    response: &'a str,
+    thinking_chars: usize,
+    activity: TurnActivity,
+    repair_was_active_before: bool,
+    repair_no_content_interrupted: bool,
+    action_boundary_interrupt: Option<&'a ActionBoundaryInterrupt>,
 }
 
 impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
@@ -689,8 +710,10 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
         }
         let start = TurnStart {
             policy: run.scope.policy_snapshot(),
-            terminal_readiness: run.scope.runtime_state_snapshot().terminal_readiness,
-            requested_validation_satisfied: self.requested_validation_ledger.is_satisfied(),
+            readiness: ValidationReadiness {
+                terminal: run.scope.runtime_state_snapshot().terminal_readiness,
+                requested: self.requested_validation_ledger.is_satisfied(),
+            },
         };
         let plan = plan_turn(TurnPlanFacts {
             next: self.next_turn,
@@ -849,15 +872,7 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
         } = result;
         self.requested_validation_ledger = requested_validation_ledger;
         self.report_requested_probes();
-        self.messages = messages;
-        let consumed_reasoning_checkpoints = if self.run.conversational {
-            remove_prior_reasoning_checkpoints_preserving(
-                &mut self.messages,
-                self.run.protected_users,
-            )
-        } else {
-            remove_prior_reasoning_checkpoints(&mut self.messages)
-        };
+        let consumed_reasoning_checkpoints = self.adopt_messages(messages);
         trace.event(
             events::AGENT_TURN_FINISHED,
             serde_json::json!({
@@ -866,87 +881,39 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
                 "thinking_chars_this_turn": thinking_chars,
             }),
         )?;
-        let before = &start.policy;
         let policy = scope.policy_snapshot();
-        let tool_calls = policy.total_tool_calls - before.total_tool_calls;
-        let wrote = policy.total_write_operations > before.total_write_operations;
-        let probed = policy.total_shell_probes > before.total_shell_probes;
-        let passed_validation = (!start.terminal_readiness
-            && scope.runtime_state_snapshot().terminal_readiness
-            && probed)
-            .then(|| policy.latest_successful_validation_after_write.clone())
-            .flatten()
-            .or_else(|| {
-                // An empty ledger is never satisfied, so this needs a request.
-                (!start.requested_validation_satisfied
-                    && self.requested_validation_ledger.is_satisfied())
-                .then(|| {
-                    self.requested_validation_ledger
-                        .latest_successful_validation()
-                })
-                .flatten()
-            });
-        let tool_result_chars = policy
-            .total_tool_result_chars
-            .saturating_sub(before.total_tool_result_chars);
+        let activity = TurnActivity::between(&start.policy, &policy);
+        let passed_validation = newly_passed_validation(
+            start.readiness,
+            scope.runtime_state_snapshot().terminal_readiness,
+            activity,
+            &policy,
+            &self.requested_validation_ledger,
+        );
         trace.event(
             "agent.context.turn_pressure",
-            serde_json::json!({
-                "turn": turn,
-                "tool_calls_this_turn": tool_calls,
-                "tool_result_chars_this_turn": tool_result_chars,
-                "tool_result_estimated_tokens_this_turn": estimate_tokens(tool_result_chars),
-                "cumulative_tool_result_chars": policy.total_tool_result_chars,
-                "cumulative_tool_result_estimated_tokens": policy.total_tool_result_estimated_tokens,
-                "max_tool_result_chars": policy.max_tool_result_chars,
-                "max_tool_result_estimated_tokens": policy.max_tool_result_estimated_tokens,
-                "max_tool_result_kind": policy.max_tool_result_kind,
-                "tool_result_chars_by_kind": policy.tool_result_chars_by_kind,
-                "thinking_chars_this_turn": thinking_chars,
-            }),
+            turn_pressure_payload(turn, activity, &policy, thinking_chars),
         )?;
-        if let Some(interrupt) = &action_boundary_interrupt {
-            scope.observe_runtime(crate::runtime::RuntimeEvent::ActionBoundaryInterrupted {
-                turn: interrupt.turn,
-            });
-        }
-        if repair_no_content_interrupted {
-            scope
-                .observe_runtime(crate::runtime::RuntimeEvent::RepairNoContentInterrupted { turn });
-        }
-        let decision = scope.observe_runtime(crate::runtime::RuntimeEvent::TurnFinished {
+        let decision = self.observe_finished_turn(TurnObservation {
             turn,
-            content: !response.trim().is_empty(),
-            thinking: thinking_chars > 0,
-            tool_calls,
-            mutated: wrote,
-            probed,
-            repair_was_active_before: before.validation_repair.is_some(),
-            repair_interrupted: repair_no_content_interrupted,
-            action_boundary_interrupted: action_boundary_interrupt.is_some(),
+            response: &response,
+            thinking_chars,
+            activity,
+            repair_was_active_before: start.policy.validation_repair.is_some(),
+            repair_no_content_interrupted,
+            action_boundary_interrupt: action_boundary_interrupt.as_ref(),
         });
         let runtime = scope.runtime_state_snapshot();
-        let repair_no_action =
-            repair_no_action(&decision).map(|no_action| RepairNoActionDecision {
-                turn,
-                tool_calls_this_turn: tool_calls,
-                reason: if repair_no_content_interrupted {
-                    RepairNoActionReason::NoContentInterrupted
-                } else {
-                    RepairNoActionReason::NoRepairAction
-                },
-                consecutive_no_action_turns: runtime.consecutive_repair_no_action_turns,
-                escalation_required: no_action == NoAction::HardStop,
-                active_repair: policy
-                    .validation_repair
-                    .clone()
-                    .expect("the runtime counts repair turns only while a repair is active"),
-                validation_repair_read_paths: policy.validation_repair_read_paths.clone(),
-                total_write_operations_before_turn: before.total_write_operations,
-                total_write_operations_after_turn: policy.total_write_operations,
-                total_shell_probes_before_turn: before.total_shell_probes,
-                total_shell_probes_after_turn: policy.total_shell_probes,
-            });
+        let judged = JudgedTurn {
+            turn,
+            activity,
+            before: &start.policy,
+            after: &policy,
+            runtime: &runtime,
+        };
+        let repair_no_action = repair_no_action(&decision).map(|no_action| {
+            RepairNoActionDecision::new(&judged, no_action, repair_no_content_interrupted)
+        });
         if let Some(record) = &repair_no_action {
             trace.event(events::AGENT_VALIDATION_REPAIR_NO_ACTION, record)?;
             if record.escalation_required {
@@ -955,18 +922,9 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
         }
         let action_boundary_no_action = action_boundary_interrupt.clone().and_then(|interrupt| {
             let no_action = action_boundary_no_action(&decision, true)?;
-            Some(ActionBoundaryNoActionDecision {
-                turn,
-                tool_calls_this_turn: tool_calls,
-                consecutive_no_action_turns: runtime.consecutive_action_boundary_no_action_turns,
-                escalation_required: no_action == NoAction::HardStop,
-                interrupt,
-                total_write_operations_before_turn: before.total_write_operations,
-                total_write_operations_after_turn: policy.total_write_operations,
-                total_shell_probes_before_turn: before.total_shell_probes,
-                total_shell_probes_after_turn: policy.total_shell_probes,
-                validation_required_after_turn: policy.validation_required_after_write,
-            })
+            Some(ActionBoundaryNoActionDecision::new(
+                &judged, no_action, interrupt,
+            ))
         });
         Ok(FinishedTurn {
             turn,
@@ -975,9 +933,9 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
             reasoning_checkpoint,
             consumed_reasoning_checkpoints,
             policy,
-            tool_calls,
-            wrote,
-            probed,
+            tool_calls: activity.tool_calls,
+            wrote: activity.wrote,
+            probed: activity.probed,
             decision,
             consecutive_empty_responses: runtime.consecutive_empty_responses,
             consecutive_hidden_only_turns: runtime.consecutive_hidden_only_no_action_turns,
@@ -989,6 +947,58 @@ impl<'a, G: LlmGateway + ?Sized> TurnLoop<'a, G> {
             constrained_handoff_required,
             constrained_repair_turn: plan.constrained_repair,
             passed_validation,
+        })
+    }
+
+    /// Continue from the turn's messages, without the reasoning checkpoints it
+    /// consumed. Returns how many there were.
+    fn adopt_messages(&mut self, messages: Vec<LlmMessage>) -> usize {
+        self.messages = messages;
+        if self.run.conversational {
+            remove_prior_reasoning_checkpoints_preserving(
+                &mut self.messages,
+                self.run.protected_users,
+            )
+        } else {
+            remove_prior_reasoning_checkpoints(&mut self.messages)
+        }
+    }
+
+    /// Report the turn's interrupts and then its end to the runtime, which
+    /// answers with what must follow.
+    fn observe_finished_turn(
+        &self,
+        observation: TurnObservation<'_>,
+    ) -> crate::runtime::RuntimeDecision {
+        use crate::runtime::RuntimeEvent;
+        let scope = &self.run.scope;
+        let TurnObservation {
+            turn,
+            response,
+            thinking_chars,
+            activity,
+            repair_was_active_before,
+            repair_no_content_interrupted,
+            action_boundary_interrupt,
+        } = observation;
+        if let Some(interrupt) = action_boundary_interrupt {
+            scope.observe_runtime(RuntimeEvent::ActionBoundaryInterrupted {
+                turn: interrupt.turn,
+            });
+        }
+        if repair_no_content_interrupted {
+            scope.observe_runtime(RuntimeEvent::RepairNoContentInterrupted { turn });
+        }
+        scope.observe_runtime(RuntimeEvent::TurnFinished {
+            turn,
+            content: !response.trim().is_empty(),
+            thinking: thinking_chars > 0,
+            tool_calls: activity.tool_calls,
+            mutated: activity.wrote,
+            probed: activity.probed,
+            repair_was_active_before,
+            repair_interrupted: repair_no_content_interrupted,
+            action_boundary_interrupted: action_boundary_interrupt.is_some(),
         })
     }
 
@@ -1721,6 +1731,34 @@ struct ActionBoundaryNoActionDecision {
     validation_required_after_turn: bool,
 }
 
+impl ActionBoundaryNoActionDecision {
+    fn new(
+        judged: &JudgedTurn<'_>,
+        no_action: NoAction,
+        interrupt: ActionBoundaryInterrupt,
+    ) -> Self {
+        let JudgedTurn {
+            turn,
+            activity,
+            before,
+            after,
+            runtime,
+        } = judged;
+        Self {
+            turn: *turn,
+            tool_calls_this_turn: activity.tool_calls,
+            consecutive_no_action_turns: runtime.consecutive_action_boundary_no_action_turns,
+            escalation_required: no_action == NoAction::HardStop,
+            interrupt,
+            total_write_operations_before_turn: before.total_write_operations,
+            total_write_operations_after_turn: after.total_write_operations,
+            total_shell_probes_before_turn: before.total_shell_probes,
+            total_shell_probes_after_turn: after.total_shell_probes,
+            validation_required_after_turn: after.validation_required_after_write,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct RepairNoActionDecision {
     turn: usize,
@@ -1734,6 +1772,38 @@ struct RepairNoActionDecision {
     total_write_operations_after_turn: usize,
     total_shell_probes_before_turn: usize,
     total_shell_probes_after_turn: usize,
+}
+
+impl RepairNoActionDecision {
+    fn new(judged: &JudgedTurn<'_>, no_action: NoAction, no_content_interrupted: bool) -> Self {
+        let JudgedTurn {
+            turn,
+            activity,
+            before,
+            after,
+            runtime,
+        } = judged;
+        Self {
+            turn: *turn,
+            tool_calls_this_turn: activity.tool_calls,
+            reason: if no_content_interrupted {
+                RepairNoActionReason::NoContentInterrupted
+            } else {
+                RepairNoActionReason::NoRepairAction
+            },
+            consecutive_no_action_turns: runtime.consecutive_repair_no_action_turns,
+            escalation_required: no_action == NoAction::HardStop,
+            active_repair: after
+                .validation_repair
+                .clone()
+                .expect("the runtime counts repair turns only while a repair is active"),
+            validation_repair_read_paths: after.validation_repair_read_paths.clone(),
+            total_write_operations_before_turn: before.total_write_operations,
+            total_write_operations_after_turn: after.total_write_operations,
+            total_shell_probes_before_turn: before.total_shell_probes,
+            total_shell_probes_after_turn: after.total_shell_probes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -2095,6 +2165,29 @@ async fn run_tool_round<G: LlmGateway + ?Sized>(
     }
     trace.conversation_checkpoint(messages);
     Ok(())
+}
+
+/// The `agent.context.turn_pressure` record: what the turn's tool results
+/// added to the context and what the run's have added so far.
+fn turn_pressure_payload(
+    turn: usize,
+    activity: TurnActivity,
+    policy: &ToolPolicySnapshot,
+    thinking_chars: usize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "turn": turn,
+        "tool_calls_this_turn": activity.tool_calls,
+        "tool_result_chars_this_turn": activity.tool_result_chars,
+        "tool_result_estimated_tokens_this_turn": estimate_tokens(activity.tool_result_chars),
+        "cumulative_tool_result_chars": policy.total_tool_result_chars,
+        "cumulative_tool_result_estimated_tokens": policy.total_tool_result_estimated_tokens,
+        "max_tool_result_chars": policy.max_tool_result_chars,
+        "max_tool_result_estimated_tokens": policy.max_tool_result_estimated_tokens,
+        "max_tool_result_kind": policy.max_tool_result_kind,
+        "tool_result_chars_by_kind": policy.tool_result_chars_by_kind,
+        "thinking_chars_this_turn": thinking_chars,
+    })
 }
 
 fn stream_correlation_id(turn: usize, now: jiff::Timestamp) -> String {
@@ -4009,6 +4102,137 @@ mod tests {
         assert_ne!(requests[1].1, 262_144);
     }
 
+    /// The events a run records before its first turn.
+    fn setup_event_kinds(trace: &str) -> Vec<String> {
+        event_kinds(trace)
+            .into_iter()
+            .take_while(|kind| kind != events::AGENT_TURN_STARTED)
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plain_run_records_its_setup_in_order() {
+        let fixture = AgentFixture::new("Finish without tools.");
+        let gateway = ScriptedGateway::new(vec![vec![StreamChunk::Content("DONE".to_string())]]);
+
+        let summary = fixture.run(&gateway, 1).await;
+
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
+        assert_eq!(
+            setup_event_kinds(&trace),
+            [
+                "run.started",
+                "agent.git_stash.entry",
+                "run.workspace.baseline",
+                "packet.scope",
+                "agent.contract.supplied",
+                "agent.contract.resolved",
+                "initial_context.assembled",
+                "agent.context.estimated",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_with_every_extra_records_its_setup_in_order() {
+        let task = "Create artifact.txt.";
+        let fixture = AgentFixture::new(&format!("{task}\n\n```sh\n./cargo test\n```\n"));
+        fixture
+            .project
+            .write(fixture.workspace.join("AGENTS.md"), "Keep it short.")
+            .unwrap();
+        let item = |id: &str| {
+            json!({
+                "id": id,
+                "requirement": "Create artifact.txt.",
+                "kind": "artifact",
+                "source_excerpt": task,
+                "suggested_evidence": "Inspect artifact.txt."
+            })
+        };
+        let gateway = ScriptedGateway::with_json(
+            vec![vec![StreamChunk::Content("FAIL stopped".to_string())]],
+            vec![
+                json!({
+                    "schema_version": "acceptance_plan.v1",
+                    "items": [item("artifact"), item("content")]
+                }),
+                json!({
+                    "schema_version": "acceptance_interactions.v1",
+                    "scenarios": [{
+                        "id": "interaction",
+                        "item_ids": ["artifact", "content"],
+                        "risk": "The artifact can exist with the wrong content.",
+                        "suggested_evidence": "Inspect both together."
+                    }]
+                }),
+            ],
+        );
+        let mut config = fixture.config(1);
+        config.context_window = Some(crate::context_window::ContextWindow::configured(
+            Some(65_536),
+            None,
+        ));
+        config.standing_context_limit = Some(0.2);
+        config.agent = Some(agent_file("Work in small steps."));
+        config.project_guidance = true;
+        config.acceptance_ledger = true;
+
+        let summary = fixture.run_with_config(&gateway, config).await;
+
+        let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
+        assert_eq!(
+            setup_event_kinds(&trace),
+            [
+                "run.started",
+                "context.window.resolved",
+                "context.residency.settings",
+                "agent.git_stash.entry",
+                "run.workspace.baseline",
+                "packet.scope",
+                "agent.contract.supplied",
+                "agent.contract.resolved",
+                "initial_context.assembled",
+                "acceptance_ledger.planned",
+                "context.agent.loaded",
+                "context.guidance.discovered",
+                "context.residency.activated",
+                "acceptance_ledger.delivered",
+                "agent.contract.probes.delivered",
+                "agent.context.estimated",
+            ]
+        );
+    }
+
+    fn agent_file(body: &str) -> crate::agent_file::AgentFile {
+        crate::agent_file::decode("/agents/careful.md".into(), body.len() as u64, body.into())
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_agent_file_stops_the_run_before_it_has_a_trace() {
+        let fixture = AgentFixture::new("Finish without tools.");
+        let mut config = fixture.config(1);
+        config.agent = Some(agent_file(&"word ".repeat(20_000)));
+
+        let error = run_agent_with_gateway(
+            fixture.project.run_io(),
+            config,
+            &PanicGateway,
+            fixture.workspace.clone(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .starts_with("agent file /agents/careful.md is about"),
+            "{error:#}"
+        );
+        assert!(!fixture.project.exists(fixture.experiment.join("traces")));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn each_response_records_the_timing_mojentic_measured() {
         for (first, kind) in [
@@ -4365,6 +4589,48 @@ mod tests {
             "turn 2 produced 2 consecutive action-boundary interrupts without required source progress or fresh validation"
         );
         let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
+        let record = |turn: usize, escalation_required: bool| {
+            json!({
+                "turn": turn,
+                "tool_calls_this_turn": 0,
+                "consecutive_no_action_turns": turn,
+                "escalation_required": escalation_required,
+                "interrupt": {
+                    "turn": turn,
+                    "llm_call_depth": 0,
+                    "call_thinking_chars": 2_084,
+                    "call_thinking_estimated_tokens": 521,
+                    "action_boundary_interrupt_tokens": 1,
+                    "action_intent_hits": 2,
+                    "hit_limit": 2,
+                    "latest_preview": format!("I will write the source change now. {}", "x".repeat(204)),
+                },
+                "total_write_operations_before_turn": 0,
+                "total_write_operations_after_turn": 0,
+                "total_shell_probes_before_turn": 0,
+                "total_shell_probes_after_turn": 0,
+                "validation_required_after_turn": false,
+            })
+        };
+        let thinking = 2_084;
+        assert_eq!(
+            judgement_records(&trace),
+            expected_events([
+                ("agent.turn.finished", turn_finished(1, "", thinking)),
+                (
+                    "agent.context.turn_pressure",
+                    turn_pressure(1, thinking, None, false)
+                ),
+                ("agent.action_boundary.no_action", record(1, false)),
+                ("agent.turn.finished", turn_finished(2, "", thinking)),
+                (
+                    "agent.context.turn_pressure",
+                    turn_pressure(2, thinking, None, false)
+                ),
+                ("agent.action_boundary.no_action", record(2, true)),
+                ("agent.action_boundary.hard_failed", record(2, true)),
+            ])
+        );
         assert!(trace.contains("\"kind\":\"agent.action_boundary.no_action\""));
         assert!(trace.contains("\"kind\":\"agent.action_boundary.prompted\""));
         assert!(trace.contains("\"kind\":\"agent.action_boundary.hard_failed\""));
@@ -4677,6 +4943,43 @@ mod tests {
             "turn 3 made no validation-repair edit or probe after validation failure"
         );
         let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
+        let record = |turn, consecutive, escalation_required| {
+            repair_no_action_record(
+                turn,
+                consecutive,
+                escalation_required,
+                "no_repair_action",
+                "unit failed",
+            )
+        };
+        let probe_result = Some((813, 204));
+        assert_eq!(
+            judgement_records(&trace),
+            expected_events([
+                (
+                    "agent.turn.finished",
+                    turn_finished(1, "I will repair the failing test.", 0)
+                ),
+                (
+                    "agent.context.turn_pressure",
+                    turn_pressure(1, 0, probe_result, true)
+                ),
+                ("agent.turn.finished", turn_finished(2, "", 0)),
+                (
+                    "agent.context.turn_pressure",
+                    turn_pressure(2, 0, probe_result, false)
+                ),
+                ("agent.validation.repair_no_action", record(2, 1, false)),
+                ("agent.turn.finished", turn_finished(3, "", 0)),
+                (
+                    "agent.context.turn_pressure",
+                    turn_pressure(3, 0, probe_result, false)
+                ),
+                ("agent.validation.repair_no_action", record(3, 2, true)),
+                ("agent.validation.repair_escalated", record(3, 2, true)),
+                ("agent.validation.repair_hard_failed", record(3, 2, true)),
+            ])
+        );
         assert!(trace.contains("\"kind\":\"agent.validation.repair_required\""));
         assert!(trace.contains("\"kind\":\"agent.validation.repair_no_action\""));
         assert!(trace.contains("\"kind\":\"agent.validation.repair_escalated\""));
@@ -4715,6 +5018,43 @@ mod tests {
             "turn 3 validation repair produced no content or tool call after repeated interrupts"
         );
         let trace = fixture.project.read_to_string(summary.trace_file).unwrap();
+        let record = |turn, consecutive, escalation_required| {
+            repair_no_action_record(
+                turn,
+                consecutive,
+                escalation_required,
+                "no_content_interrupted",
+                "compile failed",
+            )
+        };
+        let probe_result = Some((819, 205));
+        assert_eq!(
+            judgement_records(&trace),
+            expected_events([
+                (
+                    "agent.turn.finished",
+                    turn_finished(1, "I will repair the failing validation.", 0)
+                ),
+                (
+                    "agent.context.turn_pressure",
+                    turn_pressure(1, 0, probe_result, true)
+                ),
+                ("agent.turn.finished", turn_finished(2, "", 0)),
+                (
+                    "agent.context.turn_pressure",
+                    turn_pressure(2, 0, probe_result, false)
+                ),
+                ("agent.validation.repair_no_action", record(2, 1, false)),
+                ("agent.turn.finished", turn_finished(3, "", 0)),
+                (
+                    "agent.context.turn_pressure",
+                    turn_pressure(3, 0, probe_result, false)
+                ),
+                ("agent.validation.repair_no_action", record(3, 2, true)),
+                ("agent.validation.repair_escalated", record(3, 2, true)),
+                ("agent.validation.repair_hard_failed", record(3, 2, true)),
+            ])
+        );
         assert!(trace.contains("\"kind\":\"agent.validation.repair_no_content_interrupted\""));
         assert!(trace.contains("\"kind\":\"agent.validation.repair_no_action\""));
         assert!(trace.contains("\"reason\":\"no_content_interrupted\""));
@@ -6176,6 +6516,105 @@ mod tests {
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .map(|event| event["kind"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    /// What each finished turn was judged to be, in the order recorded.
+    fn judgement_records(content: &str) -> Vec<(String, Value)> {
+        content
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|event| {
+                (
+                    event["kind"].as_str().unwrap().to_string(),
+                    event["payload"].clone(),
+                )
+            })
+            .filter(|(kind, _)| {
+                [
+                    "agent.turn.finished",
+                    "agent.context.turn_pressure",
+                    "agent.validation.repair_no_action",
+                    "agent.validation.repair_escalated",
+                    "agent.validation.repair_hard_failed",
+                    "agent.action_boundary.no_action",
+                    "agent.action_boundary.hard_failed",
+                ]
+                .contains(&kind.as_str())
+            })
+            .collect()
+    }
+
+    fn turn_finished(turn: usize, response: &str, thinking_chars: usize) -> Value {
+        json!({
+            "turn": turn,
+            "response": response,
+            "thinking_chars_this_turn": thinking_chars,
+        })
+    }
+
+    /// Turn pressure in a run whose only tool result so far, if any, is one
+    /// declared probe's, given as its characters and estimated tokens.
+    fn turn_pressure(
+        turn: usize,
+        thinking_chars: usize,
+        probe_result: Option<(usize, usize)>,
+        probed_this_turn: bool,
+    ) -> Value {
+        let (chars, tokens) = probe_result.unwrap_or_default();
+        let (turn_chars, turn_tokens) = if probed_this_turn {
+            (chars, tokens)
+        } else {
+            (0, 0)
+        };
+        json!({
+            "turn": turn,
+            "tool_calls_this_turn": usize::from(probed_this_turn),
+            "tool_result_chars_this_turn": turn_chars,
+            "tool_result_estimated_tokens_this_turn": turn_tokens,
+            "cumulative_tool_result_chars": chars,
+            "cumulative_tool_result_estimated_tokens": tokens,
+            "max_tool_result_chars": chars,
+            "max_tool_result_estimated_tokens": tokens,
+            "max_tool_result_kind": probe_result.map(|_| "tool.execute_probe"),
+            "tool_result_chars_by_kind": probe_result
+                .map(|(chars, _)| ("tool.execute_probe", chars))
+                .into_iter()
+                .collect::<BTreeMap<_, _>>(),
+            "thinking_chars_this_turn": thinking_chars,
+        })
+    }
+
+    /// A turn without action while the failed `cargo-test` probe of turn 1
+    /// keeps a repair active.
+    fn repair_no_action_record(
+        turn: usize,
+        consecutive_no_action_turns: usize,
+        escalation_required: bool,
+        reason: &str,
+        failure_text: &str,
+    ) -> Value {
+        json!({
+            "turn": turn,
+            "tool_calls_this_turn": 0,
+            "reason": reason,
+            "consecutive_no_action_turns": consecutive_no_action_turns,
+            "escalation_required": escalation_required,
+            "active_repair": {
+                "active": true,
+                "command": "probe:cargo-test",
+                "command_family": "declared_command_probe",
+                "status": 1,
+                "failure_text": failure_text,
+                "failure_details": [],
+                "repeated_command_family_count": 1,
+                "repeated_failure_summary_count": 1,
+            },
+            "validation_repair_read_paths": {},
+            "total_write_operations_before_turn": 0,
+            "total_write_operations_after_turn": 0,
+            "total_shell_probes_before_turn": 1,
+            "total_shell_probes_after_turn": 1,
+        })
     }
 
     fn trace_payloads(content: &str, kind: &str) -> Vec<Value> {
